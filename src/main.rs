@@ -1,0 +1,468 @@
+//! Ember CLI.
+//!
+//! Modes:
+//! - (default) interactive REPL with `/model`, `/status`, `/tools`, `/new`, `/help`, `/exit`
+//! - `--once "<prompt>"`  send one prompt, print the reply, exit
+//! - `--resume`           reconcile pending durable jobs for the saved thread and exit
+//! - `--doctor`           environment/provider checks (secrets redacted)
+//! - `--models`           list live tool-capable models from the selected provider
+//! - `__job-worker ...`   detached worker process for `run_delayed_job` (internal)
+
+use ember::agent::{Session, TurnStats};
+use ember::approver::PolicyApprover;
+use ember::config::{env_flag, resolve_data_dir, resolve_db_path, resolve_openrouter_key, AppConfig};
+use ember::provider::openrouter::OpenRouterProvider;
+use ember::provider::{ProviderRegistry, FAKE_PROVIDER_ID, OPENROUTER_PROVIDER_ID, SCRIPTED_MODEL_ID};
+use ember::tools::job::run_job_worker;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Default)]
+struct Cli {
+    once: Option<String>,
+    resume: bool,
+    doctor: bool,
+    list_models: bool,
+    models_limit: usize,
+    help: bool,
+    workspace: Option<PathBuf>,
+    provider: Option<String>,
+    model: Option<String>,
+    permission_mode: Option<String>,
+    fake: bool,
+}
+
+fn print_help() {
+    println!("Ember {VERSION} — personal coding agent on the Hydro Infinity runtime\n");
+    println!("Usage:");
+    println!("  ember                          interactive REPL");
+    println!("  ember --once \"<prompt>\"        send one prompt and exit");
+    println!("  ember --resume                 deliver pending job results for the saved thread, then exit");
+    println!("  ember --doctor                 check workspace, database, credentials (redacted), provider");
+    println!("  ember --models [--limit N]     list tool-capable models from the selected provider");
+    println!();
+    println!("Options:");
+    println!("  --workspace <path>             project workspace root (default: current directory)");
+    println!("  --provider <id>                provider id (default: openrouter; scripted with --fake)");
+    println!("  --model <id>                   model id override");
+    println!("  --permission-mode <mode>       ask | allow | deny for mutating tools (default: ask)");
+    println!("  --fake                         use the deterministic offline scripted model");
+    println!("  -h, --help                     this help");
+    println!();
+    println!("REPL commands: /model  /status  /tools  /new  /help  /exit");
+    println!("Environment: OPENROUTER_API_KEY, EMBER_MODEL, EMBER_DATA_DIR, EMBER_DB,");
+    println!("  EMBER_WORKSPACE, EMBER_PERMISSION_MODE, EMBER_FAKE_MODEL=1, EMBER_ENV_FILE");
+}
+
+fn parse_cli(args: &[String]) -> Result<Cli, String> {
+    // Flags may appear before or after `--once "<prompt>"`: known flags are
+    // extracted wherever they occur and every remaining bare token joins
+    // the prompt. (Previously `--once` swallowed all trailing flags as
+    // prompt text.)
+    let mut cli = Cli { models_limit: 50, ..Default::default() };
+    let mut prompt_words: Vec<String> = Vec::new();
+    let mut want_once = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].clone();
+        match a.as_str() {
+            "-h" | "--help" | "help" => cli.help = true,
+            "--once" => want_once = true,
+            "--resume" => cli.resume = true,
+            "--doctor" => cli.doctor = true,
+            "--models" => cli.list_models = true,
+            "--fake" => cli.fake = true,
+            "--limit" => {
+                i += 1;
+                cli.models_limit = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(50);
+            }
+            "--workspace" => {
+                i += 1;
+                cli.workspace = args.get(i).map(PathBuf::from);
+            }
+            "--provider" => {
+                i += 1;
+                cli.provider = args.get(i).cloned();
+            }
+            "--model" => {
+                i += 1;
+                cli.model = args.get(i).cloned();
+            }
+            "--permission-mode" => {
+                i += 1;
+                cli.permission_mode = args.get(i).cloned();
+            }
+            other if other.starts_with("--limit=") => {
+                cli.models_limit = other.trim_start_matches("--limit=").parse().unwrap_or(50);
+            }
+            other if other.starts_with("--workspace=") => {
+                cli.workspace = Some(PathBuf::from(other.trim_start_matches("--workspace=")));
+            }
+            other if other.starts_with("--provider=") => {
+                cli.provider = Some(other.trim_start_matches("--provider=").to_string());
+            }
+            other if other.starts_with("--model=") => {
+                cli.model = Some(other.trim_start_matches("--model=").to_string());
+            }
+            other if other.starts_with("--permission-mode=") => {
+                cli.permission_mode = Some(other.trim_start_matches("--permission-mode=").to_string());
+            }
+            other if other.starts_with("--") => return Err(format!("unknown argument: {other}")),
+            other => prompt_words.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if want_once {
+        if prompt_words.is_empty() {
+            return Err("--once requires a prompt".into());
+        }
+        cli.once = Some(prompt_words.join(" "));
+    } else if !prompt_words.is_empty() {
+        return Err(format!("unexpected argument(s): {}", prompt_words.join(" ")));
+    }
+    Ok(cli)
+}
+
+fn build_config(cli: &Cli) -> AppConfig {
+    let data_dir = resolve_data_dir();
+    let db_path = resolve_db_path(&data_dir);
+    let workspace = cli
+        .workspace
+        .clone()
+        .or_else(|| std::env::var("EMBER_WORKSPACE").ok().filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let fake = cli.fake || env_flag("EMBER_FAKE_MODEL");
+    let permission_mode = cli
+        .permission_mode
+        .clone()
+        .or_else(|| std::env::var("EMBER_PERMISSION_MODE").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "ask".to_string());
+    let settings = {
+        let path = data_dir.join("settings.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Default::default(),
+        }
+    };
+    let _ = std::fs::create_dir_all(&data_dir);
+    AppConfig {
+        data_dir,
+        db_path,
+        workspace,
+        fake_model: fake,
+        permission_mode,
+        settings: Arc::new(Mutex::new(settings)),
+    }
+}
+
+fn print_stats(label: &str, stats: &TurnStats) {
+    eprintln!(
+        "[{label}] rounds={} usage(input={}, output={}, total={})",
+        stats.rounds, stats.input_tokens, stats.output_tokens, stats.total_tokens
+    );
+}
+
+async fn run_doctor(
+    config: &AppConfig,
+    cli_provider: Option<String>,
+    cli_model: Option<String>,
+) -> i32 {
+    println!("Ember doctor");
+    println!("  version: {VERSION}");
+    let ws = &config.workspace;
+    println!("  workspace: {} (exists={}, writable={})", ws.display(), ws.exists(), is_writable(ws));
+    println!("  data_dir: {}", config.data_dir.display());
+    println!("  db_path: {}", config.db_path.display());
+    match ember::store::Db::open(&config.db_path) {
+        Ok(_) => println!("  database: sqlite opens OK"),
+        Err(e) => println!("  database: FAIL {e}"),
+    }
+    let key = resolve_openrouter_key();
+    match &key {
+        Some(k) => println!("  openrouter_key: present (len={})", k.len()),
+        None => println!("  openrouter_key: absent (live OpenRouter calls will fail; --fake works offline)"),
+    }
+    println!("  permission_mode: {}", config.permission_mode);
+    println!("  fake_model: {}", config.fake_model);
+
+    // Provider catalog (live; /models is public but we send the key if present).
+    let mut registry = ProviderRegistry::new();
+    registry.register(OPENROUTER_PROVIDER_ID, "OpenRouter", Arc::new(OpenRouterProvider::new(key.clone())));
+    if config.fake_model {
+        registry.register(FAKE_PROVIDER_ID, "Scripted", Arc::new(ember::provider::ScriptedProvider::default()));
+    }
+    let selection = ember::agent::initial_selection(config, &registry, cli_provider, cli_model).await;
+    println!("  selected: {}/{}", selection.provider_id, selection.model_id.clone().unwrap_or_else(|| "<first catalog entry>".into()));
+    if let Some(provider) = registry.get(&selection.provider_id) {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), provider.list_models()).await {
+            Ok(Ok(models)) => {
+                println!("  provider_catalog: {} tool-capable models", models.len());
+                for m in models.iter().take(5) {
+                    println!("    - {} ({} ctx)", m.model_id, m.context_window);
+                }
+            }
+            Ok(Err(e)) => println!("  provider_catalog: FAIL {e}"),
+            Err(_) => println!("  provider_catalog: FAIL timed out after 30s"),
+        }
+    }
+    0
+}
+
+fn is_writable(path: &std::path::Path) -> bool {
+    // Probe without creating stray files in the user's workspace: check metadata bits.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            return meta.permissions().mode() & 0o200 != 0;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+async fn run_list_models(config: &AppConfig, limit: usize, cli_provider: Option<String>) -> i32 {
+    let mut registry = ProviderRegistry::new();
+    if config.fake_model {
+        registry.register(FAKE_PROVIDER_ID, "Scripted", Arc::new(ember::provider::ScriptedProvider::default()));
+    } else {
+        registry.register(
+            OPENROUTER_PROVIDER_ID,
+            "OpenRouter",
+            Arc::new(OpenRouterProvider::new(resolve_openrouter_key())),
+        );
+    }
+    let provider_id = cli_provider
+        .or_else(|| config.current_settings().provider_id)
+        .unwrap_or_else(|| {
+            if config.fake_model { FAKE_PROVIDER_ID.into() } else { OPENROUTER_PROVIDER_ID.into() }
+        });
+    let Some(provider) = registry.get(&provider_id) else {
+        eprintln!("unknown provider '{provider_id}'");
+        return 2;
+    };
+    match provider.list_models().await {
+        Ok(models) => {
+            println!("{provider_id}: {} tool-capable models (showing {})", models.len(), limit.min(models.len()));
+            for m in models.iter().take(limit) {
+                println!("  {}  ({} ctx)  {}", m.model_id, m.context_window, m.display_name);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("failed to list models: {e}");
+            1
+        }
+    }
+}
+
+async fn run_repl(session: &mut Session) -> i32 {
+    use rustyline::error::ReadlineError;
+    use rustyline::DefaultEditor;
+
+    // Resume anything pending from a previous process before prompting.
+    match session.resume_pending_jobs().await {
+        Ok(Some(stats)) => {
+            println!();
+            print_stats("resumed", &stats);
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("[resume] warning: {e}"),
+    }
+
+    let sel = session.current_selection();
+    println!("Ember {VERSION} — workspace {}", session.config.workspace.display());
+    println!(
+        "model: {}/{}  ·  thread: {}",
+        sel.provider_id,
+        sel.model_id.clone().unwrap_or_else(|| "<default>".into()),
+        session.thread_id()
+    );
+    println!("Type a message, or /help for commands. Ctrl-C/Ctrl-D exits.\n");
+
+    let mut rl: DefaultEditor = match DefaultEditor::new() {
+        Ok(ed) => ed,
+        Err(e) => {
+            eprintln!("failed to initialise line editor: {e}");
+            return 2;
+        }
+    };
+    let hist = session.config.data_dir.join("history.txt");
+    let _ = rl.load_history(&hist);
+
+    loop {
+        let line = match rl.readline("ember› ") {
+            Ok(l) => l,
+            Err(ReadlineError::Interrupted) | Err(ReadlineError::Eof) => {
+                println!();
+                break;
+            }
+            Err(e) => {
+                eprintln!("input error: {e}");
+                break;
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let _ = rl.add_history_entry(line.as_str());
+        let _ = rl.save_history(&hist);
+        match trimmed {
+            "/exit" | "/quit" => break,
+            "/help" => {
+                println!("/model   pick provider, then model (arrow keys)");
+                println!("/status  show provider/model, thread, pending jobs");
+                println!("/tools   list tools and permission mode");
+                println!("/new     start a new thread (old history stays in the database)");
+                println!("/exit    quit");
+                continue;
+            }
+            "/status" => {
+                let s = session.current_selection();
+                let pending = session.db.pending_jobs_for_thread(&session.thread_id()).unwrap_or_default();
+                println!("provider: {}", s.provider_id);
+                println!("model: {}", s.model_id.clone().unwrap_or_else(|| "<first catalog entry>".into()));
+                println!("thread: {}", session.thread_id());
+                println!("workspace: {}", session.config.workspace.display());
+                println!("pending_jobs: {}", pending.len());
+                continue;
+            }
+            "/tools" => {
+                println!("tools: {}", ember::tools::TOOL_NAMES.join(", "));
+                println!("permission_mode: {} (read/list/search auto; write/edit/shell/run_delayed_job need approval unless allow)", session.config.permission_mode);
+                continue;
+            }
+            "/model" => {
+                session.pick_model_interactive().await;
+                continue;
+            }
+            "/new" => {
+                // New thread: clear saved id; next session launch picks it up.
+                // For this process, safest is to tell the user to restart —
+                // Infinity thread handles are bound to the launching system,
+                // and swapping mid-process needs a relaunch flow (v2).
+                session.config.update_settings(|s| s.thread_id = None);
+                println!("Saved thread cleared. Restart Ember to start a fresh thread (history remains in the database).");
+                continue;
+            }
+            _ if trimmed.starts_with('/') => {
+                println!("Unknown command '{trimmed}'. Try /help.");
+                continue;
+            }
+            _ => {}
+        }
+        match session.send_and_drive(trimmed).await {
+            Ok(stats) => {
+                print_stats("turn", &stats);
+            }
+            Err(e) => {
+                eprintln!("turn failed: {e}");
+            }
+        }
+        println!();
+    }
+    0
+}
+
+async fn run_async(cli: Cli) -> i32 {
+    let config = build_config(&cli);
+    if cli.doctor {
+        return run_doctor(&config, cli.provider.clone(), cli.model.clone()).await;
+    }
+    if cli.list_models {
+        return run_list_models(&config, cli.models_limit, cli.provider.clone()).await;
+    }
+
+    let approver: Arc<dyn ember::approver::Approver> = Arc::new(PolicyApprover {
+        mode: config.permission_mode.clone(),
+        audit_path: Some(config.data_dir.join("approvals.log")),
+    });
+
+    let was_fake = config.fake_model;
+    let session = Session::start(config, approver, cli.provider.clone(), cli.model.clone()).await;
+    let mut session = match session {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to start Ember: {e}");
+            if !was_fake && resolve_openrouter_key().is_none() {
+                eprintln!("hint: set OPENROUTER_API_KEY or run with --fake for the offline scripted model");
+            }
+            return 1;
+        }
+    };
+
+    let code = if let Some(prompt) = cli.once.clone() {
+        // Resume first (continuation output precedes the new prompt's reply).
+        if let Ok(Some(stats)) = session.resume_pending_jobs().await {
+            print_stats("resumed", &stats);
+        }
+        match session.send_and_drive(&prompt).await {
+            Ok(stats) => {
+                print_stats("turn", &stats);
+                0
+            }
+            Err(e) => {
+                eprintln!("turn failed: {e}");
+                1
+            }
+        }
+    } else if cli.resume {
+        match session.resume_pending_jobs().await {
+            Ok(Some(stats)) => {
+                print_stats("resumed", &stats);
+                0
+            }
+            Ok(None) => {
+                println!("Nothing to resume: no pending jobs for thread {}.", session.thread_id());
+                0
+            }
+            Err(e) => {
+                eprintln!("resume failed: {e}");
+                1
+            }
+        }
+    } else {
+        run_repl(&mut session).await
+    };
+
+    session.shutdown().await;
+    code
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // Internal worker mode: must not start the agent runtime.
+    if args.get(1).map(|s| s.as_str()) == Some("__job-worker") {
+        std::process::exit(run_job_worker(&args[2..]));
+    }
+    let _ = std::io::stdout().flush();
+    let cli = match parse_cli(&args[1..]) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            print_help();
+            std::process::exit(2);
+        }
+    };
+    if cli.help {
+        print_help();
+        return;
+    }
+    // Keep referenced constants honest about the default provider wiring.
+    let _ = SCRIPTED_MODEL_ID;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let local = tokio::task::LocalSet::new();
+    let code = local.block_on(&runtime, async move { run_async(cli).await });
+    std::process::exit(code);
+}

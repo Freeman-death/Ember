@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="1024" height="1024">
+<title>Ember</title>
+<path fill="#000000" d="M0 0h256v256H0z"/>
+<g fill="#FFFFFF">
+<!-- Cranial plate, orbital cut and hooked rostrum. -->
+<path fill-rule="evenodd" d="M105 103 Q107 83 122 63 L139 47 Q148 40 160 42 L171 46 Q181 53 183 65 L181 78 170 83 167 92 156 98 143 89 147 78 Q124 79 105 103Z M132 70 L146 56 Q155 49 162 56 L165 64 156 70 145 67Z"/>
+<!-- The near lapel turns away from the light. -->
+<path d="M166 100 L183 86 173 113 165 114 167 120 129 160Z"/>
+<path d="M139 96 L146 100 116 146 123 118 120 116Z"/>
+<!-- A single broken highlight describes the far shoulder and bent sleeve. -->
+<path d="M190 91 Q204 92 209 105 L222 161 Q224 170 218 176 L177 207 166 211 177 193 209 161 201 159 199 137 190 102 181 97Z"/>
+<!-- Upturned sleeve; the cuff is separated from the glove. -->
+<path d="M40 106 L57 103 55 113 66 145 97 127 114 113 105 136 75 159 Q65 166 57 158 L50 145Z"/>
+<!-- Glove gripping the tilted cylinder, with one knuckle break. -->
+<path d="M37 100 L38 86 34 75 Q32 70 37 64 L47 55 58 53 66 57 63 63 54 61 45 67 44 72 54 65 60 67 54 73 49 76 51 82 57 81 55 94 49 98Z"/>
+<path d="M61 72 L68 62 85 72 78 84Z M82 86 L89 74 Q94 74 92 80 L88 87 Q84 91 82 86Z"/>
+</g></svg>
