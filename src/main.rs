@@ -12,13 +12,15 @@ use ember::agent::{Session, TurnStats};
 use ember::approver::PolicyApprover;
 use ember::config::{
     env_flag, resolve_data_dir, resolve_db_path, resolve_openrouter_key, resolve_user_skills_dir,
-    AppConfig, BudgetConfig,
+    AppConfig, BudgetConfig, WorkflowConfig,
 };
 use ember::provider::openrouter::OpenRouterProvider;
 use ember::provider::{
     ProviderRegistry, FAKE_PROVIDER_ID, OPENROUTER_PROVIDER_ID, SCRIPTED_MODEL_ID,
 };
+use ember::store::Db;
 use ember::tools::job::run_job_worker;
+use ember::workflow as ember_workflow;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -46,6 +48,7 @@ fn print_help() {
     println!("  ember                          interactive REPL");
     println!("  ember --once \"<prompt>\"        send one prompt and exit");
     println!("  ember --resume                 deliver pending job results for the saved thread, then exit");
+    println!("  ember workflow <cmd> ...       P2 app/service workflow (create|snapshot|test|review|approve|promote|preview|external|status|verify-staging)");
     println!("  ember --doctor                 check workspace, database, credentials (redacted), provider");
     println!(
         "  ember --models [--limit N]     list tool-capable models from the selected provider"
@@ -642,11 +645,168 @@ async fn run_async(cli: Cli) -> i32 {
     code
 }
 
+fn workflow_flag(args: &[String], name: &str) -> Option<String> {
+    let prefix = format!("--{name}=");
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == format!("--{name}") {
+            return args.get(i + 1).cloned();
+        }
+        if args[i].starts_with(&prefix) {
+            return Some(args[i][prefix.len()..].to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// P2 workflow CLI: DB/filesystem only, no agent runtime. Intercepted in
+/// `main` like `__job-worker` so a bare `workflow` token never collides
+/// with `--once` prompt parsing.
+fn run_workflow_cli(args: &[String]) -> i32 {
+    let cmd = match args.first() {
+        Some(c) => c.as_str(),
+        None => {
+            eprintln!(
+                "usage: ember workflow <create|snapshot|test|review|approve|promote|preview|external|status|verify-staging> [--run ID] ..."
+            );
+            return 2;
+        }
+    };
+    let rest = &args[1..];
+    let data_dir = resolve_data_dir();
+    let db_path = resolve_db_path(&data_dir);
+    let db = match Db::open(&db_path) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("workflow: cannot open db {}: {e}", db_path.display());
+            return 1;
+        }
+    };
+    let root = data_dir.join("workflow");
+    let cfg = WorkflowConfig::from_env();
+    let run_id = workflow_flag(rest, "run").unwrap_or_default();
+    let result: Result<String, String> = (|| match cmd {
+        "create" => {
+            let kind = workflow_flag(rest, "kind").ok_or("create requires --kind app|service")?;
+            let title = workflow_flag(rest, "title").unwrap_or_default();
+            let created_by = workflow_flag(rest, "created-by").unwrap_or_else(|| "operator".into());
+            let id = ember_workflow::create_run(&db, &kind, &title, &created_by)
+                .map_err(|e| e.to_string())?;
+            Ok(format!("run={id} kind={kind}"))
+        }
+        "snapshot" => {
+            let source = workflow_flag(rest, "source").ok_or("snapshot requires --source DIR")?;
+            let rev =
+                ember_workflow::snapshot_artifact(&db, &run_id, &PathBuf::from(&source), &root)
+                    .map_err(|e| e.to_string())?;
+            Ok(format!("run={run_id} revision={rev}"))
+        }
+        "test" => {
+            let command = workflow_flag(rest, "command").ok_or("test requires --command CMD")?;
+            let run = ember_workflow::get_run(&db, &run_id).map_err(|e| e.to_string())?;
+            let work = workflow_flag(rest, "workdir")
+                .or_else(|| run.artifact_source.clone())
+                .unwrap_or_else(|| ".".into());
+            let ev = ember_workflow::run_test_evidence(
+                &db,
+                &run_id,
+                &command,
+                &PathBuf::from(&work),
+                &root.join("evidence"),
+                &cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            if ev.status != "pass" {
+                return Err(format!(
+                    "evidence={} status=fail exit={} command={command}",
+                    ev.id,
+                    ev.exit_code.unwrap_or(-1)
+                ));
+            }
+            Ok(format!(
+                "evidence={} status={} exit={} command={command}",
+                ev.id,
+                ev.status,
+                ev.exit_code.unwrap_or(-1)
+            ))
+        }
+        "review" => {
+            let reviewer =
+                workflow_flag(rest, "reviewer").ok_or("review requires --reviewer ID")?;
+            let verdict = workflow_flag(rest, "verdict").unwrap_or_else(|| "pass".into());
+            let summary = workflow_flag(rest, "summary").unwrap_or_default();
+            let ev = ember_workflow::record_review_evidence(
+                &db, &run_id, &reviewer, &verdict, &summary, &cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(format!("evidence={} verdict={verdict}", ev.id))
+        }
+        "approve" => {
+            let action = workflow_flag(rest, "action").ok_or("approve requires --action")?;
+            let revision =
+                workflow_flag(rest, "revision").ok_or("approve requires --revision HASH")?;
+            let approver = workflow_flag(rest, "approver").unwrap_or_else(|| "operator".into());
+            let id = ember_workflow::approve(&db, &run_id, &action, &approver, &revision)
+                .map_err(|e| e.to_string())?;
+            Ok(format!("approval={id} action={action} revision={revision}"))
+        }
+        "promote" => {
+            let dep = ember_workflow::promote_to_staging(&db, &run_id, &root.join("staging"))
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "staging deployment={} env={} revision={} verified={} path={}",
+                dep.id,
+                dep.environment,
+                dep.revision_hash,
+                dep.verified_hash.as_deref().unwrap_or("none"),
+                dep.staging_path
+            ))
+        }
+        "preview" => {
+            let dest = ember_workflow::create_private_preview(&db, &run_id, &root.join("previews"))
+                .map_err(|e| e.to_string())?;
+            Ok(format!("private preview path={}", dest.display()))
+        }
+        "external" => {
+            let action = workflow_flag(rest, "action")
+                .ok_or("external requires --action send|publish|dns")?;
+            let rec = ember_workflow::authorize_external_action(&db, &run_id, &action)
+                .map_err(|e| e.to_string())?;
+            Ok(format!(
+                "external action={} id={} external_effect={} (recorded only, no effect performed)",
+                rec.action, rec.id, rec.external_effect
+            ))
+        }
+        "verify-staging" => {
+            let verified = ember_workflow::verify_staging(&db, &run_id, &root.join("staging"))
+                .map_err(|e| e.to_string())?;
+            Ok(format!("staging verified revision={verified}"))
+        }
+        "status" => ember_workflow::status_summary(&db, &run_id).map_err(|e| e.to_string()),
+        other => Err(format!("unknown workflow command '{other}'")),
+    })();
+    match result {
+        Ok(out) => {
+            println!("{out}");
+            0
+        }
+        Err(e) => {
+            eprintln!("workflow: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     // Internal worker mode: must not start the agent runtime.
     if args.get(1).map(|s| s.as_str()) == Some("__job-worker") {
         std::process::exit(run_job_worker(&args[2..]));
+    }
+    // P2 workflow mode: must not start the agent runtime.
+    if args.get(1).map(|s| s.as_str()) == Some("workflow") {
+        std::process::exit(run_workflow_cli(&args[2..]));
     }
     let _ = std::io::stdout().flush();
     let cli = match parse_cli(&args[1..]) {

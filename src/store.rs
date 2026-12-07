@@ -102,6 +102,88 @@ pub struct SkillRecord {
     pub body_hash: String,
 }
 
+/// One P2 workflow run (app or service). `artifact_revision` is the
+/// SHA-256 manifest hash of the latest snapshot; approvals bind to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRunRecord {
+    pub run_id: String,
+    pub kind: String, // app | service
+    pub title: String,
+    pub created_by: String,
+    pub template_version: i64,
+    pub status: String, // running|awaiting_approval|deployed|previewed|failed|escalated
+    pub current_stage: String,
+    pub artifact_revision: Option<String>,
+    pub artifact_manifest_json: Option<String>,
+    pub artifact_source: Option<String>,
+    pub artifact_snapshot: Option<String>,
+    pub rework_attempts: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowStageRecord {
+    pub run_id: String,
+    pub stage_key: String,
+    pub ordinal: i64,
+    pub template_version: i64,
+    pub status: String, // pending|running|done|failed|skipped
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowEvidenceRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub stage_key: String,
+    pub kind: String,   // test|review
+    pub status: String, // pass|fail
+    pub revision_hash: String,
+    pub actor: String,
+    pub command: String,
+    pub exit_code: Option<i64>,
+    pub log_path: Option<String>,
+    pub log_hash: Option<String>,
+    pub summary: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowApprovalRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub stage_key: String,
+    pub action: String, // staging_deploy|private_preview|send|publish|dns
+    pub revision_hash: String,
+    pub approver: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingDeploymentRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub environment: String, // staging only in P2
+    pub revision_hash: String,
+    pub staging_path: String,
+    pub verified_hash: Option<String>,
+    pub status: String, // deployed|failed
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalActionRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub action: String, // send|publish|dns
+    pub revision_hash: String,
+    pub approval_id: i64,
+    pub external_effect: i64, // always 0 in P2: recorded intent only
+    pub created_at: i64,
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS threads (
     thread_id TEXT PRIMARY KEY,
@@ -205,6 +287,89 @@ CREATE TABLE IF NOT EXISTS skill_activations (
     body_hash TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (thread_id, skill_name)
 );
+CREATE TABLE IF NOT EXISTS workflow_runs (
+    run_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT '',
+    template_version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL,
+    current_stage TEXT NOT NULL,
+    artifact_revision TEXT,
+    artifact_manifest_json TEXT,
+    artifact_source TEXT,
+    artifact_snapshot TEXT,
+    rework_attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_stages (
+    run_id TEXT NOT NULL,
+    stage_key TEXT NOT NULL,
+    ordinal INTEGER NOT NULL DEFAULT 0,
+    template_version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, stage_key)
+);
+CREATE TABLE IF NOT EXISTS workflow_evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    stage_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    revision_hash TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT '',
+    command TEXT NOT NULL DEFAULT '',
+    exit_code INTEGER,
+    log_path TEXT,
+    log_hash TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_evidence_run_id ON workflow_evidence (run_id);
+CREATE TABLE IF NOT EXISTS workflow_approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    stage_key TEXT NOT NULL DEFAULT 'approve',
+    action TEXT NOT NULL,
+    revision_hash TEXT NOT NULL,
+    approver TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_approvals_run_action ON workflow_approvals (run_id, action);
+CREATE TABLE IF NOT EXISTS workflow_rework (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    stage_key TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    evidence_id INTEGER,
+    created_at INTEGER NOT NULL,
+    UNIQUE (run_id, attempt)
+);
+CREATE TABLE IF NOT EXISTS staging_deployments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    environment TEXT NOT NULL DEFAULT 'staging',
+    revision_hash TEXT NOT NULL,
+    staging_path TEXT NOT NULL,
+    verified_hash TEXT,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_staging_deployments_run_id ON staging_deployments (run_id);
+CREATE TABLE IF NOT EXISTS workflow_external_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    revision_hash TEXT NOT NULL,
+    approval_id INTEGER NOT NULL,
+    external_effect INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_external_run_id ON workflow_external_actions (run_id);
 "#;
 
 impl Db {
@@ -1123,6 +1288,360 @@ impl Db {
                     path: r.get(1)?,
                     description: r.get(2)?,
                     body_hash: r.get(3)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    // ---- workflow runs (Ember-owned, P2) ----
+
+    pub fn insert_workflow_run(
+        &self,
+        run: &WorkflowRunRecord,
+        stages: &[(i64, &str)],
+    ) -> Result<(), SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(err)?;
+        tx.execute(
+            "INSERT INTO workflow_runs (run_id, kind, title, created_by, template_version, status, current_stage, artifact_revision, artifact_manifest_json, artifact_source, artifact_snapshot, rework_attempts, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![run.run_id, run.kind, run.title, run.created_by, run.template_version, run.status, run.current_stage, run.artifact_revision, run.artifact_manifest_json, run.artifact_source, run.artifact_snapshot, run.rework_attempts, run.created_at, run.updated_at],
+        )
+        .map_err(err)?;
+        for (ordinal, key) in stages {
+            tx.execute(
+                "INSERT INTO workflow_stages (run_id, stage_key, ordinal, template_version, status, created_at, updated_at) VALUES (?1,?2,?3,?4,'pending',?5,?5)",
+                params![run.run_id, key, ordinal, run.template_version, run.created_at],
+            )
+            .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(())
+    }
+
+    pub fn get_workflow_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<WorkflowRunRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT run_id, kind, title, created_by, template_version, status, current_stage, artifact_revision, artifact_manifest_json, artifact_source, artifact_snapshot, rework_attempts, created_at, updated_at FROM workflow_runs WHERE run_id=?1",
+                params![run_id],
+                |r| {
+                    Ok(WorkflowRunRecord {
+                        run_id: r.get(0)?,
+                        kind: r.get(1)?,
+                        title: r.get(2)?,
+                        created_by: r.get(3)?,
+                        template_version: r.get(4)?,
+                        status: r.get(5)?,
+                        current_stage: r.get(6)?,
+                        artifact_revision: r.get(7)?,
+                        artifact_manifest_json: r.get(8)?,
+                        artifact_source: r.get(9)?,
+                        artifact_snapshot: r.get(10)?,
+                        rework_attempts: r.get(11)?,
+                        created_at: r.get(12)?,
+                        updated_at: r.get(13)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(err)?;
+        Ok(row)
+    }
+
+    // One column per bound parameter: the UPDATE binds every artifact
+    // column in one statement, hence the wide signature.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_workflow_run_artifact(
+        &self,
+        run_id: &str,
+        revision: &str,
+        manifest_json: &str,
+        source: &str,
+        snapshot: &str,
+        status: &str,
+        current_stage: &str,
+    ) -> Result<(), SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE workflow_runs SET artifact_revision=?2, artifact_manifest_json=?3, artifact_source=?4, artifact_snapshot=?5, status=?6, current_stage=?7, updated_at=?8 WHERE run_id=?1",
+            params![run_id, revision, manifest_json, source, snapshot, status, current_stage, now_unix()],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn set_workflow_run_status(
+        &self,
+        run_id: &str,
+        status: &str,
+        current_stage: &str,
+    ) -> Result<(), SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE workflow_runs SET status=?2, current_stage=?3, updated_at=?4 WHERE run_id=?1",
+            params![run_id, status, current_stage, now_unix()],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn list_workflow_stages(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<WorkflowStageRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, stage_key, ordinal, template_version, status, created_at, updated_at FROM workflow_stages WHERE run_id=?1 ORDER BY ordinal ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(WorkflowStageRecord {
+                    run_id: r.get(0)?,
+                    stage_key: r.get(1)?,
+                    ordinal: r.get(2)?,
+                    template_version: r.get(3)?,
+                    status: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_workflow_stage_status(
+        &self,
+        run_id: &str,
+        stage_key: &str,
+        status: &str,
+    ) -> Result<(), SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE workflow_stages SET status=?3, updated_at=?4 WHERE run_id=?1 AND stage_key=?2",
+            params![run_id, stage_key, status, now_unix()],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn insert_workflow_evidence(
+        &self,
+        ev: &WorkflowEvidenceRecord,
+    ) -> Result<i64, SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO workflow_evidence (run_id, stage_key, kind, status, revision_hash, actor, command, exit_code, log_path, log_hash, summary, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![ev.run_id, ev.stage_key, ev.kind, ev.status, ev.revision_hash, ev.actor, ev.command, ev.exit_code, ev.log_path, ev.log_hash, ev.summary, ev.created_at],
+        )
+        .map_err(err)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_workflow_evidence(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<WorkflowEvidenceRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, run_id, stage_key, kind, status, revision_hash, actor, command, exit_code, log_path, log_hash, summary, created_at FROM workflow_evidence WHERE run_id=?1 ORDER BY id ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(WorkflowEvidenceRecord {
+                    id: r.get(0)?,
+                    run_id: r.get(1)?,
+                    stage_key: r.get(2)?,
+                    kind: r.get(3)?,
+                    status: r.get(4)?,
+                    revision_hash: r.get(5)?,
+                    actor: r.get(6)?,
+                    command: r.get(7)?,
+                    exit_code: r.get(8)?,
+                    log_path: r.get(9)?,
+                    log_hash: r.get(10)?,
+                    summary: r.get(11)?,
+                    created_at: r.get(12)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_workflow_approval(
+        &self,
+        run_id: &str,
+        action: &str,
+        revision_hash: &str,
+        approver: &str,
+    ) -> Result<i64, SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO workflow_approvals (run_id, stage_key, action, revision_hash, approver, created_at) VALUES (?1,'approve',?2,?3,?4,?5)",
+            params![run_id, action, revision_hash, approver, now_unix()],
+        )
+        .map_err(err)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_workflow_approvals(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<WorkflowApprovalRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, run_id, stage_key, action, revision_hash, approver, created_at FROM workflow_approvals WHERE run_id=?1 ORDER BY id ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(WorkflowApprovalRecord {
+                    id: r.get(0)?,
+                    run_id: r.get(1)?,
+                    stage_key: r.get(2)?,
+                    action: r.get(3)?,
+                    revision_hash: r.get(4)?,
+                    approver: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    /// Record one rework attempt and move the run in the same tx.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_workflow_rework(
+        &self,
+        run_id: &str,
+        stage_key: &str,
+        attempt: i64,
+        reason: &str,
+        evidence_id: i64,
+        status: &str,
+        current_stage: &str,
+    ) -> Result<i64, SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(err)?;
+        tx.execute(
+            "INSERT INTO workflow_rework (run_id, stage_key, attempt, reason, evidence_id, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![run_id, stage_key, attempt, reason, evidence_id, now_unix()],
+        )
+        .map_err(err)?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE workflow_runs SET rework_attempts=?2, status=?3, current_stage=?4, updated_at=?5 WHERE run_id=?1",
+            params![run_id, attempt, status, current_stage, now_unix()],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(id)
+    }
+
+    pub fn insert_staging_deployment(
+        &self,
+        d: &StagingDeploymentRecord,
+    ) -> Result<i64, SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO staging_deployments (run_id, environment, revision_hash, staging_path, verified_hash, status, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![d.run_id, d.environment, d.revision_hash, d.staging_path, d.verified_hash, d.status, d.created_at],
+        )
+        .map_err(err)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_staging_deployments(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<StagingDeploymentRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, run_id, environment, revision_hash, staging_path, verified_hash, status, created_at FROM staging_deployments WHERE run_id=?1 ORDER BY id ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(StagingDeploymentRecord {
+                    id: r.get(0)?,
+                    run_id: r.get(1)?,
+                    environment: r.get(2)?,
+                    revision_hash: r.get(3)?,
+                    staging_path: r.get(4)?,
+                    verified_hash: r.get(5)?,
+                    status: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_external_action(
+        &self,
+        run_id: &str,
+        action: &str,
+        revision_hash: &str,
+        approval_id: i64,
+    ) -> Result<i64, SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO workflow_external_actions (run_id, action, revision_hash, approval_id, external_effect, created_at) VALUES (?1,?2,?3,?4,0,?5)",
+            params![run_id, action, revision_hash, approval_id, now_unix()],
+        )
+        .map_err(err)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_external_actions(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<ExternalActionRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, run_id, action, revision_hash, approval_id, external_effect, created_at FROM workflow_external_actions WHERE run_id=?1 ORDER BY id ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(ExternalActionRecord {
+                    id: r.get(0)?,
+                    run_id: r.get(1)?,
+                    action: r.get(2)?,
+                    revision_hash: r.get(3)?,
+                    approval_id: r.get(4)?,
+                    external_effect: r.get(5)?,
+                    created_at: r.get(6)?,
                 })
             })
             .map_err(err)?;
