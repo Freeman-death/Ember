@@ -148,6 +148,42 @@ impl BudgetConfig {
     }
 }
 
+/// P2 workflow limits. Env-only (like `BudgetConfig`), passed explicitly
+/// to the workflow engine rather than widening `AppConfig`.
+/// `max_rework_attempts` is a hard cap: exceeding it escalates the run to
+/// the operator instead of looping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowConfig {
+    pub max_rework_attempts: u64,
+}
+
+impl Default for WorkflowConfig {
+    fn default() -> Self {
+        Self {
+            max_rework_attempts: 3,
+        }
+    }
+}
+
+impl WorkflowConfig {
+    pub fn from_lookup<F>(mut lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        Self {
+            max_rework_attempts: parse_budget_u64(
+                lookup("EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS"),
+                defaults.max_rework_attempts,
+            ),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+}
+
 #[derive(Clone)]
 pub struct AppConfig {
     pub data_dir: PathBuf,

@@ -48,7 +48,14 @@ when a worker is stuck or over budget; otherwise let it finish and report. \
 Use remember {key, value} to store a durable scoped-memory fact for this thread tree. \
 Skills are explicit-only: the prompt may list discovered skills by name/description, \
 but a skill body is active only after you call load_skill with the exact name; \
-never assume a skill is active unless you activated it for this thread.";
+never assume a skill is active unless you activated it for this thread. \
+P2 workflows: use workflow_create/workflow_status to track versioned \
+app/service runs. Approval and staging promotion are bound to the exact \
+artifact revision (workflow_approve, then workflow_promote for staging or \
+workflow_preview for a service private preview); failed test/review \
+evidence blocks them, and send/publish/dns each need separate approval. \
+You cannot record test or review evidence with a tool — tests run via the \
+CLI test command and review must come from a distinct reviewer.";
 
 pub type EmberSystem = LaunchingSystem<SqliteConversationStore, SqliteStateStore, NoRapHttp>;
 
