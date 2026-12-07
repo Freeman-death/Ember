@@ -9,8 +9,8 @@ use infinity_agent_core::system::{ModelSource, ResolvedModel};
 use infinity_agent_core::ThreadId;
 use infinity_provider_protocol::message::{AssistantContent, Message, UserContent};
 use infinity_provider_protocol::{
-    CompletionError, CompletionModel, CompletionRequest, FinalResponse, ModelEntry,
-    ModelProvider, ModelStream, StreamChunk, ToolCall, Usage,
+    CompletionError, CompletionModel, CompletionRequest, FinalResponse, ModelEntry, ModelProvider,
+    ModelStream, StreamChunk, ToolCall, Usage,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -31,11 +31,17 @@ pub struct ProviderRegistry {
 
 impl ProviderRegistry {
     pub fn new() -> Self {
-        Self { order: Vec::new(), providers: HashMap::new() }
+        Self {
+            order: Vec::new(),
+            providers: HashMap::new(),
+        }
     }
     pub fn register(&mut self, id: &str, display: &str, provider: Arc<dyn ModelProvider>) {
         if !self.providers.contains_key(id) {
-            self.order.push(ProviderInfo { id: id.into(), display_name: display.into() });
+            self.order.push(ProviderInfo {
+                id: id.into(),
+                display_name: display.into(),
+            });
         }
         self.providers.insert(id.into(), provider);
     }
@@ -47,6 +53,12 @@ impl ProviderRegistry {
     }
     pub fn ids(&self) -> Vec<String> {
         self.order.iter().map(|p| p.id.clone()).collect()
+    }
+}
+
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -67,9 +79,15 @@ pub struct DynamicModelSource {
 
 #[async_trait(?Send)]
 impl ModelSource for DynamicModelSource {
-    async fn resolve(&self, _thread_id: &ThreadId<str>) -> Result<ResolvedModel, Box<dyn std::error::Error + Send + Sync>> {
+    async fn resolve(
+        &self,
+        _thread_id: &ThreadId<str>,
+    ) -> Result<ResolvedModel, Box<dyn std::error::Error + Send + Sync>> {
         let (provider_id, wanted) = {
-            let guard = self.selection.lock().map_err(|_| "selection mutex poisoned")?;
+            let guard = self
+                .selection
+                .lock()
+                .map_err(|_| "selection mutex poisoned")?;
             (guard.provider_id.clone(), guard.model_id.clone())
         };
         let provider = self
@@ -128,8 +146,12 @@ fn last_tool_result_text(history: &[Message]) -> Option<String> {
                         .content
                         .iter()
                         .map(|c| match c {
-                            infinity_provider_protocol::message::ToolResultContent::Text(t) => t.text.clone(),
-                            infinity_provider_protocol::message::ToolResultContent::Image(_) => "[image]".into(),
+                            infinity_provider_protocol::message::ToolResultContent::Text(t) => {
+                                t.text.clone()
+                            }
+                            infinity_provider_protocol::message::ToolResultContent::Image(_) => {
+                                "[image]".into()
+                            }
                         })
                         .collect();
                     return Some(text.join("\n"));
@@ -186,7 +208,14 @@ impl CompletionModel for ScriptedProvider {
                         "Scripted continuation after tool result: {}",
                         truncate(&result_text, 300)
                     ))),
-                    Ok(StreamChunk::Final(FinalResponse { usage: Some(Usage { input_tokens: 10, output_tokens: 5, total_tokens: 15, cached_input_tokens: 0 }) })),
+                    Ok(StreamChunk::Final(FinalResponse {
+                        usage: Some(Usage {
+                            input_tokens: 10,
+                            output_tokens: 5,
+                            total_tokens: 15,
+                            cached_input_tokens: 0,
+                        }),
+                    })),
                 ]
             } else {
                 let user = last_user_text(&history).to_lowercase();
@@ -198,23 +227,50 @@ impl CompletionModel for ScriptedProvider {
                             "run_delayed_job",
                             serde_json::json!({"seconds": 2, "label": "proof"}),
                         ))),
-                        Ok(StreamChunk::Final(FinalResponse { usage: Some(Usage { input_tokens: 10, output_tokens: 5, total_tokens: 15, cached_input_tokens: 0 }) })),
+                        Ok(StreamChunk::Final(FinalResponse {
+                            usage: Some(Usage {
+                                input_tokens: 10,
+                                output_tokens: 5,
+                                total_tokens: 15,
+                                cached_input_tokens: 0,
+                            }),
+                        })),
                     ]
                 } else if let Some(pos) = user.find("read file ") {
-                    let path = user[pos + "read file ".len()..].trim().trim_matches('"').to_string();
+                    let path = user[pos + "read file ".len()..]
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
                     vec![
                         Ok(StreamChunk::ToolCall(ToolCall::new(
                             format!("scripted-call-{call_no}"),
                             "read",
                             serde_json::json!({"path": path}),
                         ))),
-                        Ok(StreamChunk::Final(FinalResponse { usage: Some(Usage { input_tokens: 10, output_tokens: 5, total_tokens: 15, cached_input_tokens: 0 }) })),
+                        Ok(StreamChunk::Final(FinalResponse {
+                            usage: Some(Usage {
+                                input_tokens: 10,
+                                output_tokens: 5,
+                                total_tokens: 15,
+                                cached_input_tokens: 0,
+                            }),
+                        })),
                     ]
                 } else {
                     let original = last_user_text(&history);
                     vec![
-                        Ok(StreamChunk::Text(format!("Scripted reply to: {}", truncate(&original, 500)))),
-                        Ok(StreamChunk::Final(FinalResponse { usage: Some(Usage { input_tokens: 10, output_tokens: 5, total_tokens: 15, cached_input_tokens: 0 }) })),
+                        Ok(StreamChunk::Text(format!(
+                            "Scripted reply to: {}",
+                            truncate(&original, 500)
+                        ))),
+                        Ok(StreamChunk::Final(FinalResponse {
+                            usage: Some(Usage {
+                                input_tokens: 10,
+                                output_tokens: 5,
+                                total_tokens: 15,
+                                cached_input_tokens: 0,
+                            }),
+                        })),
                     ]
                 }
             };
@@ -224,7 +280,9 @@ impl CompletionModel for ScriptedProvider {
 
 #[async_trait]
 impl ModelProvider for ScriptedProvider {
-    async fn list_models(&self) -> Result<Vec<ModelEntry>, Box<dyn std::error::Error + Send + Sync>> {
+    async fn list_models(
+        &self,
+    ) -> Result<Vec<ModelEntry>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(vec![Self::entry()])
     }
     async fn invoke_model(

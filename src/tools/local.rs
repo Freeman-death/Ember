@@ -42,7 +42,10 @@ impl Workspace {
         let resolved = resolve_lexically(&joined);
         let mut existing = resolved.clone();
         while !existing.exists() {
-            existing = existing.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("/"));
+            existing = existing
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("/"));
             if existing.exists() {
                 break;
             }
@@ -58,7 +61,10 @@ impl Workspace {
         if candidate == self.root || candidate.starts_with(&self.root) {
             Ok(candidate)
         } else {
-            Err(format!("path '{path}' escapes workspace {}", self.root.display()))
+            Err(format!(
+                "path '{path}' escapes workspace {}",
+                self.root.display()
+            ))
         }
     }
 }
@@ -87,7 +93,11 @@ fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
     } else {
-        format!("{}…[truncated {} chars]", s.chars().take(max_chars).collect::<String>(), s.chars().count() - max_chars)
+        format!(
+            "{}…[truncated {} chars]",
+            s.chars().take(max_chars).collect::<String>(),
+            s.chars().count() - max_chars
+        )
     }
 }
 
@@ -124,9 +134,17 @@ impl LocalTools {
         };
         match std::fs::read_to_string(&resolved) {
             Ok(content) => {
-                let max_lines = args.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(2000) as usize;
+                let max_lines = args
+                    .get("max_lines")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2000) as usize;
                 let lines: Vec<&str> = content.lines().collect();
-                let shown: Vec<String> = lines.iter().take(max_lines).enumerate().map(|(i, l)| format!("{}|{}", i + 1, l)).collect();
+                let shown: Vec<String> = lines
+                    .iter()
+                    .take(max_lines)
+                    .enumerate()
+                    .map(|(i, l)| format!("{}|{}", i + 1, l))
+                    .collect();
                 let mut out = shown.join("\n");
                 if lines.len() > max_lines {
                     out.push_str(&format!("\n…[{} more lines]", lines.len() - max_lines));
@@ -149,11 +167,18 @@ impl LocalTools {
             if depth > limit || out.len() > 1000 {
                 return;
             }
-            let Ok(entries) = std::fs::read_dir(dir) else { return };
-            let mut items: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut items: Vec<PathBuf> =
+                entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
             items.sort();
             for item in items {
-                let rel = item.strip_prefix(root).unwrap_or(&item).display().to_string();
+                let rel = item
+                    .strip_prefix(root)
+                    .unwrap_or(&item)
+                    .display()
+                    .to_string();
                 if item.is_dir() {
                     out.push(format!("{rel}/"));
                     walk(&item, root, depth + 1, limit, out);
@@ -164,7 +189,11 @@ impl LocalTools {
         }
         if resolved.is_dir() {
             walk(&resolved, &self.workspace.root, 0, depth_limit, &mut out);
-            if out.is_empty() { "(empty directory)".into() } else { out.join("\n") }
+            if out.is_empty() {
+                "(empty directory)".into()
+            } else {
+                out.join("\n")
+            }
         } else if resolved.exists() {
             resolved.display().to_string()
         } else {
@@ -193,7 +222,9 @@ impl LocalTools {
                     for entry in entries.flatten() {
                         let p = entry.path();
                         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        if p.is_dir() && (name == ".git" || name == "target" || name == "node_modules") {
+                        if p.is_dir()
+                            && (name == ".git" || name == "target" || name == "node_modules")
+                        {
                             continue;
                         }
                         stack.push(p);
@@ -207,7 +238,11 @@ impl LocalTools {
                     }
                     for (i, line) in content.lines().enumerate() {
                         if line.contains(query) {
-                            let rel = current.strip_prefix(&self.workspace.root).unwrap_or(&current).display().to_string();
+                            let rel = current
+                                .strip_prefix(&self.workspace.root)
+                                .unwrap_or(&current)
+                                .display()
+                                .to_string();
                             hits.push(format!("{rel}:{}: {}", i + 1, truncate(line.trim(), 300)));
                             if hits.len() > 200 {
                                 break;
@@ -261,7 +296,10 @@ impl LocalTools {
         };
         let count = content.matches(old).count();
         if count != 1 {
-            return format!("Error: edit target must occur exactly once (found {count}) in {}", resolved.display());
+            return format!(
+                "Error: edit target must occur exactly once (found {count}) in {}",
+                resolved.display()
+            );
         }
         let updated = content.replacen(old, new, 1);
         match std::fs::write(&resolved, updated) {
@@ -274,7 +312,11 @@ impl LocalTools {
         let Some(command) = arg_str(args, "command") else {
             return "Error: shell requires string arg 'command'".into();
         };
-        let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(120).min(600);
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(120)
+            .min(600);
         let cwd = match arg_str(args, "cwd") {
             Some(c) => match self.workspace.resolve_inside(c) {
                 Ok(p) => p,
@@ -292,7 +334,11 @@ impl LocalTools {
             // Strip secret-looking env vars from the child.
             for (k, _) in std::env::vars_os() {
                 let name = k.to_string_lossy().to_uppercase();
-                if name.contains("API_KEY") || name.contains("SECRET") || name.contains("TOKEN") || name.contains("PASSWORD") {
+                if name.contains("API_KEY")
+                    || name.contains("SECRET")
+                    || name.contains("TOKEN")
+                    || name.contains("PASSWORD")
+                {
                     cmd.env_remove(&k);
                 }
             }
@@ -307,7 +353,11 @@ impl LocalTools {
                 let stderr = truncate(&String::from_utf8_lossy(&output.stderr), 30_000);
                 format!(
                     "exit_code={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-                    output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()),
+                    output
+                        .status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".into()),
                     stdout,
                     stderr
                 )
@@ -333,10 +383,18 @@ macro_rules! sync_impl {
     ($ty:ty, $tool_name:literal, $desc:literal, $params:expr, $method:ident, $mutating:expr) => {
         #[async_trait]
         impl Tool<ChannelSender> for $ty {
-            fn name(&self) -> &str { $tool_name }
-            fn description(&self) -> &str { $desc }
-            fn parameters(&self) -> serde_json::Value { $params }
-            fn supports_sync(&self) -> bool { true }
+            fn name(&self) -> &str {
+                $tool_name
+            }
+            fn description(&self) -> &str {
+                $desc
+            }
+            fn parameters(&self) -> serde_json::Value {
+                $params
+            }
+            fn supports_sync(&self) -> bool {
+                true
+            }
             async fn execute(
                 &self,
                 _args: serde_json::Value,
@@ -354,7 +412,10 @@ macro_rules! sync_impl {
                 _context: &ToolContext<ChannelSender>,
             ) -> Option<ToolResult> {
                 if $mutating && !self.0.approve($tool_name, args) {
-                    return Some(result(id, format!("Error: user denied {} tool execution", $tool_name)));
+                    return Some(result(
+                        id,
+                        format!("Error: user denied {} tool execution", $tool_name),
+                    ));
                 }
                 let cloned_args = args.clone();
                 let tools = self.0.clone_shallow();
@@ -369,26 +430,45 @@ macro_rules! sync_impl {
 
 impl LocalTools {
     fn clone_shallow(&self) -> LocalTools {
-        LocalTools { workspace: self.workspace.clone(), approver: self.approver.clone() }
+        LocalTools {
+            workspace: self.workspace.clone(),
+            approver: self.approver.clone(),
+        }
     }
 }
 
-sync_impl!(ReadTool, "read",
+sync_impl!(
+    ReadTool,
+    "read",
     "Read a text file inside the workspace. Returns line-numbered content.",
     serde_json::json!({"type":"object","properties":{"path":{"type":"string","description":"File path relative to workspace"},"max_lines":{"type":"integer"}},"required":["path"]}),
-    do_read, false);
-sync_impl!(ListTool, "list",
+    do_read,
+    false
+);
+sync_impl!(
+    ListTool,
+    "list",
     "List files in the workspace (recursive, bounded).",
     serde_json::json!({"type":"object","properties":{"path":{"type":"string"},"max_depth":{"type":"integer"}}}),
-    do_list, false);
-sync_impl!(SearchTool, "search",
+    do_list,
+    false
+);
+sync_impl!(
+    SearchTool,
+    "search",
     "Search workspace text files for a literal string. Returns file:line matches.",
     serde_json::json!({"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]}),
-    do_search, false);
-sync_impl!(WriteTool, "write",
+    do_search,
+    false
+);
+sync_impl!(
+    WriteTool,
+    "write",
     "Write a text file inside the workspace (creates parent dirs). Requires approval.",
     serde_json::json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}),
-    do_write, true);
+    do_write,
+    true
+);
 sync_impl!(EditTool, "edit",
     "Replace exactly one occurrence of old_string with new_string in a workspace file. Requires approval.",
     serde_json::json!({"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["path","old_string","new_string"]}),
@@ -398,8 +478,14 @@ sync_impl!(ShellTool, "shell",
     serde_json::json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["command"]}),
     do_shell, true);
 
-pub fn local_tools(workspace: Arc<Workspace>, approver: Arc<dyn Approver>) -> Vec<Box<dyn Tool<ChannelSender>>> {
-    let mk = || LocalTools { workspace: workspace.clone(), approver: approver.clone() };
+pub fn local_tools(
+    workspace: Arc<Workspace>,
+    approver: Arc<dyn Approver>,
+) -> Vec<Box<dyn Tool<ChannelSender>>> {
+    let mk = || LocalTools {
+        workspace: workspace.clone(),
+        approver: approver.clone(),
+    };
     vec![
         Box::new(ReadTool(mk())) as Box<dyn Tool<ChannelSender>>,
         Box::new(ListTool(mk())),
@@ -413,7 +499,7 @@ pub fn local_tools(workspace: Arc<Workspace>, approver: Arc<dyn Approver>) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::approver::{FixedApprover, Decision};
+    use crate::approver::{Decision, FixedApprover};
 
     fn tools(dir: &Path) -> LocalTools {
         LocalTools {
@@ -426,17 +512,22 @@ mod tests {
     fn read_write_edit_search_roundtrip_and_escape_rejected() {
         let dir = tempfile::tempdir().expect("td");
         let t = tools(dir.path());
-        let w = t.do_write(&serde_json::json!({"path":"a/b.txt","content":"hello ember\nsecond line\n"}));
+        let w = t.do_write(
+            &serde_json::json!({"path":"a/b.txt","content":"hello ember\nsecond line\n"}),
+        );
         assert!(w.starts_with("Wrote"), "{w}");
         let r = t.do_read(&serde_json::json!({"path":"a/b.txt"}));
         assert!(r.contains("hello ember"), "{r}");
-        let e = t.do_edit(&serde_json::json!({"path":"a/b.txt","old_string":"second","new_string":"third"}));
+        let e = t.do_edit(
+            &serde_json::json!({"path":"a/b.txt","old_string":"second","new_string":"third"}),
+        );
         assert!(e.starts_with("Edited"), "{e}");
         let s = t.do_search(&serde_json::json!({"query":"third"}));
         assert!(s.contains("b.txt:2"), "{s}");
         let escape = t.do_read(&serde_json::json!({"path":"../outside.txt"}));
         assert!(escape.starts_with("Error:"), "{escape}");
-        let abs_escape = t.do_write(&serde_json::json!({"path":"/tmp/ember-escape.txt","content":"x"}));
+        let abs_escape =
+            t.do_write(&serde_json::json!({"path":"/tmp/ember-escape.txt","content":"x"}));
         assert!(abs_escape.starts_with("Error:"), "{abs_escape}");
     }
 }

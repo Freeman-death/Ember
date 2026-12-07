@@ -10,9 +10,13 @@
 
 use ember::agent::{Session, TurnStats};
 use ember::approver::PolicyApprover;
-use ember::config::{env_flag, resolve_data_dir, resolve_db_path, resolve_openrouter_key, AppConfig};
+use ember::config::{
+    env_flag, resolve_data_dir, resolve_db_path, resolve_openrouter_key, AppConfig,
+};
 use ember::provider::openrouter::OpenRouterProvider;
-use ember::provider::{ProviderRegistry, FAKE_PROVIDER_ID, OPENROUTER_PROVIDER_ID, SCRIPTED_MODEL_ID};
+use ember::provider::{
+    ProviderRegistry, FAKE_PROVIDER_ID, OPENROUTER_PROVIDER_ID, SCRIPTED_MODEL_ID,
+};
 use ember::tools::job::run_job_worker;
 use std::io::Write;
 use std::path::PathBuf;
@@ -42,13 +46,21 @@ fn print_help() {
     println!("  ember --once \"<prompt>\"        send one prompt and exit");
     println!("  ember --resume                 deliver pending job results for the saved thread, then exit");
     println!("  ember --doctor                 check workspace, database, credentials (redacted), provider");
-    println!("  ember --models [--limit N]     list tool-capable models from the selected provider");
+    println!(
+        "  ember --models [--limit N]     list tool-capable models from the selected provider"
+    );
     println!();
     println!("Options:");
-    println!("  --workspace <path>             project workspace root (default: current directory)");
-    println!("  --provider <id>                provider id (default: openrouter; scripted with --fake)");
+    println!(
+        "  --workspace <path>             project workspace root (default: current directory)"
+    );
+    println!(
+        "  --provider <id>                provider id (default: openrouter; scripted with --fake)"
+    );
     println!("  --model <id>                   model id override");
-    println!("  --permission-mode <mode>       ask | allow | deny for mutating tools (default: ask)");
+    println!(
+        "  --permission-mode <mode>       ask | allow | deny for mutating tools (default: ask)"
+    );
     println!("  --fake                         use the deterministic offline scripted model");
     println!("  -h, --help                     this help");
     println!();
@@ -62,7 +74,10 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     // extracted wherever they occur and every remaining bare token joins
     // the prompt. (Previously `--once` swallowed all trailing flags as
     // prompt text.)
-    let mut cli = Cli { models_limit: 50, ..Default::default() };
+    let mut cli = Cli {
+        models_limit: 50,
+        ..Default::default()
+    };
     let mut prompt_words: Vec<String> = Vec::new();
     let mut want_once = false;
     let mut i = 0;
@@ -108,7 +123,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 cli.model = Some(other.trim_start_matches("--model=").to_string());
             }
             other if other.starts_with("--permission-mode=") => {
-                cli.permission_mode = Some(other.trim_start_matches("--permission-mode=").to_string());
+                cli.permission_mode =
+                    Some(other.trim_start_matches("--permission-mode=").to_string());
             }
             other if other.starts_with("--") => return Err(format!("unknown argument: {other}")),
             other => prompt_words.push(other.to_string()),
@@ -121,7 +137,10 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         }
         cli.once = Some(prompt_words.join(" "));
     } else if !prompt_words.is_empty() {
-        return Err(format!("unexpected argument(s): {}", prompt_words.join(" ")));
+        return Err(format!(
+            "unexpected argument(s): {}",
+            prompt_words.join(" ")
+        ));
     }
     Ok(cli)
 }
@@ -132,13 +151,22 @@ fn build_config(cli: &Cli) -> AppConfig {
     let workspace = cli
         .workspace
         .clone()
-        .or_else(|| std::env::var("EMBER_WORKSPACE").ok().filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| {
+            std::env::var("EMBER_WORKSPACE")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let fake = cli.fake || env_flag("EMBER_FAKE_MODEL");
     let permission_mode = cli
         .permission_mode
         .clone()
-        .or_else(|| std::env::var("EMBER_PERMISSION_MODE").ok().filter(|v| !v.is_empty()))
+        .or_else(|| {
+            std::env::var("EMBER_PERMISSION_MODE")
+                .ok()
+                .filter(|v| !v.is_empty())
+        })
         .unwrap_or_else(|| "ask".to_string());
     let settings = {
         let path = data_dir.join("settings.json");
@@ -173,7 +201,12 @@ async fn run_doctor(
     println!("Ember doctor");
     println!("  version: {VERSION}");
     let ws = &config.workspace;
-    println!("  workspace: {} (exists={}, writable={})", ws.display(), ws.exists(), is_writable(ws));
+    println!(
+        "  workspace: {} (exists={}, writable={})",
+        ws.display(),
+        ws.exists(),
+        is_writable(ws)
+    );
     println!("  data_dir: {}", config.data_dir.display());
     println!("  db_path: {}", config.db_path.display());
     match ember::store::Db::open(&config.db_path) {
@@ -183,21 +216,40 @@ async fn run_doctor(
     let key = resolve_openrouter_key();
     match &key {
         Some(k) => println!("  openrouter_key: present (len={})", k.len()),
-        None => println!("  openrouter_key: absent (live OpenRouter calls will fail; --fake works offline)"),
+        None => println!(
+            "  openrouter_key: absent (live OpenRouter calls will fail; --fake works offline)"
+        ),
     }
     println!("  permission_mode: {}", config.permission_mode);
     println!("  fake_model: {}", config.fake_model);
 
     // Provider catalog (live; /models is public but we send the key if present).
     let mut registry = ProviderRegistry::new();
-    registry.register(OPENROUTER_PROVIDER_ID, "OpenRouter", Arc::new(OpenRouterProvider::new(key.clone())));
+    registry.register(
+        OPENROUTER_PROVIDER_ID,
+        "OpenRouter",
+        Arc::new(OpenRouterProvider::new(key.clone())),
+    );
     if config.fake_model {
-        registry.register(FAKE_PROVIDER_ID, "Scripted", Arc::new(ember::provider::ScriptedProvider::default()));
+        registry.register(
+            FAKE_PROVIDER_ID,
+            "Scripted",
+            Arc::new(ember::provider::ScriptedProvider::default()),
+        );
     }
-    let selection = ember::agent::initial_selection(config, &registry, cli_provider, cli_model).await;
-    println!("  selected: {}/{}", selection.provider_id, selection.model_id.clone().unwrap_or_else(|| "<first catalog entry>".into()));
+    let selection =
+        ember::agent::initial_selection(config, &registry, cli_provider, cli_model).await;
+    println!(
+        "  selected: {}/{}",
+        selection.provider_id,
+        selection
+            .model_id
+            .clone()
+            .unwrap_or_else(|| "<first catalog entry>".into())
+    );
     if let Some(provider) = registry.get(&selection.provider_id) {
-        match tokio::time::timeout(std::time::Duration::from_secs(30), provider.list_models()).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), provider.list_models()).await
+        {
             Ok(Ok(models)) => {
                 println!("  provider_catalog: {} tool-capable models", models.len());
                 for m in models.iter().take(5) {
@@ -231,7 +283,11 @@ fn is_writable(path: &std::path::Path) -> bool {
 async fn run_list_models(config: &AppConfig, limit: usize, cli_provider: Option<String>) -> i32 {
     let mut registry = ProviderRegistry::new();
     if config.fake_model {
-        registry.register(FAKE_PROVIDER_ID, "Scripted", Arc::new(ember::provider::ScriptedProvider::default()));
+        registry.register(
+            FAKE_PROVIDER_ID,
+            "Scripted",
+            Arc::new(ember::provider::ScriptedProvider::default()),
+        );
     } else {
         registry.register(
             OPENROUTER_PROVIDER_ID,
@@ -242,7 +298,11 @@ async fn run_list_models(config: &AppConfig, limit: usize, cli_provider: Option<
     let provider_id = cli_provider
         .or_else(|| config.current_settings().provider_id)
         .unwrap_or_else(|| {
-            if config.fake_model { FAKE_PROVIDER_ID.into() } else { OPENROUTER_PROVIDER_ID.into() }
+            if config.fake_model {
+                FAKE_PROVIDER_ID.into()
+            } else {
+                OPENROUTER_PROVIDER_ID.into()
+            }
         });
     let Some(provider) = registry.get(&provider_id) else {
         eprintln!("unknown provider '{provider_id}'");
@@ -250,9 +310,16 @@ async fn run_list_models(config: &AppConfig, limit: usize, cli_provider: Option<
     };
     match provider.list_models().await {
         Ok(models) => {
-            println!("{provider_id}: {} tool-capable models (showing {})", models.len(), limit.min(models.len()));
+            println!(
+                "{provider_id}: {} tool-capable models (showing {})",
+                models.len(),
+                limit.min(models.len())
+            );
             for m in models.iter().take(limit) {
-                println!("  {}  ({} ctx)  {}", m.model_id, m.context_window, m.display_name);
+                println!(
+                    "  {}  ({} ctx)  {}",
+                    m.model_id, m.context_window, m.display_name
+                );
             }
             0
         }
@@ -278,7 +345,10 @@ async fn run_repl(session: &mut Session) -> i32 {
     }
 
     let sel = session.current_selection();
-    println!("Ember {VERSION} — workspace {}", session.config.workspace.display());
+    println!(
+        "Ember {VERSION} — workspace {}",
+        session.config.workspace.display()
+    );
     println!(
         "model: {}/{}  ·  thread: {}",
         sel.provider_id,
@@ -327,9 +397,17 @@ async fn run_repl(session: &mut Session) -> i32 {
             }
             "/status" => {
                 let s = session.current_selection();
-                let pending = session.db.pending_jobs_for_thread(&session.thread_id()).unwrap_or_default();
+                let pending = session
+                    .db
+                    .pending_jobs_for_thread(&session.thread_id())
+                    .unwrap_or_default();
                 println!("provider: {}", s.provider_id);
-                println!("model: {}", s.model_id.clone().unwrap_or_else(|| "<first catalog entry>".into()));
+                println!(
+                    "model: {}",
+                    s.model_id
+                        .clone()
+                        .unwrap_or_else(|| "<first catalog entry>".into())
+                );
                 println!("thread: {}", session.thread_id());
                 println!("workspace: {}", session.config.workspace.display());
                 println!("pending_jobs: {}", pending.len());
@@ -421,7 +499,10 @@ async fn run_async(cli: Cli) -> i32 {
                 0
             }
             Ok(None) => {
-                println!("Nothing to resume: no pending jobs for thread {}.", session.thread_id());
+                println!(
+                    "Nothing to resume: no pending jobs for thread {}.",
+                    session.thread_id()
+                );
                 0
             }
             Err(e) => {

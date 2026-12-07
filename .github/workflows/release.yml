@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  gate:
+    name: Gate (tag version + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          TAG_VERSION="${TAG#v}"
+          CARGO_VERSION="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "${CARGO_VERSION}" ]; then
+            echo "ERROR: could not extract package version from Cargo.toml"
+            exit 1
+          fi
+          if [ "${TAG_VERSION}" != "${CARGO_VERSION}" ]; then
+            echo "ERROR: tag ${TAG} (version ${TAG_VERSION}) does not match Cargo.toml package version ${CARGO_VERSION}"
+            echo "Update Cargo.toml [package] version to ${TAG_VERSION} or re-tag as v${CARGO_VERSION}"
+            exit 1
+          fi
+          echo "Tag ${TAG} matches Cargo.toml version ${CARGO_VERSION}"
+
+      - name: Run fmt, clippy, and tests
+        uses: ./.github/actions/rust-test
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: gate
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package release tarball and checksum
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          PLATFORM="${{ matrix.platform }}"
+          STAGING="ember-${VERSION}-${PLATFORM}"
+          mkdir -p "${STAGING}"
+          cp "target/${{ matrix.target }}/release/ember" "${STAGING}/ember"
+          cp README.md "${STAGING}/README.md"
+          tar -czf "${STAGING}.tar.gz" "${STAGING}"
+          STAGING="${STAGING}" python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          staging = os.environ["STAGING"]
+          tarball = pathlib.Path(f"{staging}.tar.gz")
+          digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+          pathlib.Path(f"{tarball.name}.sha256").write_text(f"{digest}  {tarball.name}\n")
+          PY
+          ls -lh "${STAGING}.tar.gz" "${STAGING}.tar.gz.sha256"
+          cat "${STAGING}.tar.gz.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.ref_name }}-${{ matrix.platform }}
+          path: |
+            ember-*.tar.gz
+            ember-*.tar.gz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ARGS=(--title "Ember ${TAG}" --generate-notes)
+          case "${TAG}" in
+            *-*) ARGS+=(--prerelease) ;;
+          esac
+          ls -lh ember-*.tar.gz ember-*.tar.gz.sha256
+          gh release create "${TAG}" "${ARGS[@]}" ember-*.tar.gz ember-*.tar.gz.sha256

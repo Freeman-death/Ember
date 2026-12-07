@@ -146,4 +146,14 @@ Recorded as implemented and exercised during the P0 build (re-run
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.
 
+## Development pipeline
+
+Four stages — DESIGN, BUILD, TEST, SHIP: every push/PR is formatted,
+linted, and tested (including the P0 restart test), and a release is
+published only from a `vVERSION` git tag matching `Cargo.toml` after
+TEST passes, with macOS arm64 and Linux x86_64 tarballs plus SHA-256
+checksums. See [docs/PIPELINE.md](docs/PIPELINE.md) for the commands,
+how to cut a release, failure semantics, installing from a tarball,
+and current limitations.
+
 License: Apache-2.0 (matching upstream Infinity).

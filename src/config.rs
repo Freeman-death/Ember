@@ -113,12 +113,11 @@ fn parse_env_file(path: &Path) -> HashMap<String, String> {
         let line = line.strip_prefix("export ").unwrap_or(line);
         if let Some((k, v)) = line.split_once('=') {
             let mut val = v.trim().to_string();
-            if (val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\''))
+            if ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+                && val.len() >= 2
             {
-                if val.len() >= 2 {
-                    val = val[1..val.len() - 1].to_string();
-                }
+                val = val[1..val.len() - 1].to_string();
             }
             out.insert(k.trim().to_string(), val);
         }

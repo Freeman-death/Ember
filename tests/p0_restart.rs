@@ -48,8 +48,7 @@ struct JobRow {
 }
 
 fn read_lossy(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .unwrap_or_else(|e| format!("<unreadable {:?}: {}>", path, e))
+    std::fs::read_to_string(path).unwrap_or_else(|e| format!("<unreadable {:?}: {}>", path, e))
 }
 
 /// Extract `"thread_id": "<value>"` from settings.json without needing a
@@ -251,8 +250,8 @@ fn poll_for_pending_job(
 fn assert_final_db(db_path: &Path, thread_id: &str, context: &str) -> JobRow {
     let conn = open_db_readonly(db_path)
         .unwrap_or_else(|e| panic!("{context}: cannot open db {:?}: {e}", db_path));
-    let rows = query_jobs(&conn)
-        .unwrap_or_else(|e| panic!("{context}: cannot query jobs table: {e};"));
+    let rows =
+        query_jobs(&conn).unwrap_or_else(|e| panic!("{context}: cannot query jobs table: {e};"));
     let mine: Vec<&JobRow> = rows.iter().filter(|r| r.thread_id == thread_id).collect();
     assert_eq!(
         mine.len(),
@@ -316,8 +315,13 @@ fn p0_restart_resume_delayed_job_exactly_once() {
     );
 
     // --- 2. Kill the agent while the job is pending/running ---------------
-    let (pending, thread_id) =
-        poll_for_pending_job(&mut child, &db_path, &settings_path, &once_stdout, &once_stderr);
+    let (pending, thread_id) = poll_for_pending_job(
+        &mut child,
+        &db_path,
+        &settings_path,
+        &once_stdout,
+        &once_stderr,
+    );
     assert!(
         pending.delivered_at.is_none(),
         "pre-kill snapshot must be undelivered, got {pending:?}"

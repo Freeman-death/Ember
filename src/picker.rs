@@ -35,9 +35,19 @@ fn pick_fallback(title: &str, items: &[PickerItem], initial: usize) -> Option<us
     let _ = writeln!(err, "\n{title}");
     for (i, item) in items.iter().enumerate() {
         let marker = if i == initial { "*" } else { " " };
-        let _ = writeln!(err, "  {marker} {}. {} {}", i + 1, item.title, item.subtitle);
+        let _ = writeln!(
+            err,
+            "  {marker} {}. {} {}",
+            i + 1,
+            item.title,
+            item.subtitle
+        );
     }
-    let _ = write!(err, "Enter number (default {}), or 0 to cancel: ", initial + 1);
+    let _ = write!(
+        err,
+        "Enter number (default {}), or 0 to cancel: ",
+        initial + 1
+    );
     let _ = err.flush();
     drop(err);
     let mut line = String::new();
@@ -60,7 +70,7 @@ fn pick_terminal(title: &str, items: &[PickerItem], initial: usize) -> Option<us
         cursor,
         event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
         execute,
-        style::{Attribute, Print, ResetColor, SetAttribute, SetForegroundColor, Color},
+        style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
         terminal::{self, ClearType},
     };
     let mut stderr = std::io::stderr();
@@ -70,21 +80,42 @@ fn pick_terminal(title: &str, items: &[PickerItem], initial: usize) -> Option<us
     let mut selected = initial.min(items.len().saturating_sub(1));
     let window = 15usize;
     let result = loop {
-        let start = if selected >= window { selected + 1 - window } else { 0 };
+        let start = if selected >= window {
+            selected + 1 - window
+        } else {
+            0
+        };
         let end = (start + window).min(items.len());
-        let _ = execute!(stderr, cursor::MoveToColumn(0), terminal::Clear(ClearType::All));
+        let _ = execute!(
+            stderr,
+            cursor::MoveToColumn(0),
+            terminal::Clear(ClearType::All)
+        );
         let _ = write!(stderr, "{title}\r\n");
-        let _ = write!(stderr, "Use ↑/↓ (or j/k), Enter to select, Esc to cancel\r\n");
+        let _ = write!(
+            stderr,
+            "Use ↑/↓ (or j/k), Enter to select, Esc to cancel\r\n"
+        );
         for (i, item) in items.iter().enumerate().take(end).skip(start) {
             if i == selected {
-                let _ = execute!(stderr, SetForegroundColor(Color::Cyan), SetAttribute(Attribute::Bold));
+                let _ = execute!(
+                    stderr,
+                    SetForegroundColor(Color::Cyan),
+                    SetAttribute(Attribute::Bold)
+                );
                 let _ = write!(stderr, "❯ {}. {} {}\r\n", i + 1, item.title, item.subtitle);
                 let _ = execute!(stderr, ResetColor, SetAttribute(Attribute::Reset));
             } else {
                 let _ = write!(stderr, "  {}. {} {}\r\n", i + 1, item.title, item.subtitle);
             }
         }
-        let _ = write!(stderr, "{}..{} of {} (Enter confirms)\r\n", start + 1, end, items.len());
+        let _ = write!(
+            stderr,
+            "{}..{} of {} (Enter confirms)\r\n",
+            start + 1,
+            end,
+            items.len()
+        );
         let _ = stderr.flush();
         let ev = match event::read() {
             Ok(e) => e,

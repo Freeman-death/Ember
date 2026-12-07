@@ -138,8 +138,10 @@ impl Db {
             std::fs::create_dir_all(parent).map_err(err)?;
         }
         let conn = Connection::open(path).map_err(err)?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(err)?;
-        conn.pragma_update(None, "busy_timeout", 5000).map_err(err)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(err)?;
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(err)?;
         conn.execute_batch(SCHEMA).map_err(err)?;
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
@@ -170,7 +172,11 @@ impl Db {
         Ok(n == 1)
     }
 
-    pub fn get_job(&self, thread_id: &str, tool_call_id: &str) -> Result<Option<JobRecord>, SqliteStoreError> {
+    pub fn get_job(
+        &self,
+        thread_id: &str,
+        tool_call_id: &str,
+    ) -> Result<Option<JobRecord>, SqliteStoreError> {
         let conn = self.lock()?;
         let row = conn
             .query_row(
@@ -201,7 +207,10 @@ impl Db {
         Ok(row)
     }
 
-    pub fn pending_jobs_for_thread(&self, thread_id: &str) -> Result<Vec<JobRecord>, SqliteStoreError> {
+    pub fn pending_jobs_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<JobRecord>, SqliteStoreError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
@@ -237,7 +246,12 @@ impl Db {
     }
 
     /// Transition dispatched -> running and count the execution exactly once.
-    pub fn mark_job_running(&self, thread_id: &str, tool_call_id: &str, pid: i64) -> Result<bool, SqliteStoreError> {
+    pub fn mark_job_running(
+        &self,
+        thread_id: &str,
+        tool_call_id: &str,
+        pid: i64,
+    ) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
         let n = conn
             .execute(
@@ -248,7 +262,12 @@ impl Db {
         Ok(n == 1)
     }
 
-    pub fn set_job_pid(&self, thread_id: &str, tool_call_id: &str, pid: i64) -> Result<(), SqliteStoreError> {
+    pub fn set_job_pid(
+        &self,
+        thread_id: &str,
+        tool_call_id: &str,
+        pid: i64,
+    ) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE jobs SET worker_pid=?3, updated_at=?4 WHERE thread_id=?1 AND tool_call_id=?2",
@@ -258,7 +277,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn complete_job(&self, thread_id: &str, tool_call_id: &str, result: &str) -> Result<(), SqliteStoreError> {
+    pub fn complete_job(
+        &self,
+        thread_id: &str,
+        tool_call_id: &str,
+        result: &str,
+    ) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE jobs SET status='done', result_text=?3, updated_at=?4 WHERE thread_id=?1 AND tool_call_id=?2",
@@ -268,7 +292,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn fail_job(&self, thread_id: &str, tool_call_id: &str, error: &str) -> Result<(), SqliteStoreError> {
+    pub fn fail_job(
+        &self,
+        thread_id: &str,
+        tool_call_id: &str,
+        error: &str,
+    ) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE jobs SET status='failed', error_text=?3, updated_at=?4 WHERE thread_id=?1 AND tool_call_id=?2",
@@ -278,7 +307,11 @@ impl Db {
         Ok(())
     }
 
-    pub fn mark_job_delivered(&self, thread_id: &str, tool_call_id: &str) -> Result<(), SqliteStoreError> {
+    pub fn mark_job_delivered(
+        &self,
+        thread_id: &str,
+        tool_call_id: &str,
+    ) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE jobs SET delivered_at=?3, updated_at=?3 WHERE thread_id=?1 AND tool_call_id=?2 AND delivered_at IS NULL",
@@ -294,7 +327,9 @@ impl Db {
             format!(
                 "Error: delayed job '{}' failed: {}",
                 job.label,
-                job.error_text.clone().unwrap_or_else(|| "unknown error".into())
+                job.error_text
+                    .clone()
+                    .unwrap_or_else(|| "unknown error".into())
             )
         } else {
             job.result_text
@@ -338,7 +373,11 @@ impl ConversationStore for SqliteConversationStore {
     async fn thread_exists(&self, thread_id: &ThreadId<str>) -> Result<bool, Self::Error> {
         let conn = self.0.lock()?;
         let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM threads WHERE thread_id=?1", params![thread_id.as_str()], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM threads WHERE thread_id=?1",
+                params![thread_id.as_str()],
+                |r| r.get(0),
+            )
             .map_err(err)?;
         Ok(n > 0)
     }
@@ -359,7 +398,9 @@ impl ConversationStore for SqliteConversationStore {
             .prepare("SELECT message_json FROM messages WHERE thread_id=?1 ORDER BY ord ASC LIMIT ?2 OFFSET ?3")
             .map_err(err)?;
         let rows = stmt
-            .query_map(params![session_id.as_str(), limit, start], |r| r.get::<_, String>(0))
+            .query_map(params![session_id.as_str(), limit, start], |r| {
+                r.get::<_, String>(0)
+            })
             .map_err(err)?;
         let mut out = Vec::new();
         for row in rows {
@@ -377,17 +418,21 @@ impl ConversationStore for SqliteConversationStore {
     ) -> Result<(), Self::Error> {
         let mut conn = self.0.lock()?;
         let tx = conn.transaction().map_err(err)?;
-        let mut next: i64 = tx
-            .query_row("SELECT COALESCE(MAX(ord)+1,0) FROM messages WHERE thread_id=?1", params![session_id.as_str()], |r| r.get(0))
+        let start: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(ord)+1,0) FROM messages WHERE thread_id=?1",
+                params![session_id.as_str()],
+                |r| r.get(0),
+            )
             .map_err(err)?;
-        for (msg, dedup_id) in &messages {
+        for (offset, (msg, dedup_id)) in messages.iter().enumerate() {
+            let next = start + offset as i64;
             let json = serde_json::to_string(msg).map_err(err)?;
             tx.execute(
                 "INSERT INTO messages (thread_id, ord, dedup_id, message_json) VALUES (?1,?2,?3,?4)",
                 params![session_id.as_str(), next, dedup_id, json],
             )
             .map_err(err)?;
-            next += 1;
         }
         tx.commit().map_err(err)?;
         Ok(())
@@ -407,7 +452,11 @@ impl ConversationStore for SqliteConversationStore {
         };
         let conn = self.0.lock()?;
         let root: String = conn
-            .query_row("SELECT root_thread_id FROM threads WHERE thread_id=?1", params![parent_thread_id.as_str()], |r| r.get(0))
+            .query_row(
+                "SELECT root_thread_id FROM threads WHERE thread_id=?1",
+                params![parent_thread_id.as_str()],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(err)?
             .unwrap_or_else(|| parent_thread_id.as_str().to_string());
@@ -424,13 +473,23 @@ impl ConversationStore for SqliteConversationStore {
     }
     async fn close_thread(&self, thread_id: &ThreadId<str>) -> Result<(), Self::Error> {
         let conn = self.0.lock()?;
-        conn.execute("UPDATE threads SET closed=1 WHERE thread_id=?1", params![thread_id.as_str()]).map_err(err)?;
+        conn.execute(
+            "UPDATE threads SET closed=1 WHERE thread_id=?1",
+            params![thread_id.as_str()],
+        )
+        .map_err(err)?;
         Ok(())
     }
-    async fn is_subscription_event_thread(&self, thread_id: &ThreadId<str>) -> Result<bool, Self::Error> {
+    async fn is_subscription_event_thread(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<bool, Self::Error> {
         self.flag(thread_id, "is_subscription").await
     }
-    async fn is_fresh_context_thread(&self, thread_id: &ThreadId<str>) -> Result<bool, Self::Error> {
+    async fn is_fresh_context_thread(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<bool, Self::Error> {
         self.flag(thread_id, "fresh_context").await
     }
 
@@ -443,7 +502,12 @@ impl ConversationStore for SqliteConversationStore {
             .query_row(
                 "SELECT parent_thread_id, spawn_tool_call_id FROM threads WHERE thread_id=?1",
                 params![thread_id.as_str()],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
             )
             .optional()
             .map_err(err)?;
@@ -472,7 +536,9 @@ impl ConversationStore for SqliteConversationStore {
                 )
                 .optional()
                 .map_err(err)?;
-            let Some((Some(parent), order)) = row else { break };
+            let Some((Some(parent), order)) = row else {
+                break;
+            };
             result.push((ThreadId::from(parent.clone()), order.unwrap_or(0)));
             current = parent;
         }
@@ -480,27 +546,50 @@ impl ConversationStore for SqliteConversationStore {
         Ok(result)
     }
 
-    async fn mark_thread_as_compaction(&self, thread_id: &ThreadId<str>) -> Result<(), Self::Error> {
+    async fn mark_thread_as_compaction(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<(), Self::Error> {
         let conn = self.0.lock()?;
-        conn.execute("UPDATE threads SET is_compaction=1 WHERE thread_id=?1", params![thread_id.as_str()]).map_err(err)?;
+        conn.execute(
+            "UPDATE threads SET is_compaction=1 WHERE thread_id=?1",
+            params![thread_id.as_str()],
+        )
+        .map_err(err)?;
         Ok(())
     }
     async fn is_compaction_thread(&self, thread_id: &ThreadId<str>) -> Result<bool, Self::Error> {
         self.flag(thread_id, "is_compaction").await
     }
-    async fn get_thread_spawn_order(&self, thread_id: &ThreadId<str>) -> Result<Option<i64>, Self::Error> {
+    async fn get_thread_spawn_order(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<Option<i64>, Self::Error> {
         let conn = self.0.lock()?;
         let v = conn
-            .query_row("SELECT spawn_message_order FROM threads WHERE thread_id=?1", params![thread_id.as_str()], |r| r.get::<_, Option<i64>>(0))
+            .query_row(
+                "SELECT spawn_message_order FROM threads WHERE thread_id=?1",
+                params![thread_id.as_str()],
+                |r| r.get::<_, Option<i64>>(0),
+            )
             .optional()
             .map_err(err)?;
         Ok(v.flatten())
     }
 
-    async fn save_compaction_summary(&self, thread_id: &ThreadId<str>, summary: &str, up_to_order: i64) -> Result<(), Self::Error> {
+    async fn save_compaction_summary(
+        &self,
+        thread_id: &ThreadId<str>,
+        summary: &str,
+        up_to_order: i64,
+    ) -> Result<(), Self::Error> {
         let conn = self.0.lock()?;
         let next: i64 = conn
-            .query_row("SELECT COALESCE(MAX(ord)+1,0) FROM compactions WHERE thread_id=?1", params![thread_id.as_str()], |r| r.get(0))
+            .query_row(
+                "SELECT COALESCE(MAX(ord)+1,0) FROM compactions WHERE thread_id=?1",
+                params![thread_id.as_str()],
+                |r| r.get(0),
+            )
             .map_err(err)?;
         conn.execute(
             "INSERT INTO compactions (thread_id, ord, up_to_order, summary) VALUES (?1,?2,?3,?4)",
@@ -539,16 +628,27 @@ impl ConversationStore for SqliteConversationStore {
 }
 
 impl SqliteConversationStore {
-    async fn flag(&self, thread_id: &ThreadId<str>, column: &str) -> Result<bool, SqliteStoreError> {
+    async fn flag(
+        &self,
+        thread_id: &ThreadId<str>,
+        column: &str,
+    ) -> Result<bool, SqliteStoreError> {
         // column is from a fixed internal allowlist of literal names.
-        let allowed = ["closed", "is_subscription", "is_compaction", "fresh_context"];
+        let allowed = [
+            "closed",
+            "is_subscription",
+            "is_compaction",
+            "fresh_context",
+        ];
         if !allowed.contains(&column) {
             return Err(err("bad flag column"));
         }
         let conn = self.0.lock()?;
         let sql = format!("SELECT {column} FROM threads WHERE thread_id=?1");
         let v = conn
-            .query_row(&sql, params![thread_id.as_str()], |r| r.get::<_, Option<i64>>(0))
+            .query_row(&sql, params![thread_id.as_str()], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
             .optional()
             .map_err(err)?;
         Ok(v.flatten().unwrap_or(0) != 0)
@@ -559,10 +659,17 @@ impl SqliteConversationStore {
 impl StateStore for SqliteStateStore {
     type Error = SqliteStoreError;
 
-    async fn get_processed_ids(&self, thread_id: &ThreadId<str>) -> Result<HashSet<String>, Self::Error> {
+    async fn get_processed_ids(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<HashSet<String>, Self::Error> {
         let conn = self.0.lock()?;
-        let mut stmt = conn.prepare("SELECT message_id FROM processed_ids WHERE thread_id=?1").map_err(err)?;
-        let rows = stmt.query_map(params![thread_id.as_str()], |r| r.get::<_, String>(0)).map_err(err)?;
+        let mut stmt = conn
+            .prepare("SELECT message_id FROM processed_ids WHERE thread_id=?1")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![thread_id.as_str()], |r| r.get::<_, String>(0))
+            .map_err(err)?;
         let mut out = HashSet::new();
         for row in rows {
             out.insert(row.map_err(err)?);
@@ -570,7 +677,11 @@ impl StateStore for SqliteStateStore {
         Ok(out)
     }
 
-    async fn add_processed_message_ids(&self, thread_id: &ThreadId<str>, message_ids: Vec<String>) -> Result<(), Self::Error> {
+    async fn add_processed_message_ids(
+        &self,
+        thread_id: &ThreadId<str>,
+        message_ids: Vec<String>,
+    ) -> Result<(), Self::Error> {
         let conn = self.0.lock()?;
         for id in &message_ids {
             conn.execute(
@@ -582,10 +693,17 @@ impl StateStore for SqliteStateStore {
         Ok(())
     }
 
-    async fn get_metadata(&self, root_thread_id: &ThreadId<str>) -> Result<Option<serde_json::Value>, Self::Error> {
+    async fn get_metadata(
+        &self,
+        root_thread_id: &ThreadId<str>,
+    ) -> Result<Option<serde_json::Value>, Self::Error> {
         let conn = self.0.lock()?;
         let v = conn
-            .query_row("SELECT value_json FROM metadata WHERE root_thread_id=?1", params![root_thread_id.as_str()], |r| r.get::<_, String>(0))
+            .query_row(
+                "SELECT value_json FROM metadata WHERE root_thread_id=?1",
+                params![root_thread_id.as_str()],
+                |r| r.get::<_, String>(0),
+            )
             .optional()
             .map_err(err)?;
         match v {
@@ -594,7 +712,11 @@ impl StateStore for SqliteStateStore {
         }
     }
 
-    async fn set_metadata(&self, root_thread_id: &ThreadId<str>, metadata: serde_json::Value) -> Result<(), Self::Error> {
+    async fn set_metadata(
+        &self,
+        root_thread_id: &ThreadId<str>,
+        metadata: serde_json::Value,
+    ) -> Result<(), Self::Error> {
         let conn = self.0.lock()?;
         let text = serde_json::to_string(&metadata).map_err(err)?;
         conn.execute(
@@ -605,10 +727,17 @@ impl StateStore for SqliteStateStore {
         Ok(())
     }
 
-    async fn get_active_subscriptions(&self, thread_id: &ThreadId<str>) -> Result<Vec<rap_protocol::ToolCallId>, Self::Error> {
+    async fn get_active_subscriptions(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<Vec<rap_protocol::ToolCallId>, Self::Error> {
         let conn = self.0.lock()?;
-        let mut stmt = conn.prepare("SELECT tool_call_id FROM subscriptions WHERE thread_id=?1").map_err(err)?;
-        let rows = stmt.query_map(params![thread_id.as_str()], |r| r.get::<_, String>(0)).map_err(err)?;
+        let mut stmt = conn
+            .prepare("SELECT tool_call_id FROM subscriptions WHERE thread_id=?1")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![thread_id.as_str()], |r| r.get::<_, String>(0))
+            .map_err(err)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(rap_protocol::ToolCallId::from(row.map_err(err)?));
@@ -616,7 +745,11 @@ impl StateStore for SqliteStateStore {
         Ok(out)
     }
 
-    async fn add_active_subscription(&self, thread_id: &ThreadId<str>, tool_call_id: &rap_protocol::ToolCallId<str>) -> Result<(), Self::Error> {
+    async fn add_active_subscription(
+        &self,
+        thread_id: &ThreadId<str>,
+        tool_call_id: &rap_protocol::ToolCallId<str>,
+    ) -> Result<(), Self::Error> {
         let conn = self.0.lock()?;
         conn.execute(
             "INSERT OR IGNORE INTO subscriptions (thread_id, tool_call_id) VALUES (?1,?2)",
@@ -626,7 +759,11 @@ impl StateStore for SqliteStateStore {
         Ok(())
     }
 
-    async fn remove_active_subscription(&self, thread_id: &ThreadId<str>, tool_call_id: &rap_protocol::ToolCallId<str>) -> Result<(), Self::Error> {
+    async fn remove_active_subscription(
+        &self,
+        thread_id: &ThreadId<str>,
+        tool_call_id: &rap_protocol::ToolCallId<str>,
+    ) -> Result<(), Self::Error> {
         let conn = self.0.lock()?;
         conn.execute(
             "DELETE FROM subscriptions WHERE thread_id=?1 AND tool_call_id=?2",
@@ -636,7 +773,11 @@ impl StateStore for SqliteStateStore {
         Ok(())
     }
 
-    async fn add_pending_user_choice(&self, thread_id: &ThreadId<str>, choice: UserChoice) -> Result<(), Self::Error> {
+    async fn add_pending_user_choice(
+        &self,
+        thread_id: &ThreadId<str>,
+        choice: UserChoice,
+    ) -> Result<(), Self::Error> {
         let conn = self.0.lock()?;
         let text = serde_json::to_string(&choice).map_err(err)?;
         conn.execute(
@@ -647,7 +788,11 @@ impl StateStore for SqliteStateStore {
         Ok(())
     }
 
-    async fn remove_pending_user_choice(&self, thread_id: &ThreadId<str>, choice_id: &rap_protocol::ChoiceId<str>) -> Result<(), Self::Error> {
+    async fn remove_pending_user_choice(
+        &self,
+        thread_id: &ThreadId<str>,
+        choice_id: &rap_protocol::ChoiceId<str>,
+    ) -> Result<(), Self::Error> {
         let conn = self.0.lock()?;
         conn.execute(
             "DELETE FROM pending_choices WHERE thread_id=?1 AND choice_id=?2",
@@ -657,10 +802,17 @@ impl StateStore for SqliteStateStore {
         Ok(())
     }
 
-    async fn get_pending_user_choices(&self, thread_id: &ThreadId<str>) -> Result<Vec<UserChoice>, Self::Error> {
+    async fn get_pending_user_choices(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<Vec<UserChoice>, Self::Error> {
         let conn = self.0.lock()?;
-        let mut stmt = conn.prepare("SELECT choice_json FROM pending_choices WHERE thread_id=?1").map_err(err)?;
-        let rows = stmt.query_map(params![thread_id.as_str()], |r| r.get::<_, String>(0)).map_err(err)?;
+        let mut stmt = conn
+            .prepare("SELECT choice_json FROM pending_choices WHERE thread_id=?1")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![thread_id.as_str()], |r| r.get::<_, String>(0))
+            .map_err(err)?;
         let mut out = Vec::new();
         for row in rows {
             let text = row.map_err(err)?;
@@ -684,12 +836,23 @@ mod tests {
         conv.ensure_root_thread(&tid).await.expect("ensure");
         assert!(conv.thread_exists(&tid).await.expect("exists"));
         let m1 = InfinityMessage::from_message(infinity_provider_protocol::Message::user("hello"));
-        conv.append_messages(&tid, vec![(m1, "d1".into())]).await.expect("append");
-        let hist = conv.load_history_up_to(&tid, None, None).await.expect("load");
+        conv.append_messages(&tid, vec![(m1, "d1".into())])
+            .await
+            .expect("append");
+        let hist = conv
+            .load_history_up_to(&tid, None, None)
+            .await
+            .expect("load");
         assert_eq!(hist.len(), 1);
-        let sliced = conv.load_history_up_to(&tid, Some(0), Some(0)).await.expect("slice");
+        let sliced = conv
+            .load_history_up_to(&tid, Some(0), Some(0))
+            .await
+            .expect("slice");
         assert!(sliced.is_empty());
-        state.add_processed_message_ids(&tid, vec!["d1".into()]).await.expect("processed");
+        state
+            .add_processed_message_ids(&tid, vec!["d1".into()])
+            .await
+            .expect("processed");
         let ids = state.get_processed_ids(&tid).await.expect("get ids");
         assert!(ids.contains("d1"));
 
@@ -712,13 +875,22 @@ mod tests {
         };
         assert!(db.insert_job(&job).expect("insert"));
         assert!(!db.insert_job(&job).expect("insert dup"));
-        assert!(db.mark_job_running("thread-1", "call-1", 4242).expect("running"));
-        assert!(!db.mark_job_running("thread-1", "call-1", 4242).expect("running again"));
-        db.complete_job("thread-1", "call-1", "done").expect("complete");
+        assert!(db
+            .mark_job_running("thread-1", "call-1", 4242)
+            .expect("running"));
+        assert!(!db
+            .mark_job_running("thread-1", "call-1", 4242)
+            .expect("running again"));
+        db.complete_job("thread-1", "call-1", "done")
+            .expect("complete");
         let pending = db.pending_jobs_for_thread("thread-1").expect("pending");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].executions, 1);
-        db.mark_job_delivered("thread-1", "call-1").expect("delivered");
-        assert!(db.pending_jobs_for_thread("thread-1").expect("pending2").is_empty());
+        db.mark_job_delivered("thread-1", "call-1")
+            .expect("delivered");
+        assert!(db
+            .pending_jobs_for_thread("thread-1")
+            .expect("pending2")
+            .is_empty());
     }
 }

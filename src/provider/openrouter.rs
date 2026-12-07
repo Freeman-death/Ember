@@ -4,12 +4,10 @@
 //! implements the same trait and registers alongside this one.
 
 use async_trait::async_trait;
+use infinity_provider_protocol::message::{AssistantContent, Message, UserContent};
 use infinity_provider_protocol::{
     CompletionError, CompletionRequest, ErrorClass, FinalResponse, ModelEntry, ModelProvider,
     ModelStream, StreamChunk, ToolCall, Usage,
-};
-use infinity_provider_protocol::message::{
-    AssistantContent, Message, UserContent,
 };
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -37,7 +35,10 @@ impl OpenRouterProvider {
     }
 
     pub fn has_key(&self) -> bool {
-        self.api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false)
+        self.api_key
+            .as_deref()
+            .map(|k| !k.is_empty())
+            .unwrap_or(false)
     }
 
     fn headers(&self) -> reqwest::header::HeaderMap {
@@ -51,11 +52,16 @@ impl OpenRouterProvider {
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/json"),
         );
-        h.insert("X-Title", reqwest::header::HeaderValue::from_static("Ember"));
+        h.insert(
+            "X-Title",
+            reqwest::header::HeaderValue::from_static("Ember"),
+        );
         h
     }
 
-    async fn fetch_catalog(&self) -> Result<Vec<ModelEntry>, Box<dyn std::error::Error + Send + Sync>> {
+    async fn fetch_catalog(
+        &self,
+    ) -> Result<Vec<ModelEntry>, Box<dyn std::error::Error + Send + Sync>> {
         let resp = self
             .client
             .get(format!("{API_BASE}/models"))
@@ -65,7 +71,11 @@ impl OpenRouterProvider {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!("OpenRouter models list failed ({status}): {}", truncate(&body, 300)).into());
+            return Err(format!(
+                "OpenRouter models list failed ({status}): {}",
+                truncate(&body, 300)
+            )
+            .into());
         }
         let value: serde_json::Value = resp.json().await?;
         let entries = parse_catalog(&value);
@@ -186,8 +196,12 @@ fn message_to_openai(msg: &Message) -> Vec<serde_json::Value> {
                             .content
                             .iter()
                             .map(|c| match c {
-                                infinity_provider_protocol::message::ToolResultContent::Text(t) => t.text.clone(),
-                                infinity_provider_protocol::message::ToolResultContent::Image(_) => "[image tool result]".into(),
+                                infinity_provider_protocol::message::ToolResultContent::Text(t) => {
+                                    t.text.clone()
+                                }
+                                infinity_provider_protocol::message::ToolResultContent::Image(
+                                    _,
+                                ) => "[image tool result]".into(),
                             })
                             .collect();
                         out.push(serde_json::json!({
@@ -298,7 +312,9 @@ struct ToolAccumulator {
 
 #[async_trait]
 impl ModelProvider for OpenRouterProvider {
-    async fn list_models(&self) -> Result<Vec<ModelEntry>, Box<dyn std::error::Error + Send + Sync>> {
+    async fn list_models(
+        &self,
+    ) -> Result<Vec<ModelEntry>, Box<dyn std::error::Error + Send + Sync>> {
         if let Ok(guard) = self.catalog_cache.lock() {
             if let Some(cached) = guard.clone() {
                 return Ok(cached);
@@ -460,9 +476,29 @@ mod tests {
         let req = CompletionRequest {
             preamble: Some("sys".into()),
             chat_history: vec![
-                Message::User { content: vec![UserContent::text("hi")] },
-                Message::Assistant { content: vec![AssistantContent::ToolCall(TC::new("c1", "read", serde_json::json!({"path":"x"})))] },
-                Message::User { content: vec![UserContent::ToolResult(infinity_provider_protocol::message::ToolResult { id: "c1".into(), call_id: None, content: vec![infinity_provider_protocol::message::ToolResultContent::text("file body")] })] },
+                Message::User {
+                    content: vec![UserContent::text("hi")],
+                },
+                Message::Assistant {
+                    content: vec![AssistantContent::ToolCall(TC::new(
+                        "c1",
+                        "read",
+                        serde_json::json!({"path":"x"}),
+                    ))],
+                },
+                Message::User {
+                    content: vec![UserContent::ToolResult(
+                        infinity_provider_protocol::message::ToolResult {
+                            id: "c1".into(),
+                            call_id: None,
+                            content: vec![
+                                infinity_provider_protocol::message::ToolResultContent::text(
+                                    "file body",
+                                ),
+                            ],
+                        },
+                    )],
+                },
             ],
             tools: vec![],
             max_tokens: None,

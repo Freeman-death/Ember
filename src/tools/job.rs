@@ -61,7 +61,11 @@ pub fn pid_alive(pid: i64) -> bool {
 }
 
 /// Spawn the external worker process for a ledger job. Returns worker pid.
-pub fn spawn_job_worker(db_path: &std::path::Path, data_dir: &std::path::Path, job: &JobRecord) -> Result<i64, String> {
+pub fn spawn_job_worker(
+    db_path: &std::path::Path,
+    data_dir: &std::path::Path,
+    job: &JobRecord,
+) -> Result<i64, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log_dir = data_dir.join("jobs");
     std::fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
@@ -74,16 +78,23 @@ pub fn spawn_job_worker(db_path: &std::path::Path, data_dir: &std::path::Path, j
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.arg("__job-worker")
-        .arg("--db").arg(db_path)
-        .arg("--thread-id").arg(&job.thread_id)
-        .arg("--job-id").arg(&job.tool_call_id)
-        .arg("--seconds").arg(job.seconds.to_string())
-        .arg("--label").arg(&job.label)
+        .arg("--db")
+        .arg(db_path)
+        .arg("--thread-id")
+        .arg(&job.thread_id)
+        .arg("--job-id")
+        .arg(&job.tool_call_id)
+        .arg("--seconds")
+        .arg(job.seconds.to_string())
+        .arg("--label")
+        .arg(&job.label)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
     detach(&mut cmd);
-    let child = cmd.spawn().map_err(|e| format!("failed to spawn job worker: {e}"))?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn job worker: {e}"))?;
     Ok(child.id() as i64)
 }
 
@@ -115,7 +126,9 @@ pub fn run_job_worker(args: &[String]) -> i32 {
     // Count this execution exactly once (dispatched -> running).
     let _ = db.mark_job_running(&thread_id, &job_id, pid);
     std::thread::sleep(Duration::from_secs(seconds as u64));
-    let result = format!("delayed job '{label}' completed after {seconds}s (job {job_id}, worker pid {pid})");
+    let result = format!(
+        "delayed job '{label}' completed after {seconds}s (job {job_id}, worker pid {pid})"
+    );
     println!("{result}");
     match db.complete_job(&thread_id, &job_id, &result) {
         Ok(()) => 0,
@@ -171,7 +184,11 @@ pub async fn watch_and_deliver<M: InputSender + Clone + Send + Sync + 'static>(
                 // Detect a dead worker that never wrote a result.
                 if let Some(pid) = job.worker_pid {
                     if !pid_alive(pid) && now_unix() > job.updated_at + 5 {
-                        let _ = db.fail_job(&thread_id, &tool_call_id, &format!("worker pid {pid} exited without a result"));
+                        let _ = db.fail_job(
+                            &thread_id,
+                            &tool_call_id,
+                            &format!("worker pid {pid} exited without a result"),
+                        );
                         continue;
                     }
                 }
@@ -208,14 +225,24 @@ impl Tool<ChannelSender> for DelayedJobTool {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let tool_call_id = id.as_str().to_owned();
         let thread_id = context.group_id.as_str().to_owned();
-        let seconds = args.get("seconds").and_then(|v| v.as_i64()).unwrap_or(2).clamp(0, 3600);
+        let seconds = args
+            .get("seconds")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2)
+            .clamp(0, 3600);
         let label = args
             .get("label")
             .and_then(|v| v.as_str())
             .unwrap_or("proof")
             .to_string();
-        let summary = format!("run_delayed_job {}", serde_json::to_string(&args).unwrap_or_default());
-        if !matches!(self.approver.approve("run_delayed_job", &summary), Decision::Allow) {
+        let summary = format!(
+            "run_delayed_job {}",
+            serde_json::to_string(&args).unwrap_or_default()
+        );
+        if !matches!(
+            self.approver.approve("run_delayed_job", &summary),
+            Decision::Allow
+        ) {
             let msg = InputMessage {
                 content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
                     id: tool_call_id.clone(),
@@ -255,7 +282,10 @@ impl Tool<ChannelSender> for DelayedJobTool {
             label,
             seconds,
         };
-        let newly_inserted = self.db.insert_job(&job).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        let newly_inserted = self
+            .db
+            .insert_job(&job)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         if newly_inserted {
             // Persist intent first (above), then hand off to the worker.
             match spawn_job_worker(&self.db.path, &self.data_dir, &job) {

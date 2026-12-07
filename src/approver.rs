@@ -42,10 +42,18 @@ impl PolicyApprover {
                 "{} tool={} decision={} args={}\n",
                 crate::store::now_unix(),
                 tool,
-                if decision == Decision::Allow { "allow" } else { "deny" },
+                if decision == Decision::Allow {
+                    "allow"
+                } else {
+                    "deny"
+                },
                 summary.replace('\n', " ")
             );
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
                 let _ = f.write_all(line.as_bytes());
             }
         }
@@ -78,10 +86,18 @@ impl Approver for FixedApprover {
                     "{} tool={} decision={} args={}\n",
                     crate::store::now_unix(),
                     tool,
-                    if self.0 == Decision::Allow { "allow" } else { "deny" },
+                    if self.0 == Decision::Allow {
+                        "allow"
+                    } else {
+                        "deny"
+                    },
                     summary.replace('\n', " ")
                 );
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
                     let _ = f.write_all(line.as_bytes());
                 }
             }

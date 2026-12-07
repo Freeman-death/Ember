@@ -22,4 +22,12 @@ pub fn all_tools(
     tools
 }
 
-pub const TOOL_NAMES: &[&str] = &["read", "list", "search", "write", "edit", "shell", "run_delayed_job"];
+pub const TOOL_NAMES: &[&str] = &[
+    "read",
+    "list",
+    "search",
+    "write",
+    "edit",
+    "shell",
+    "run_delayed_job",
+];

@@ -7,8 +7,8 @@ use crate::config::AppConfig;
 use crate::picker::{pick, PickerItem};
 use crate::provider::openrouter::OpenRouterProvider;
 use crate::provider::{
-    DynamicModelSource, ModelSelection, ProviderRegistry, ScriptedProvider,
-    FAKE_PROVIDER_ID, OPENROUTER_PROVIDER_ID, SCRIPTED_MODEL_ID,
+    DynamicModelSource, ModelSelection, ProviderRegistry, ScriptedProvider, FAKE_PROVIDER_ID,
+    OPENROUTER_PROVIDER_ID, SCRIPTED_MODEL_ID,
 };
 use crate::store::{now_unix, Db, SqliteConversationStore, SqliteStateStore};
 use crate::tools;
@@ -105,14 +105,17 @@ pub async fn initial_selection(
     }
     if model_id.is_none() {
         if let Some(provider) = registry.get(&provider_id) {
-            if let Ok(models) = tokio::time::timeout(Duration::from_secs(20), provider.list_models()).await {
-                if let Ok(models) = models {
-                    model_id = models.first().map(|m| m.model_id.clone());
-                }
+            if let Ok(Ok(models)) =
+                tokio::time::timeout(Duration::from_secs(20), provider.list_models()).await
+            {
+                model_id = models.first().map(|m| m.model_id.clone());
             }
         }
     }
-    ModelSelection { provider_id, model_id }
+    ModelSelection {
+        provider_id,
+        model_id,
+    }
 }
 
 impl Session {
@@ -137,7 +140,12 @@ impl Session {
             SqliteStateStore(db.clone()),
             model_source,
         )
-        .tools(tools::all_tools(workspace, approver, db.clone(), config.data_dir.clone()))
+        .tools(tools::all_tools(
+            workspace,
+            approver,
+            db.clone(),
+            config.data_dir.clone(),
+        ))
         .extra_system_prompt(SYSTEM_PROMPT)
         .start();
 
@@ -159,7 +167,14 @@ impl Session {
                 h
             }
         };
-        Ok(Session { system, handle, db, selection, registry, config })
+        Ok(Session {
+            system,
+            handle,
+            db,
+            selection,
+            registry,
+            config,
+        })
     }
 
     pub fn thread_id(&self) -> String {
@@ -167,10 +182,13 @@ impl Session {
     }
 
     pub fn current_selection(&self) -> ModelSelection {
-        self.selection.lock().map(|g| g.clone()).unwrap_or(ModelSelection {
-            provider_id: OPENROUTER_PROVIDER_ID.into(),
-            model_id: None,
-        })
+        self.selection
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(ModelSelection {
+                provider_id: OPENROUTER_PROVIDER_ID.into(),
+                model_id: None,
+            })
     }
 
     /// Drive one user turn to completion, printing streamed text to stdout.
@@ -186,7 +204,9 @@ impl Session {
     /// `CompletionStarted`) clears it. This mirrors upstream's own TUI
     /// client. Note `close_thread` never produces a result, so it is not
     /// counted as pending.
-    pub async fn drive_turn(&mut self) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn drive_turn(
+        &mut self,
+    ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
         use std::io::Write;
         let mut stats = TurnStats::default();
         let mut pending_tool_calls: usize = 0;
@@ -223,7 +243,10 @@ impl Session {
                 }
                 AgentEvent::ToolResult { segments } => {
                     pending_tool_calls = pending_tool_calls.saturating_sub(1);
-                    eprintln!("\n[tool result] {}", truncate(&format!("{segments:?}"), 400));
+                    eprintln!(
+                        "\n[tool result] {}",
+                        truncate(&format!("{segments:?}"), 400)
+                    );
                 }
                 AgentEvent::CompletionFinished { usage } => {
                     stats.rounds += 1;
@@ -247,7 +270,10 @@ impl Session {
                     eprintln!("[event:{name}] {}", truncate(&text, 400));
                 }
                 AgentEvent::UserChoiceRequired { choice } => {
-                    eprintln!("[user choice needed] {} (v1 CLI cannot answer RAP choices yet)", choice.prompt);
+                    eprintln!(
+                        "[user choice needed] {} (v1 CLI cannot answer RAP choices yet)",
+                        choice.prompt
+                    );
                 }
                 AgentEvent::OAuthRequired { auth_url } => {
                     eprintln!("[oauth required] {auth_url}");
@@ -264,7 +290,10 @@ impl Session {
         Ok(stats)
     }
 
-    pub async fn send_and_drive(&mut self, text: &str) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn send_and_drive(
+        &mut self,
+        text: &str,
+    ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
         self.handle.send_user_text(text.to_string()).await?;
         self.drive_turn().await
     }
@@ -272,7 +301,9 @@ impl Session {
     /// Reconcile durable jobs for this thread: wait for running workers,
     /// deliver finished results (stable dedup id per job), and drive the
     /// continuation turn(s). Returns stats if a continuation ran.
-    pub async fn resume_pending_jobs(&mut self) -> Result<Option<TurnStats>, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn resume_pending_jobs(
+        &mut self,
+    ) -> Result<Option<TurnStats>, Box<dyn std::error::Error + Send + Sync>> {
         let thread_id = self.thread_id();
         let mut delivered_any = false;
         let mut waited_secs: i64 = 0;
@@ -291,7 +322,10 @@ impl Session {
                     // redelivers with the same dedup id and the runtime
                     // deduplicates against history.
                     self.db.mark_job_delivered(&thread_id, &job.tool_call_id)?;
-                    eprintln!("[resumed] delivered result for job {} ({})", job.tool_call_id, job.label);
+                    eprintln!(
+                        "[resumed] delivered result for job {} ({})",
+                        job.tool_call_id, job.label
+                    );
                     any_done = true;
                     delivered_any = true;
                 }
@@ -315,7 +349,11 @@ impl Session {
                 eprintln!("[resume] waiting for {} pending job(s)…", pending.len());
             }
         }
-        Ok(if delivered_any { Some(TurnStats::default()) } else { None })
+        Ok(if delivered_any {
+            Some(TurnStats::default())
+        } else {
+            None
+        })
     }
 
     /// `/model` flow: provider picker, then model picker. Persists the
@@ -326,7 +364,10 @@ impl Session {
             .registry
             .infos()
             .iter()
-            .map(|p| PickerItem { title: p.display_name.clone(), subtitle: format!("({})", p.id) })
+            .map(|p| PickerItem {
+                title: p.display_name.clone(),
+                subtitle: format!("({})", p.id),
+            })
             .collect();
         let provider_initial = self
             .registry
@@ -334,7 +375,8 @@ impl Session {
             .iter()
             .position(|p| p.id == current.provider_id)
             .unwrap_or(0);
-        let Some(provider_idx) = pick("Select a provider:", &provider_items, provider_initial) else {
+        let Some(provider_idx) = pick("Select a provider:", &provider_items, provider_initial)
+        else {
             eprintln!("Model selection cancelled.");
             return false;
         };
