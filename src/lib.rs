@@ -8,4 +8,5 @@ pub mod provider;
 pub mod skills;
 pub mod store;
 pub mod tools;
+pub mod update;
 pub mod workflow;
