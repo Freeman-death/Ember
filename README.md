@@ -21,6 +21,25 @@ Hermes-style `/model` picker.
 > "Verified behaviour" below for what has actually been exercised end
 > to end, and "Known limitations" for what has not.
 
+## Install / update
+
+One line — requires an authenticated `gh` CLI (the repo and its releases
+are private):
+
+```sh
+gh api repos/Freeman-death/Ember/contents/scripts/install.sh -H "Accept: application/vnd.github.raw+json" | bash
+```
+
+This downloads the latest GitHub release for your platform (macOS arm64
+or Linux x86_64), verifies its SHA-256 checksum, smoke-tests the binary,
+and installs it to `~/.local/bin/ember`. Re-run the same command to
+update. Pin a version by appending the env to the pipe — `... |
+EMBER_VERSION=v0.1.0 bash` — or install elsewhere with
+`EMBER_INSTALL_DIR=/some/dir`. Then smoke-test with `ember --doctor`.
+
+No `gh` handy? Build from source instead (see Quick start below), or
+run `./scripts/install.sh` from a checkout.
+
 ## Quick start
 
 ```sh

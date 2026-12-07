@@ -125,7 +125,8 @@ everything into `dist/` and verifies the checksums, but publishes nothing.
    `ember-VERSION-macos-arm64.tar.gz`.
 4. **Publishes with `gh`, from this machine.**
    - If no GitHub Release exists for `vVERSION` yet, it creates one
-     (`gh release create`) with all four files as assets.
+     (`gh release create`) with all of the above as assets, plus
+     `scripts/install.sh` as a standalone `install.sh` asset.
    - If the release already exists, it uploads the assets with
      `gh release upload --clobber`, replacing same-named assets. This is
      what makes a rerun safe after a partial failure.
@@ -136,7 +137,7 @@ everything into `dist/` and verifies the checksums, but publishes nothing.
 
 Confirm the GitHub Release for `vVERSION` has the expected assets —
 `ember-VERSION-macos-arm64.tar.gz`, `ember-VERSION-linux-x86_64.tar.gz`,
-and each one's `.sha256` file — then download a tarball and its checksum
+each one's `.sha256` file, and `install.sh` — then download a tarball and its checksum
 file and check the checksum, from the directory containing both files
 (the same commands work on the freshly built files in `dist/`):
 
@@ -210,6 +211,21 @@ Step by step:
   `./scripts/ci.sh` run — the gate is never bypassed.
 
 ## Installing from a release tarball
+
+The one-line installer does all of this automatically — platform
+detection, download of the latest release, SHA-256 verification,
+smoke test, install to `~/.local/bin/ember`. The repo and releases are
+private, so it fetches the installer (and the release) through an
+authenticated `gh` CLI:
+
+```sh
+gh api repos/Freeman-death/Ember/contents/scripts/install.sh -H "Accept: application/vnd.github.raw+json" | bash
+# pin a version:    ... | EMBER_VERSION=vVERSION bash
+# install elsewhere: ... | EMBER_INSTALL_DIR=/some/dir bash
+```
+
+Re-running the same command updates in place. To do the same steps by
+hand instead:
 
 1. Download the tarball for your platform and its `.sha256` file from
    the GitHub Release, and verify it as above
