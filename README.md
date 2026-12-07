@@ -148,12 +148,15 @@ CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 
 ## Development pipeline
 
-Four stages — DESIGN, BUILD, TEST, SHIP: every push/PR is formatted,
-linted, and tested (including the P0 restart test), and a release is
-published only from a `vVERSION` git tag matching `Cargo.toml` after
-TEST passes, with macOS arm64 and Linux x86_64 tarballs plus SHA-256
-checksums. See [docs/PIPELINE.md](docs/PIPELINE.md) for the commands,
-how to cut a release, failure semantics, installing from a tarball,
-and current limitations.
+No GitHub Actions — the pipeline runs locally with Docker:
+DESIGN (bump the version in `Cargo.toml`, tag `vVERSION`, push) →
+LOCAL BUILD/TEST (`./scripts/ci.sh` runs `docker build --target test`
+on `rust:1-slim`: fmt, clippy, and the full test suite including the P0
+restart test) → SHIP LOCALLY (`./scripts/release.sh vVERSION`: Docker
+cross-builds Linux x86_64, host cargo builds macOS arm64 — Docker cannot
+emit macOS binaries — tarballs + SHA-256 checksums land in `dist/`, and
+`gh release` publishes them from this machine). See
+[docs/PIPELINE.md](docs/PIPELINE.md) for prerequisites, `--dry-run`,
+failure semantics, installing from a tarball, and limitations.
 
 License: Apache-2.0 (matching upstream Infinity).

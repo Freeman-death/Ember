@@ -6,3 +6,4 @@
 .ember/
 approvals.log
 jobs/
+dist/

@@ -1,21 +1,27 @@
 # Development pipeline
 
-Ember ships through four stages, in order:
+Ember has no GitHub Actions. Everything runs locally, on the maintainer's
+machine, with Docker doing the Linux work:
 
 ```text
-DESIGN -> BUILD -> TEST -> SHIP
+DESIGN -> BUILD+TEST LOCALLY (Docker) -> SHIP LOCALLY (Docker + host + gh)
 ```
 
-- **DESIGN** — plan the change and, for a release, bump the version.
-- **BUILD** — compile the crate.
-- **TEST** — formatting, lint, and the full test suite, including the P0
-  restart integration test. This runs on every push and pull request, and
-  again as the gate before a release.
-- **SHIP** — publish binaries, but only from a version tag that matches
-  the version in `Cargo.toml`, and only after TEST passes.
+- **DESIGN** — plan the change and, for a release, bump the version and tag.
+- **BUILD+TEST LOCALLY** — `scripts/ci.sh` runs `docker build --target test`:
+  formatting, lint, and the full test suite (including the P0 restart test)
+  inside a `rust:1-slim` container. This is the quality gate.
+- **SHIP LOCALLY** — `scripts/release.sh` cross-builds the Linux x86_64
+  binary in Docker, builds the macOS arm64 binary with host cargo (Docker
+  cannot emit macOS binaries), packages tarballs with SHA-256 checksums
+  into `dist/`, and publishes them with `gh release` from this machine.
 
-`scripts/ci.sh` mirrors the CI checks locally, so the same commands can
-be run before pushing.
+Pushing branches or tags to GitHub runs nothing automatically. If
+`scripts/ci.sh` has not been run, nothing has been checked.
+
+Prerequisites for the steps below: a running Docker daemon, an
+authenticated `gh` CLI (`gh auth status`), and — for the macOS build in
+SHIP — a host Rust toolchain on an Apple Silicon Mac.
 
 Below, `VERSION` is a version string such as `0.1.1`; the corresponding
 git tag is `vVERSION` (for example `v0.1.1`).
@@ -37,13 +43,27 @@ Then refresh `Cargo.lock` so the lockfile records the new version:
 cargo update -p ember
 ```
 
-## Stage 2: BUILD
+Commit both files, push, tag, and push the tag:
 
 ```sh
-cargo build
+git add Cargo.toml Cargo.lock
+git commit -m "Bump version to VERSION"
+git push origin main
+git tag vVERSION
+git push origin vVERSION
 ```
 
-## Stage 3: TEST
+For example, version `0.1.1` is tagged `v0.1.1`. A hyphenated tag such as
+`v0.2.0-rc.1` makes the GitHub Release a prerelease (see SHIP).
+
+## Stage 2: BUILD+TEST LOCALLY
+
+```sh
+./scripts/ci.sh
+```
+
+This runs `docker build --target test .`. Inside the `rust:1-slim`
+container it runs, in order:
 
 ```sh
 cargo fmt --all --check
@@ -51,116 +71,143 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-`cargo test` includes the P0 restart integration test, which can also be
-run on its own:
+That includes the P0 restart integration test, which can also be run on
+its own inside a container:
 
 ```sh
 cargo test --test p0_restart   # kill during job -> --resume -> executions == 1, delivered once
 ```
 
-TEST runs automatically on every push to `main` and every pull request.
-It runs again as the release gate for a tagged release: if it is not
-green, SHIP does not happen (see [Failure semantics](#failure-semantics)).
+If any step fails, the Docker build fails and `ci.sh` exits non-zero.
+That result is the gate: a failing build blocks SHIP (see
+[Failure semantics](#failure-semantics)).
 
-Run the local mirror before pushing:
+**Expected duration:** plan for several minutes on a cold cache — the base
+image pull plus compiling all dependencies from scratch inside the
+container. Repeat runs reuse Docker's layer cache and are noticeably
+faster, but a code change still recompiles the crate. A fast host
+`cargo test` does not substitute for this gate; the container result is
+what counts.
+
+## Stage 3: SHIP LOCALLY
 
 ```sh
-./scripts/ci.sh
+./scripts/release.sh vVERSION            # build, package, publish
+./scripts/release.sh vVERSION --dry-run  # build + package only; publish nothing
 ```
 
-## Stage 4: SHIP
+Run `--dry-run` first while preparing a release: it builds and packages
+everything into `dist/` and verifies the checksums, but publishes nothing.
 
-SHIP runs only from a git version tag whose version matches `[package]`
-`version` in `Cargo.toml`, and only after TEST passes. It builds:
+### Prerequisites
 
-- a macOS arm64 binary,
-- a Linux x86_64 binary,
+`release.sh` refuses to run until all of these hold:
 
-packages each as `ember-VERSION-macos-arm64.tar.gz` and
-`ember-VERSION-linux-x86_64.tar.gz` (each archive contains an
-`ember-VERSION-<platform>/` folder with the `ember` binary and
-`README.md`), writes a `<tarball>.sha256` checksum file for each, and
-publishes all four files as assets on a GitHub Release for the tag.
+- **Clean tree.** No uncommitted changes (`git status` is clean), so the
+  release corresponds exactly to committed code.
+- **Version bumped and matching.** `[package] version` in `Cargo.toml` is
+  `VERSION`, so the tag `vVERSION` matches it.
+- **Tag pushed.** The `vVERSION` tag (and the branch it points to) has been
+  pushed to `origin`. Pushing the branch alone is not enough.
+- **Local gate green.** `./scripts/ci.sh` passes.
+
+### What it does
+
+1. **Linux x86_64 via Docker.** Cross-builds `x86_64-unknown-linux-gnu`
+   inside a Linux container — Docker produces the Linux binary.
+2. **macOS arm64 via host cargo.** Builds natively on this Apple Silicon
+   host, because Docker cannot emit macOS binaries.
+3. **Packages into `dist/`.** Each platform becomes
+   `ember-VERSION-<platform>.tar.gz` (containing an
+   `ember-VERSION-<platform>/` folder with the `ember` binary and
+   `README.md`), plus a `<tarball>.sha256` checksum file for each:
+   `ember-VERSION-linux-x86_64.tar.gz` and
+   `ember-VERSION-macos-arm64.tar.gz`.
+4. **Publishes with `gh`, from this machine.**
+   - If no GitHub Release exists for `vVERSION` yet, it creates one
+     (`gh release create`) with all four files as assets.
+   - If the release already exists, it uploads the assets with
+     `gh release upload --clobber`, replacing same-named assets. This is
+     what makes a rerun safe after a partial failure.
+   - A hyphenated tag (contains `-`, e.g. `v0.2.0-rc.1`) is published as a
+     **prerelease**.
+
+### Verifying a release
+
+Confirm the GitHub Release for `vVERSION` has the expected assets —
+`ember-VERSION-macos-arm64.tar.gz`, `ember-VERSION-linux-x86_64.tar.gz`,
+and each one's `.sha256` file — then download a tarball and its checksum
+file and check the checksum, from the directory containing both files
+(the same commands work on the freshly built files in `dist/`):
+
+```sh
+# macOS:
+shasum -a 256 -c ember-VERSION-macos-arm64.tar.gz.sha256
+
+# Linux:
+sha256sum -c ember-VERSION-linux-x86_64.tar.gz.sha256
+```
+
+Use the tarball for your platform. The check must report `OK` before the
+tarball is used.
 
 ## Cutting a release
 
 Step by step:
 
 1. **Bump the version** in `[package]` `version` in `Cargo.toml`
-   (e.g. `version = "VERSION"`), without a leading `v`.
+   (e.g. `version = "VERSION"`), without a leading `v`, and refresh the
+   lockfile with `cargo update -p ember`.
 
-2. **Refresh the lockfile**:
-
-   ```sh
-   cargo update -p ember
-   ```
-
-3. **Commit** both `Cargo.toml` and `Cargo.lock`:
+2. **Commit, push, tag, push the tag:**
 
    ```sh
    git add Cargo.toml Cargo.lock
    git commit -m "Bump version to VERSION"
-   ```
-
-4. **Push to `main` and let CI go green.** TEST runs on the push; do not
-   tag a release until the run on `main` passes.
-
-   ```sh
    git push origin main
-   ```
-
-5. **Tag the release** and push the tag (not just the branch — releases
-   are tag-only):
-
-   ```sh
    git tag vVERSION
    git push origin vVERSION
    ```
 
-   For example, version `0.1.1` is tagged `v0.1.1`.
-
-6. **Watch the run** until it finishes:
+3. **Run the local gate** until it is green:
 
    ```sh
-   gh run watch
+   ./scripts/ci.sh
    ```
 
-7. **Verify the release.** Confirm the GitHub Release for `vVERSION` has
-   the expected assets — `ember-VERSION-macos-arm64.tar.gz`,
-   `ember-VERSION-linux-x86_64.tar.gz`, and each one's `.tar.gz.sha256`
-   file — then download a tarball and its checksum file and check the
-   checksum:
+4. **Dry-run the ship** and inspect `dist/`:
 
    ```sh
-   # macOS:
-   shasum -a 256 -c ember-VERSION-macos-arm64.tar.gz.sha256
-
-   # Linux:
-   sha256sum -c ember-VERSION-linux-x86_64.tar.gz.sha256
+   ./scripts/release.sh vVERSION --dry-run
    ```
 
-   Use the tarball for your platform (and run the check from the
-   directory containing both files). The check must report `OK` before
-   the tarball is used.
+5. **Ship:**
+
+   ```sh
+   ./scripts/release.sh vVERSION
+   ```
+
+6. **Verify the release** as above: assets present on the GitHub Release,
+   checksums report `OK` after download. Smoke-test the Linux x86_64
+   binary too if you can (see [Limitations](#limitations)).
 
 ## Failure semantics
 
-- **Red gate means no release.** If fmt, clippy, or any test fails —
-  on a push/PR, on `main`, or in the release-gate run — the pipeline
-  stops before SHIP and no release is published. Fix the cause, push,
-  and let TEST go green again.
-- **Version mismatch aborts.** If the git tag does not match the
-  version in `Cargo.toml` (tag `vVERSION` vs. `[package]` `version`),
-  SHIP aborts and nothing is published. Correct the version so the tag
-  and `Cargo.toml` agree, get `main` green, and tag again.
-- **Rerun a failed run** (for example after a transient failure) with:
-
-  ```sh
-  gh run rerun
-  ```
-
-  Fixing code still requires a new commit and a green TEST run; a rerun
-  does not bypass the gate.
+- **Docker build failure blocks SHIP.** If the test-target build (fmt,
+  clippy, or any test, including the P0 restart test) or the Linux
+  cross-build fails, shipping stops before anything is published. Fix the
+  cause, get `./scripts/ci.sh` green again, and rerun `release.sh`.
+- **Version mismatch aborts.** If the tag `vVERSION` does not match
+  `[package]` `version` in `Cargo.toml`, `release.sh` aborts and nothing
+  is published. Correct the version so the tag and `Cargo.toml` agree.
+- **Dirty tree aborts.** Uncommitted changes stop `release.sh` before any
+  build; commit them (or finish the change) first. The same goes for a
+  tag that has not been pushed.
+- **Rerunning is safe.** If publishing fails part-way, fix the cause and
+  rerun `./scripts/release.sh vVERSION`: for an already-existing release
+  it uploads with `--clobber`, replacing the assets instead of failing on
+  duplicates. Fixing code still requires a new commit and a green
+  `./scripts/ci.sh` run — the gate is never bypassed.
 
 ## Installing from a release tarball
 
@@ -199,10 +246,20 @@ Step by step:
 
 ## Limitations
 
-- **No Intel macOS binaries yet** — only macOS arm64 is built.
-- **No Linux arm64 binaries yet** — only Linux x86_64 is built.
-- **Releases are tag-only.** Pushing or merging to `main` runs TEST but
-  publishes nothing; a release is published only by pushing a
-  `vVERSION` tag that matches `Cargo.toml`, after TEST passes.
-- Only the platforms above are shipped; everyone else should build
-  from source with `cargo build` (see the README quick start).
+- **Docker makes Linux binaries only.** There is no way to emit a macOS
+  binary from a container, so the macOS arm64 binary is built by host
+  cargo on the Apple Silicon maintainer machine. That host is a hard
+  requirement for shipping.
+- **The shipped x86_64 binary is not execution-tested by the pipeline.**
+  Tests run inside the (linux/arm64, on Apple Silicon) Docker container,
+  while the Linux release binary is cross-compiled for x86_64 and never
+  executed during build/test. Smoke-test the x86_64 binary — for example
+  `ember --doctor` — under `linux/amd64` emulation or on a real Linux
+  x86_64 host when one is available.
+- **No Intel macOS binaries** — only macOS arm64 is built. There are no
+  Linux arm64 binaries either; only Linux x86_64 is shipped.
+- **No automatic gate.** With no GitHub Actions, nothing runs on push,
+  pull request, or tag. `./scripts/ci.sh` is the gate only because the
+  maintainer runs it; skipping it skips the check entirely.
+- Everyone on other platforms should build from source with
+  `cargo build` (see the README quick start).
