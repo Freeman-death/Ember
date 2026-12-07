@@ -8,7 +8,14 @@
 //!   revision, and promotion/preview look up approval for the *current*
 //!   revision only, so a revision change invalidates prior approval.
 //! - Failed or missing required test/review evidence for the current
-//!   revision blocks approve/promote/preview.
+//!   revision blocks approve/promote/preview/external actions.
+//! - Stage order is enforced when evidence is recorded: test evidence
+//!   is accepted only in the test stage (or the rework `build` stage a
+//!   failure returns to), a review pass requires passing test evidence
+//!   for the current revision, and no evidence is accepted once a run
+//!   is terminal (`deployed`/`previewed`) or escalated. A review *fail*
+//!   may still be recorded after approval; it supersedes the earlier
+//!   pass, which is exactly what the use-time gate rechecks catch.
 //! - Rework is bounded by `WorkflowConfig.max_rework_attempts`; hitting
 //!   the cap escalates the run to the operator instead of looping.
 //! - The only deploy target in P2 is a local staging directory
@@ -324,6 +331,18 @@ fn ensure_not_escalated(run: &WorkflowRunRecord) -> Result<(), WorkflowError> {
     Ok(())
 }
 
+/// Terminal runs (`deployed`/`previewed`) accept no further evidence:
+/// the recorded artifact, evidence, and outcome are final.
+fn ensure_not_terminal(run: &WorkflowRunRecord) -> Result<(), WorkflowError> {
+    if run.status == "deployed" || run.status == "previewed" {
+        return Err(werr(format!(
+            "evidence refused: run {} is in terminal state '{}'",
+            run.run_id, run.status
+        )));
+    }
+    Ok(())
+}
+
 /// Snapshot `source_dir` as the run's current artifact revision and copy
 /// it to `<store_root>/artifacts/<run>/<revision>/`.
 pub fn snapshot_artifact(
@@ -441,6 +460,17 @@ pub fn run_test_evidence(
 ) -> Result<WorkflowEvidenceRecord, WorkflowError> {
     let run = get_run(db, run_id)?;
     ensure_not_escalated(&run)?;
+    ensure_not_terminal(&run)?;
+    // Stage order: test evidence runs only in the test stage, or in the
+    // rework `build` stage a failure returns the run to (fix -> retest).
+    // In review/approve/deploy stages the test outcome for the current
+    // revision is already decided; a late test row would rewrite history.
+    if run.current_stage != "test" && run.current_stage != "build" {
+        return Err(werr(format!(
+            "test evidence refused in stage '{}' (run status '{}'): test evidence is only accepted in the test stage or rework build stage",
+            run.current_stage, run.status
+        )));
+    }
     let revision = current_revision(&run)?;
     let output = Command::new("sh")
         .arg("-c")
@@ -505,6 +535,7 @@ pub fn record_review_evidence(
 ) -> Result<WorkflowEvidenceRecord, WorkflowError> {
     let run = get_run(db, run_id)?;
     ensure_not_escalated(&run)?;
+    ensure_not_terminal(&run)?;
     if verdict != "pass" && verdict != "fail" {
         return Err(werr(format!(
             "review verdict must be pass|fail, got '{verdict}'"
@@ -517,6 +548,28 @@ pub fn record_review_evidence(
         )));
     }
     let revision = current_revision(&run)?;
+    // Stage order: a review *pass* transition requires passing test
+    // evidence for the current revision. Without it the run could reach
+    // awaiting_approval while its test stage never ran. A review *fail*
+    // is always recordable on a non-terminal run (it only ever makes
+    // the gates stricter, and supersedes an earlier pass after approval).
+    if verdict == "pass" {
+        let evidence = db.list_workflow_evidence(run_id)?;
+        match latest_evidence(&evidence, "test", &revision) {
+            Some(ev) if ev.status == "pass" => {}
+            Some(ev) => {
+                return Err(werr(format!(
+                    "review pass refused: latest test evidence for current revision {revision} is {} (evidence {}); a passing test is required before review pass",
+                    ev.status, ev.id
+                )))
+            }
+            None => {
+                return Err(werr(format!(
+                    "review pass refused: no test evidence recorded for current revision {revision}; a passing test is required before review pass"
+                )))
+            }
+        }
+    }
     let ev = WorkflowEvidenceRecord {
         id: 0,
         run_id: run_id.to_string(),
@@ -794,6 +847,10 @@ pub fn authorize_external_action(
     let run = get_run(db, run_id)?;
     ensure_not_escalated(&run)?;
     let revision = current_revision(&run)?;
+    // Use-time gate recheck, same as promote/preview: an approval was
+    // granted when the gates passed, but a later failing review (same
+    // revision) must block the external action until gates pass again.
+    gates_pass(db, &run)?;
     let approval = approval_for(db, run_id, action, &revision)?.ok_or_else(|| {
         werr(format!(
             "separate authorization required: no '{action}' approval for current revision {revision}"
