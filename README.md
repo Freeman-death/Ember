@@ -11,8 +11,10 @@ Hermes-style `/model` picker.
 
 > Status: P0 complete and shipped as v0.1.0. P1 (personal agent:
 > budgeted loops, isolated subagents, scoped memory, skill import,
-> hardened approvals) is in progress on branch
-> `p1-guardrails-subagents`; see [docs/P1.md](docs/P1.md). The CLI,
+> hardened approvals) merged via PR #1; see [docs/P1.md](docs/P1.md).
+> P2 (app/service workflows, bounded rework, staging pilot) is
+> implemented on branch `p2-app-service-workflows`; see
+> [docs/P2.md](docs/P2.md). The CLI,
 > providers, tools, and restart/resume machinery are implemented; see
 > "Verified behaviour" below for what has actually been exercised end
 > to end, and "Known limitations" for what has not.
@@ -154,6 +156,24 @@ Recorded as implemented and exercised during the P0 build (re-run
   bodies, an activated skill's body is injected from the next resolve, and
   sibling/worker threads stay unactivated (no auto-activation). Covered by
   `tests/p1_skills.rs`.
+- P2 app/service workflows (branch `p2-app-service-workflows`): versioned
+  stage templates (`app`: design→build→test→review→approve→staging_deploy;
+  `service`: brief→build→test→review→approve→private_preview) persisted
+  per run with template version; artifact snapshots bind a SHA-256 manifest
+  revision to an immutable snapshot copy; test evidence captures the exact
+  command, exit code, and log hash; review evidence must come from a
+  distinct reviewer; approvals bind one exact revision+action (a revision
+  change invalidates prior approval); failed/missing gates block
+  approve/promote/preview; rework is capped (`EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS`,
+  default 3) then escalates to the operator; staging promotion copies the
+  approved snapshot only and verifies by hash read-back (staging is a local
+  directory in P2 — no production path exists in the API). Service briefs
+  use the same pattern with a private preview; `send`/`publish`/`dns` each
+  need their own approval and are recorded with no external effect.
+  Driven via `ember workflow <cmd>` (`scripts/pilot-p2.sh` runs the
+  disposable-app pilot) and root-only model tools
+  (`workflow_create/status/approve/promote/preview`, approver-bound).
+  Covered by `tests/p2_workflows.rs` (10 tests incl. binary-level pilot).
 - `/model` picker non-TTY fallback: provider → model selection persists to
   `settings.json` and applies from the next round. The interactive
   arrow-key (raw-mode) path shares the same selection code but has not been
@@ -168,6 +188,10 @@ Recorded as implemented and exercised during the P0 build (re-run
   placeholders.
 - One provider (OpenRouter) plus the offline scripted provider. The
   registry/`ModelProvider` seam is where additional providers slot in.
+- P2 staging is a local directory stand-in for the pilot gate (the
+  approved-revision-only + hash read-back contract is the deliverable);
+  real staging/VPS targets are P3. External send/publish/dns actions are
+  authorization records only — P2 performs no such effect.
 
 ## Configuration
 
@@ -185,6 +209,7 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_MAX_SUBAGENT_DEPTH` / `EMBER_MAX_CONCURRENT_SUBAGENTS` | Subagent spawn caps enforced at the store seam (defaults 1 / 4) |
 | `EMBER_USER_SKILLS_DIR` | User skills dir for slice-6 discovery (default `~/.hermes/skills`, read-only) |
 | `EMBER_CHILD_MAX_ROUNDS` / `EMBER_CHILD_MAX_TOKENS` / `EMBER_CHILD_MAX_TOOL_CALLS` / `EMBER_CHILD_TIMEOUT_SECS` | Per-worker budgets (defaults 20 / 200000 / 40 / 600; supervisor stops over-budget workers) |
+| `EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS` | P2 bounded-rework cap (default 3; exceeding it escalates the run to the operator) |
 
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.

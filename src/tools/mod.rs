@@ -3,6 +3,7 @@ pub mod local;
 pub mod memory;
 pub mod skill;
 pub mod subagent;
+pub mod workflow;
 
 use crate::agent::EmberSystem;
 use crate::approver::Approver;
@@ -62,15 +63,34 @@ pub fn all_tools(
     );
     tools.push(Box::new(job::DelayedJobTool {
         db: db.clone(),
-        approver,
-        data_dir,
+        approver: approver.clone(),
+        data_dir: data_dir.clone(),
     }) as Box<dyn Tool<ChannelSender>>);
     tools.push(Box::new(subagent::StopChildTool {
         db: db.clone(),
         system_slot: system_slot.clone(),
     }) as Box<dyn Tool<ChannelSender>>);
     tools.push(Box::new(memory::RememberTool { db: db.clone() }) as Box<dyn Tool<ChannelSender>>);
+    let shell = workflow::WorkflowToolShell {
+        db: db.clone(),
+        approver: approver.clone(),
+        data_dir: data_dir.clone(),
+        cfg: crate::config::WorkflowConfig::from_env(),
+    };
     tools.push(Box::new(skill::LoadSkillTool { db }) as Box<dyn Tool<ChannelSender>>);
+    tools.push(Box::new(workflow::WorkflowCreateTool {
+        shell: shell.clone(),
+    }) as Box<dyn Tool<ChannelSender>>);
+    tools.push(Box::new(workflow::WorkflowStatusTool {
+        shell: shell.clone(),
+    }) as Box<dyn Tool<ChannelSender>>);
+    tools.push(Box::new(workflow::WorkflowApproveTool {
+        shell: shell.clone(),
+    }) as Box<dyn Tool<ChannelSender>>);
+    tools.push(Box::new(workflow::WorkflowPromoteTool {
+        shell: shell.clone(),
+    }) as Box<dyn Tool<ChannelSender>>);
+    tools.push(Box::new(workflow::WorkflowPreviewTool { shell }) as Box<dyn Tool<ChannelSender>>);
     tools
 }
 
@@ -85,4 +105,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "stop_child",
     "remember",
     "load_skill",
+    "workflow_create",
+    "workflow_status",
+    "workflow_approve",
+    "workflow_promote",
+    "workflow_preview",
 ];
