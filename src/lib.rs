@@ -6,3 +6,4 @@ pub mod provider;
 pub mod skills;
 pub mod store;
 pub mod tools;
+pub mod workflow;
