@@ -7,3 +7,5 @@
 approvals.log
 jobs/
 dist/
+.DS_Store
+download/

@@ -66,6 +66,42 @@ pub struct JobRecord {
     pub seconds: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadScope {
+    pub thread_id: String,
+    pub parent_thread_id: Option<String>,
+    pub root_thread_id: Option<String>,
+    pub role: String,
+    pub depth: i64,
+    pub rounds: u64,
+    pub total_tokens: u64,
+    pub tool_calls: u64,
+    pub spawned_at: i64,
+    pub stopped_reason: Option<String>,
+}
+
+/// One scoped-memory fact (P1 slice 5). `id` is a per-root monotonic
+/// sequence used as the spawn cutoff for inherit-context children.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryRow {
+    pub id: i64,
+    pub root_thread_id: String,
+    pub scope_thread_id: String,
+    pub key: String,
+    pub value: String,
+    pub created_at: i64,
+}
+
+/// One discovered skill in the registry (P1 slice 6). Bodies are never
+/// stored; only name/path/description/body_hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillRecord {
+    pub name: String,
+    pub path: String,
+    pub description: String,
+    pub body_hash: String,
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS threads (
     thread_id TEXT PRIMARY KEY,
@@ -76,7 +112,9 @@ CREATE TABLE IF NOT EXISTS threads (
     closed INTEGER NOT NULL DEFAULT 0,
     is_subscription INTEGER NOT NULL DEFAULT 0,
     is_compaction INTEGER NOT NULL DEFAULT 0,
-    fresh_context INTEGER NOT NULL DEFAULT 0
+    fresh_context INTEGER NOT NULL DEFAULT 0,
+    deleted_at INTEGER,
+    spawn_memory_seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS messages (
     thread_id TEXT NOT NULL,
@@ -130,6 +168,43 @@ CREATE TABLE IF NOT EXISTS jobs (
     seconds INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (thread_id, tool_call_id)
 );
+CREATE TABLE IF NOT EXISTS thread_scopes (
+    thread_id TEXT PRIMARY KEY,
+    parent_thread_id TEXT,
+    root_thread_id TEXT,
+    role TEXT NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0,
+    rounds INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    tool_calls INTEGER NOT NULL DEFAULT 0,
+    spawned_at INTEGER NOT NULL DEFAULT 0,
+    stopped_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_thread_scopes_root_thread_id ON thread_scopes (root_thread_id);
+CREATE TABLE IF NOT EXISTS memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_thread_id TEXT NOT NULL,
+    scope_thread_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_memory_root_thread_id ON memory (root_thread_id);
+CREATE TABLE IF NOT EXISTS skills (
+    name TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    body_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_activations (
+    thread_id TEXT NOT NULL,
+    skill_name TEXT NOT NULL,
+    activated_at INTEGER NOT NULL,
+    path TEXT NOT NULL DEFAULT '',
+    body_hash TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (thread_id, skill_name)
+);
 "#;
 
 impl Db {
@@ -137,12 +212,112 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(err)?;
         }
-        let conn = Connection::open(path).map_err(err)?;
+        let mut conn = Connection::open(path).map_err(err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(err)?;
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(err)?;
         conn.execute_batch(SCHEMA).map_err(err)?;
+        // Migrate pre-P1 databases: threads gained deleted_at (slice 5
+        // tombstones) and spawn_memory_seq (slice 5 spawn cutoff).
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(threads)").map_err(err)?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(err)?;
+            let mut names: Vec<String> = Vec::new();
+            for c in cols {
+                names.push(c.map_err(err)?);
+            }
+            drop(stmt);
+            if !names.iter().any(|n| n == "deleted_at") {
+                conn.execute("ALTER TABLE threads ADD COLUMN deleted_at INTEGER", [])
+                    .map_err(err)?;
+            }
+            if !names.iter().any(|n| n == "spawn_memory_seq") {
+                conn.execute(
+                    "ALTER TABLE threads ADD COLUMN spawn_memory_seq INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(err)?;
+            }
+        }
+        // Migrate pre-repair databases (P1 review @7d7434b):
+        //  * memory was UNIQUE(scope,key) with update-in-place, which
+        //    let post-spawn updates leak past the spawn cutoff (T8).
+        //    Memory is now append-only: each upsert is a fresh row and
+        //    recall picks the newest row per key at/under the cutoff.
+        //  * skill_activations gained path/body_hash snapshot columns
+        //    so an activation binds the exact body approved at
+        //    activation time, not whatever the registry later points
+        //    the name at (T9).
+        {
+            let sql: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?
+                .flatten();
+            if sql
+                .as_deref()
+                .map(|s| s.contains("UNIQUE (scope_thread_id, key)"))
+                .unwrap_or(false)
+            {
+                let tx = conn.transaction().map_err(err)?;
+                tx.execute_batch(
+                    "CREATE TABLE memory_rebuilt (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        root_thread_id TEXT NOT NULL,
+                        scope_thread_id TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        deleted_at INTEGER
+                     );
+                     INSERT INTO memory_rebuilt (id, root_thread_id, scope_thread_id, key, value, created_at, deleted_at)
+                       SELECT id, root_thread_id, scope_thread_id, key, value, created_at, deleted_at FROM memory;
+                     DROP TABLE memory;
+                     ALTER TABLE memory_rebuilt RENAME TO memory;
+                     CREATE INDEX idx_memory_root_thread_id ON memory (root_thread_id);",
+                )
+                .map_err(err)?;
+                tx.commit().map_err(err)?;
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(skill_activations)")
+                .map_err(err)?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(err)?;
+            let mut names: Vec<String> = Vec::new();
+            for c in cols {
+                names.push(c.map_err(err)?);
+            }
+            drop(stmt);
+            if !names.iter().any(|n| n == "path") {
+                conn.execute(
+                    "ALTER TABLE skill_activations ADD COLUMN path TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(err)?;
+            }
+            if !names.iter().any(|n| n == "body_hash") {
+                conn.execute(
+                    "ALTER TABLE skill_activations ADD COLUMN body_hash TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(err)?;
+            }
+            // Backfill snapshots for activations recorded before the
+            // snapshot columns existed (best available identity: the
+            // registry row at migration time).
+            conn.execute(
+                "UPDATE skill_activations SET path=(SELECT path FROM skills WHERE skills.name=skill_activations.skill_name), body_hash=(SELECT body_hash FROM skills WHERE skills.name=skill_activations.skill_name) WHERE body_hash='' AND EXISTS (SELECT 1 FROM skills WHERE skills.name=skill_activations.skill_name)",
+                [],
+            )
+            .map_err(err)?;
+        }
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -321,6 +496,643 @@ impl Db {
         Ok(())
     }
 
+    // ---- thread scopes (Ember-owned ledger) ----
+
+    fn ancestor_count(conn: &Connection, thread_id: &str) -> Result<i64, SqliteStoreError> {
+        let mut count: i64 = 0;
+        let mut current = thread_id.to_string();
+        let mut visited: HashSet<String> = HashSet::new();
+        loop {
+            if !visited.insert(current.clone()) {
+                break;
+            }
+            let parent = conn
+                .query_row(
+                    "SELECT parent_thread_id FROM threads WHERE thread_id=?1",
+                    params![current],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(err)?
+                .flatten();
+            match parent {
+                Some(p) => {
+                    count += 1;
+                    current = p;
+                }
+                None => break,
+            }
+        }
+        Ok(count)
+    }
+
+    fn ensure_scope_row(
+        conn: &Connection,
+        thread_id: &str,
+        role: &str,
+    ) -> Result<(), SqliteStoreError> {
+        let row = conn
+            .query_row(
+                "SELECT parent_thread_id, root_thread_id FROM threads WHERE thread_id=?1",
+                params![thread_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(err)?;
+        let (parent, root, depth) = match row {
+            Some((p, r)) => {
+                let d = Self::ancestor_count(conn, thread_id)?;
+                (p, Some(r), d)
+            }
+            None => (None, None, 0),
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO thread_scopes (thread_id, parent_thread_id, root_thread_id, role, depth, spawned_at) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![thread_id, parent, root, role, depth, now_unix()],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn thread_parent(&self, thread_id: &str) -> Result<Option<String>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let v = conn
+            .query_row(
+                "SELECT parent_thread_id FROM threads WHERE thread_id=?1",
+                params![thread_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(err)?;
+        Ok(v.flatten())
+    }
+
+    pub fn is_worker_thread(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
+        Ok(self.thread_parent(thread_id)?.is_some())
+    }
+
+    pub fn thread_scope(&self, thread_id: &str) -> Result<Option<ThreadScope>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT thread_id, parent_thread_id, root_thread_id, role, depth, rounds, total_tokens, tool_calls, spawned_at, stopped_reason FROM thread_scopes WHERE thread_id=?1",
+                params![thread_id],
+                |r| {
+                    Ok(ThreadScope {
+                        thread_id: r.get(0)?,
+                        parent_thread_id: r.get(1)?,
+                        root_thread_id: r.get(2)?,
+                        role: r.get(3)?,
+                        depth: r.get(4)?,
+                        rounds: r.get::<_, i64>(5)?.max(0) as u64,
+                        total_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                        tool_calls: r.get::<_, i64>(7)?.max(0) as u64,
+                        spawned_at: r.get(8)?,
+                        stopped_reason: r.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(err)?;
+        Ok(row)
+    }
+
+    pub fn bump_tool_calls(&self, thread_id: &str) -> Result<u64, SqliteStoreError> {
+        let conn = self.lock()?;
+        Self::ensure_scope_row(&conn, thread_id, "worker")?;
+        conn.execute(
+            "UPDATE thread_scopes SET tool_calls=tool_calls+1 WHERE thread_id=?1",
+            params![thread_id],
+        )
+        .map_err(err)?;
+        let n: i64 = conn
+            .query_row(
+                "SELECT tool_calls FROM thread_scopes WHERE thread_id=?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        Ok(n.max(0) as u64)
+    }
+
+    pub fn add_child_usage(
+        &self,
+        thread_id: &str,
+        rounds: u64,
+        total_tokens: u64,
+    ) -> Result<(), SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE thread_scopes SET rounds=rounds+?2, total_tokens=total_tokens+?3 WHERE thread_id=?1",
+            params![
+                thread_id,
+                i64::try_from(rounds).unwrap_or(i64::MAX),
+                i64::try_from(total_tokens).unwrap_or(i64::MAX)
+            ],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn open_children_of_root(
+        &self,
+        root_thread_id: &str,
+    ) -> Result<Vec<String>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT thread_id FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=0 AND deleted_at IS NULL ORDER BY spawn_message_order ASC, rowid ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![root_thread_id], |r| r.get::<_, String>(0))
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    /// Closed children of `root_thread_id` as `(thread_id, parent_thread_id)`
+    /// pairs, in spawn order. Used by startup reconciliation to find
+    /// children whose genuine report may have been lost with the previous
+    /// process (closed=1 but no report in the parent's history, T6).
+    /// Tombstoned (purged) children are excluded: slice-5 deletion is
+    /// final and must not resurrect a report on restart.
+    pub fn closed_children_of_root(
+        &self,
+        root_thread_id: &str,
+    ) -> Result<Vec<(String, String)>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT thread_id, parent_thread_id FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=1 AND deleted_at IS NULL ORDER BY spawn_message_order ASC, rowid ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![root_thread_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    /// True when `parent_thread_id`'s persisted history already carries a
+    /// report for `child_thread_id` — either the genuine close report
+    /// ("Child thread with ID <id> has shut down. Report from child
+    /// thread: ...") or Ember's synthesized stop report ("... was
+    /// stopped by Ember ..."). Startup reconciliation uses this to stay
+    /// exactly-once: a delivered report is never re-synthesized.
+    pub fn parent_report_delivered(
+        &self,
+        parent_thread_id: &str,
+        child_thread_id: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let conn = self.lock()?;
+        let genuine = format!("Child thread with ID {child_thread_id} has shut down");
+        let stopped = format!("Child thread with ID {child_thread_id} was stopped by Ember");
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id=?1 AND (message_json LIKE ?2 OR message_json LIKE ?3)",
+                params![
+                    parent_thread_id,
+                    format!("%{genuine}%"),
+                    format!("%{stopped}%")
+                ],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        Ok(n > 0)
+    }
+
+    pub fn record_stop(&self, thread_id: &str, reason: &str) -> Result<bool, SqliteStoreError> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "UPDATE thread_scopes SET stopped_reason=?2 WHERE thread_id=?1 AND stopped_reason IS NULL",
+                params![thread_id, reason],
+            )
+            .map_err(err)?;
+        Ok(n == 1)
+    }
+
+    pub fn close_thread_if_open(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
+        let conn = self.lock()?;
+        let n = conn
+            .execute(
+                "UPDATE threads SET closed=1 WHERE thread_id=?1 AND closed=0",
+                params![thread_id],
+            )
+            .map_err(err)?;
+        Ok(n == 1)
+    }
+
+    // ---- scoped memory (Ember-owned, P1 slice 5) ----
+
+    pub fn thread_exists_row(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
+        let conn = self.lock()?;
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM threads WHERE thread_id=?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        Ok(n > 0)
+    }
+
+    pub fn thread_root(&self, thread_id: &str) -> Result<Option<String>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let v = conn
+            .query_row(
+                "SELECT root_thread_id FROM threads WHERE thread_id=?1",
+                params![thread_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(err)?;
+        Ok(v.flatten())
+    }
+
+    pub fn is_thread_deleted(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
+        let conn = self.lock()?;
+        let v = conn
+            .query_row(
+                "SELECT deleted_at FROM threads WHERE thread_id=?1",
+                params![thread_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map_err(err)?;
+        Ok(v.flatten().is_some())
+    }
+
+    /// Insert or append one memory fact in `scope_thread_id`'s scope.
+    /// Append-only (P1 review @7d7434b): every write is a fresh row with
+    /// a new id, so a post-spawn update carries an id above every
+    /// already-spawned child's cutoff and cannot leak into its recall
+    /// (the child keeps seeing the pre-spawn row); recall resolves
+    /// duplicate keys newest-first. Recall itself is gated by the
+    /// thread tombstone: a purged thread recalls nothing even if a row
+    /// is later written for its scope.
+    pub fn upsert_memory(
+        &self,
+        root_thread_id: &str,
+        scope_thread_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<i64, SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO memory (root_thread_id, scope_thread_id, key, value, created_at, deleted_at) VALUES (?1,?2,?3,?4,?5,NULL)",
+            params![root_thread_id, scope_thread_id, key, value, now_unix()],
+        )
+        .map_err(err)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Scoped recall for `thread_id`: its own live memory rows plus
+    /// ancestors' rows written before the spawn cutoff on each link of
+    /// the chain (an inherit child sees up to its spawn point, exactly
+    /// like history). A fresh-context thread (or a fresh ancestor)
+    /// severs everything above it. A tombstoned thread recalls nothing.
+    /// Closest scope wins on duplicate keys; newest row wins within a
+    /// scope (writes are append-only, so a scope may hold several rows
+    /// per key; the spawn cutoff selects the newest at/under it).
+    pub fn recall_memory(&self, thread_id: &str) -> Result<Vec<MemoryRow>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT root_thread_id, parent_thread_id, fresh_context, spawn_memory_seq, deleted_at FROM threads WHERE thread_id=?1",
+                params![thread_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(err)?;
+        let Some((root, mut parent, fresh, link_seq, deleted_at)) = row else {
+            // Unknown thread: only rows scoped to itself (its own root).
+            let rows = Self::live_memory_rows(&conn, thread_id, thread_id)?;
+            return Ok(rows);
+        };
+        if deleted_at.is_some() {
+            return Ok(Vec::new());
+        }
+        // Visibility: (scope_thread_id, max memory id visible from it).
+        let mut visible: Vec<(String, i64)> = vec![(thread_id.to_string(), i64::MAX)];
+        let mut current_link_seq = link_seq;
+        let mut current_fresh = fresh != 0;
+        let mut guard = 0usize;
+        while !current_fresh {
+            let Some(p) = parent.clone() else { break };
+            guard += 1;
+            if guard > 10_000 {
+                break;
+            }
+            visible.push((p.clone(), current_link_seq));
+            let prow = conn
+                .query_row(
+                    "SELECT parent_thread_id, fresh_context FROM threads WHERE thread_id=?1",
+                    params![p],
+                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(err)?;
+            match prow {
+                Some((pparent, pfresh)) => {
+                    parent = pparent;
+                    current_fresh = pfresh != 0;
+                }
+                None => break,
+            }
+            // The next link up uses the spawn cutoff recorded on the
+            // parent node itself.
+            let pseq: Option<i64> = conn
+                .query_row(
+                    "SELECT spawn_memory_seq FROM threads WHERE thread_id=?1",
+                    params![p],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()
+                .map_err(err)?
+                .flatten();
+            current_link_seq = current_link_seq.min(pseq.unwrap_or(0));
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, root_thread_id, scope_thread_id, key, value, created_at FROM memory WHERE root_thread_id=?1 AND deleted_at IS NULL ORDER BY id DESC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![root], |r| {
+                Ok(MemoryRow {
+                    id: r.get(0)?,
+                    root_thread_id: r.get(1)?,
+                    scope_thread_id: r.get(2)?,
+                    key: r.get(3)?,
+                    value: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(err)?;
+        let mut all: Vec<MemoryRow> = Vec::new();
+        for row in rows {
+            all.push(row.map_err(err)?);
+        }
+        // Closest scope first (visible[0] is the thread itself), then
+        // newest id first; first row per key wins.
+        let mut out: Vec<MemoryRow> = Vec::new();
+        for (scope, cutoff) in &visible {
+            for row in all
+                .iter()
+                .filter(|r| &r.scope_thread_id == scope && r.id <= *cutoff)
+            {
+                if !out.iter().any(|o: &MemoryRow| o.key == row.key) {
+                    out.push(row.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn live_memory_rows(
+        conn: &Connection,
+        root_thread_id: &str,
+        scope_thread_id: &str,
+    ) -> Result<Vec<MemoryRow>, SqliteStoreError> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, root_thread_id, scope_thread_id, key, value, created_at FROM memory WHERE root_thread_id=?1 AND scope_thread_id=?2 AND deleted_at IS NULL ORDER BY id DESC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![root_thread_id, scope_thread_id], |r| {
+                Ok(MemoryRow {
+                    id: r.get(0)?,
+                    root_thread_id: r.get(1)?,
+                    scope_thread_id: r.get(2)?,
+                    key: r.get(3)?,
+                    value: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let row = row.map_err(err)?;
+            // Append-only writes: newest row per key wins (id DESC).
+            if !out.iter().any(|o: &MemoryRow| o.key == row.key) {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Slice-5 deletion = tombstone (Q6): keep the `threads` row with
+    /// `closed=1` + `deleted_at` so the parent's spawn resolution
+    /// (`get_thread_parent_info`) still works, but purge this thread's
+    /// messages/processed ids/compactions/subscriptions/choices/skill
+    /// activations and tombstone its memory rows. Ancestors' and
+    /// siblings' rows are untouched.
+    pub fn purge_thread_scope(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(err)?;
+        let now = now_unix();
+        let n = tx
+            .execute(
+                "UPDATE threads SET closed=1, deleted_at=?2 WHERE thread_id=?1",
+                params![thread_id, now],
+            )
+            .map_err(err)?;
+        if n != 1 {
+            return Ok(false);
+        }
+        for sql in [
+            "DELETE FROM messages WHERE thread_id=?1",
+            "DELETE FROM processed_ids WHERE thread_id=?1",
+            "DELETE FROM compactions WHERE thread_id=?1",
+            "DELETE FROM subscriptions WHERE thread_id=?1",
+            "DELETE FROM pending_choices WHERE thread_id=?1",
+            "DELETE FROM skill_activations WHERE thread_id=?1",
+        ] {
+            tx.execute(sql, params![thread_id]).map_err(err)?;
+        }
+        tx.execute(
+            "UPDATE memory SET deleted_at=?2 WHERE scope_thread_id=?1 AND deleted_at IS NULL",
+            params![thread_id, now],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(true)
+    }
+
+    // ---- skill registry + activations (P1 slice 6) ----
+
+    /// Replace the registry with the discovered set (frontmatter only;
+    /// bodies are never stored). Skills that disappeared from disk
+    /// leave the catalogue; dangling activations resolve from their
+    /// activation snapshot (path+hash) and fail body verification if
+    /// the file is gone. Returns the number of registered skills.
+    pub fn refresh_skill_registry(
+        &self,
+        skills: &[crate::skills::DiscoveredSkill],
+    ) -> Result<usize, SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(err)?;
+        tx.execute("DELETE FROM skills", []).map_err(err)?;
+        for s in skills {
+            tx.execute(
+                "INSERT OR REPLACE INTO skills (name, path, description, body_hash) VALUES (?1,?2,?3,?4)",
+                params![
+                    s.name,
+                    s.path.to_string_lossy().to_string(),
+                    s.description,
+                    s.body_hash
+                ],
+            )
+            .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(skills.len())
+    }
+
+    pub fn list_skills(&self) -> Result<Vec<SkillRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT name, path, description, body_hash FROM skills ORDER BY name ASC")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SkillRecord {
+                    name: r.get(0)?,
+                    path: r.get(1)?,
+                    description: r.get(2)?,
+                    body_hash: r.get(3)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn skill_by_name(&self, name: &str) -> Result<Option<SkillRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT name, path, description, body_hash FROM skills WHERE name=?1",
+                params![name],
+                |r| {
+                    Ok(SkillRecord {
+                        name: r.get(0)?,
+                        path: r.get(1)?,
+                        description: r.get(2)?,
+                        body_hash: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(err)?;
+        Ok(row)
+    }
+
+    /// Record a per-thread skill activation, snapshotting the exact
+    /// registry identity (path + body hash) at activation time (P1
+    /// review @7d7434b): resolve verifies the body against this
+    /// snapshot, so a later registry refresh that repoints the name
+    /// at a substituted body cannot inject it without a fresh
+    /// explicit activation. Returns true when a new activation row
+    /// was inserted or the snapshot changed (re-activation after the
+    /// body moved); false only for an unchanged repeat activation.
+    pub fn activate_skill(
+        &self,
+        thread_id: &str,
+        skill_name: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let conn = self.lock()?;
+        let snapshot: Option<(String, String)> = conn
+            .query_row(
+                "SELECT path, body_hash FROM skills WHERE name=?1",
+                params![skill_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(err)?;
+        let Some((path, body_hash)) = snapshot else {
+            return Err(err(format!("cannot activate unknown skill '{skill_name}'")));
+        };
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT path, body_hash FROM skill_activations WHERE thread_id=?1 AND skill_name=?2",
+                params![thread_id, skill_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(err)?;
+        match existing {
+            None => {
+                conn.execute(
+                    "INSERT INTO skill_activations (thread_id, skill_name, activated_at, path, body_hash) VALUES (?1,?2,?3,?4,?5)",
+                    params![thread_id, skill_name, now_unix(), path, body_hash],
+                )
+                .map_err(err)?;
+                Ok(true)
+            }
+            Some((old_path, old_hash)) if old_path != path || old_hash != body_hash => {
+                conn.execute(
+                    "UPDATE skill_activations SET path=?3, body_hash=?4, activated_at=?5 WHERE thread_id=?1 AND skill_name=?2",
+                    params![thread_id, skill_name, path, body_hash, now_unix()],
+                )
+                .map_err(err)?;
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
+    /// Skills activated for exactly this thread (no ancestor/global
+    /// fallback — sibling isolation by construction). Identity
+    /// (path/body_hash) comes from the activation snapshot, never the
+    /// live registry; the description is display-only from the
+    /// registry when the skill is still discovered.
+    pub fn activated_skills(&self, thread_id: &str) -> Result<Vec<SkillRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.skill_name, a.path, COALESCE(s.description,''), a.body_hash FROM skill_activations a LEFT JOIN skills s ON s.name = a.skill_name WHERE a.thread_id=?1 ORDER BY a.activated_at ASC, a.skill_name ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| {
+                Ok(SkillRecord {
+                    name: r.get(0)?,
+                    path: r.get(1)?,
+                    description: r.get(2)?,
+                    body_hash: r.get(3)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
     /// Build the Infinity input message carrying a job's tool result.
     pub fn job_result_message(job: &JobRecord) -> InputMessage {
         let text = if job.status == "failed" {
@@ -352,7 +1164,25 @@ impl Db {
 }
 
 #[derive(Clone)]
-pub struct SqliteConversationStore(pub Db);
+pub struct SqliteConversationStore {
+    pub db: Db,
+    pub max_depth: usize,
+    pub max_concurrent: usize,
+}
+
+impl SqliteConversationStore {
+    pub fn new(db: Db) -> Self {
+        Self::with_limits(db, 1, 4)
+    }
+
+    pub fn with_limits(db: Db, max_depth: usize, max_concurrent: usize) -> Self {
+        Self {
+            db,
+            max_depth,
+            max_concurrent,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct SqliteStateStore(pub Db);
 
@@ -361,7 +1191,7 @@ impl ConversationStore for SqliteConversationStore {
     type Error = SqliteStoreError;
 
     async fn ensure_root_thread(&self, thread_id: &ThreadId<str>) -> Result<(), Self::Error> {
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "INSERT OR IGNORE INTO threads (thread_id, parent_thread_id, root_thread_id) VALUES (?1, NULL, ?1)",
             params![thread_id.as_str()],
@@ -371,7 +1201,7 @@ impl ConversationStore for SqliteConversationStore {
     }
 
     async fn thread_exists(&self, thread_id: &ThreadId<str>) -> Result<bool, Self::Error> {
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         let n: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM threads WHERE thread_id=?1",
@@ -393,7 +1223,7 @@ impl ConversationStore for SqliteConversationStore {
             Some(u) => (u - start).max(0),
             None => -1,
         };
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         let mut stmt = conn
             .prepare("SELECT message_json FROM messages WHERE thread_id=?1 ORDER BY ord ASC LIMIT ?2 OFFSET ?3")
             .map_err(err)?;
@@ -416,7 +1246,7 @@ impl ConversationStore for SqliteConversationStore {
         session_id: &ThreadId<str>,
         messages: Vec<(InfinityMessage, String)>,
     ) -> Result<(), Self::Error> {
-        let mut conn = self.0.lock()?;
+        let mut conn = self.db.lock()?;
         let tx = conn.transaction().map_err(err)?;
         let start: i64 = tx
             .query_row(
@@ -450,7 +1280,13 @@ impl ConversationStore for SqliteConversationStore {
             SpawnContext::InheritUpTo(order) => (Some(order as i64), 0),
             SpawnContext::Fresh => (Some(0), 1),
         };
-        let conn = self.0.lock()?;
+        // NOTE: the upstream trait carries no compaction flag at spawn time;
+        // compaction children are flagged afterwards via
+        // `mark_thread_as_compaction`, where the scope role is flipped to
+        // "compaction". The guard therefore applies here to every spawn,
+        // and the concurrency count below excludes rows already flagged
+        // `is_compaction=1` (P1 doc §2.3.2 / Q8 transient caveat).
+        let mut conn = self.db.lock()?;
         let root: String = conn
             .query_row(
                 "SELECT root_thread_id FROM threads WHERE thread_id=?1",
@@ -460,11 +1296,49 @@ impl ConversationStore for SqliteConversationStore {
             .optional()
             .map_err(err)?
             .unwrap_or_else(|| parent_thread_id.as_str().to_string());
-        conn.execute(
-            "INSERT INTO threads (thread_id, parent_thread_id, root_thread_id, spawn_message_order, spawn_tool_call_id, is_subscription, fresh_context) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![new_id.as_str(), parent_thread_id.as_str(), root, spawn_order, spawn_tool_call_id.as_str(), is_for_subscription_event as i64, fresh],
+        // Root depth is 0; a child of the root is depth 1 (its parent's
+        // ancestor chain is empty), matching `get_ancestor_chain` length.
+        let child_depth = Db::ancestor_count(&conn, parent_thread_id.as_str())? + 1;
+        if child_depth as usize > self.max_depth {
+            return Err(err(format!(
+                "depth limit exceeded: child depth {} exceeds max_depth={}",
+                child_depth, self.max_depth
+            )));
+        }
+        let open_children: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=0 AND is_compaction=0",
+                params![root],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if open_children.max(0) as usize >= self.max_concurrent {
+            return Err(err(format!(
+                "concurrency limit exceeded: max_concurrent={} open children already exist for root {}",
+                self.max_concurrent, root
+            )));
+        }
+        let tx = conn.transaction().map_err(err)?;
+        // Slice-5 spawn cutoff: memory rows with id <= this stay visible
+        // to an inherit-context child (fresh children sever ancestors).
+        let spawn_memory_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(id),0) FROM memory WHERE root_thread_id=?1",
+                params![root],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        tx.execute(
+            "INSERT INTO threads (thread_id, parent_thread_id, root_thread_id, spawn_message_order, spawn_tool_call_id, is_subscription, fresh_context, spawn_memory_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![new_id.as_str(), parent_thread_id.as_str(), root.clone(), spawn_order, spawn_tool_call_id.as_str(), is_for_subscription_event as i64, fresh, spawn_memory_seq],
         )
         .map_err(err)?;
+        tx.execute(
+            "INSERT INTO thread_scopes (thread_id, parent_thread_id, root_thread_id, role, depth, spawned_at) VALUES (?1,?2,?3,'worker',?4,?5)",
+            params![new_id.as_str(), parent_thread_id.as_str(), root, child_depth, now_unix()],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
         Ok(new_id)
     }
 
@@ -472,7 +1346,7 @@ impl ConversationStore for SqliteConversationStore {
         self.flag(thread_id, "closed").await
     }
     async fn close_thread(&self, thread_id: &ThreadId<str>) -> Result<(), Self::Error> {
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "UPDATE threads SET closed=1 WHERE thread_id=?1",
             params![thread_id.as_str()],
@@ -497,7 +1371,7 @@ impl ConversationStore for SqliteConversationStore {
         &self,
         thread_id: &ThreadId<str>,
     ) -> Result<Option<(ThreadId, rap_protocol::ToolCallId)>, Self::Error> {
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         let row = conn
             .query_row(
                 "SELECT parent_thread_id, spawn_tool_call_id FROM threads WHERE thread_id=?1",
@@ -524,7 +1398,7 @@ impl ConversationStore for SqliteConversationStore {
         &self,
         thread_id: &ThreadId<str>,
     ) -> Result<Vec<(ThreadId, i64)>, Self::Error> {
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         let mut result = Vec::new();
         let mut current = thread_id.as_str().to_string();
         loop {
@@ -550,9 +1424,17 @@ impl ConversationStore for SqliteConversationStore {
         &self,
         thread_id: &ThreadId<str>,
     ) -> Result<(), Self::Error> {
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         conn.execute(
             "UPDATE threads SET is_compaction=1 WHERE thread_id=?1",
+            params![thread_id.as_str()],
+        )
+        .map_err(err)?;
+        // Compaction is only flagged after spawn (upstream trait has no
+        // compaction flag at spawn time), so flip/create the scope row here.
+        Db::ensure_scope_row(&conn, thread_id.as_str(), "compaction")?;
+        conn.execute(
+            "UPDATE thread_scopes SET role='compaction' WHERE thread_id=?1",
             params![thread_id.as_str()],
         )
         .map_err(err)?;
@@ -565,7 +1447,7 @@ impl ConversationStore for SqliteConversationStore {
         &self,
         thread_id: &ThreadId<str>,
     ) -> Result<Option<i64>, Self::Error> {
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         let v = conn
             .query_row(
                 "SELECT spawn_message_order FROM threads WHERE thread_id=?1",
@@ -583,7 +1465,7 @@ impl ConversationStore for SqliteConversationStore {
         summary: &str,
         up_to_order: i64,
     ) -> Result<(), Self::Error> {
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         let next: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(ord)+1,0) FROM compactions WHERE thread_id=?1",
@@ -604,7 +1486,7 @@ impl ConversationStore for SqliteConversationStore {
         thread_id: &ThreadId<str>,
         up_to_order: Option<i64>,
     ) -> Result<Option<(String, i64)>, Self::Error> {
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         let row = match up_to_order {
             Some(u) => conn
                 .query_row(
@@ -643,7 +1525,7 @@ impl SqliteConversationStore {
         if !allowed.contains(&column) {
             return Err(err("bad flag column"));
         }
-        let conn = self.0.lock()?;
+        let conn = self.db.lock()?;
         let sql = format!("SELECT {column} FROM threads WHERE thread_id=?1");
         let v = conn
             .query_row(&sql, params![thread_id.as_str()], |r| {
@@ -830,7 +1712,7 @@ mod tests {
     async fn sqlite_store_roundtrip_and_ledger() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Db::open(&dir.path().join("t.db")).expect("open");
-        let conv = SqliteConversationStore(db.clone());
+        let conv = SqliteConversationStore::new(db.clone());
         let state = SqliteStateStore(db.clone());
         let tid = ThreadId::from("thread-1".to_string());
         conv.ensure_root_thread(&tid).await.expect("ensure");
@@ -892,5 +1774,189 @@ mod tests {
             .pending_jobs_for_thread("thread-1")
             .expect("pending2")
             .is_empty());
+    }
+
+    fn open_test_db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("t.db")).expect("open");
+        (dir, db)
+    }
+
+    async fn spawn_child(
+        conv: &SqliteConversationStore,
+        parent: &str,
+        call_id: &str,
+    ) -> Result<ThreadId, SqliteStoreError> {
+        let parent_id = ThreadId::from(parent.to_string());
+        let tool_call_id = rap_protocol::ToolCallId::from(call_id.to_string());
+        conv.spawn_thread(&parent_id, &tool_call_id, false, SpawnContext::Fresh)
+            .await
+    }
+
+    async fn ensure_root(conv: &SqliteConversationStore, root: &str) {
+        let root_id = ThreadId::from(root.to_string());
+        conv.ensure_root_thread(&root_id)
+            .await
+            .expect("ensure root");
+    }
+
+    #[tokio::test]
+    async fn depth_guard_rejects_grandchild_at_max_depth_1() {
+        let (_dir, db) = open_test_db();
+        let conv = SqliteConversationStore::with_limits(db.clone(), 1, 4);
+        ensure_root(&conv, "root-depth").await;
+        let child = spawn_child(&conv, "root-depth", "call-child")
+            .await
+            .expect("child at depth 1");
+        assert_eq!(
+            conv.get_ancestor_chain(&child).await.expect("chain").len(),
+            1
+        );
+        let scope = db
+            .thread_scope(child.as_str())
+            .expect("scope")
+            .expect("scope row");
+        assert_eq!(scope.depth, 1);
+        let err = spawn_child(&conv, child.as_str(), "call-grandchild")
+            .await
+            .expect_err("grandchild rejected");
+        assert!(err.to_string().contains("depth limit"), "{err}");
+        assert!(err.to_string().contains("max_depth=1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn concurrency_guard_blocks_second_child_until_first_closed() {
+        let (_dir, db) = open_test_db();
+        let conv = SqliteConversationStore::with_limits(db.clone(), 1, 1);
+        ensure_root(&conv, "root-conc").await;
+        let first = spawn_child(&conv, "root-conc", "call-first")
+            .await
+            .expect("first child");
+        let err = spawn_child(&conv, "root-conc", "call-second")
+            .await
+            .expect_err("second child rejected");
+        assert!(err.to_string().contains("concurrency limit"), "{err}");
+        assert!(err.to_string().contains("max_concurrent=1"), "{err}");
+        assert!(db
+            .close_thread_if_open(first.as_str())
+            .expect("close first"));
+        let second = spawn_child(&conv, "root-conc", "call-second")
+            .await
+            .expect("second child after first closed");
+        assert_eq!(
+            db.open_children_of_root("root-conc")
+                .expect("open children"),
+            vec![second.as_str().to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_row_created_on_spawn_and_bump_tool_calls_increments() {
+        let (_dir, db) = open_test_db();
+        let conv = SqliteConversationStore::new(db.clone());
+        ensure_root(&conv, "root-scope").await;
+        assert_eq!(db.thread_parent("root-scope").expect("root parent"), None);
+        assert!(!db.is_worker_thread("root-scope").expect("root worker"));
+        assert!(!db.is_worker_thread("unknown").expect("unknown worker"));
+        let child = spawn_child(&conv, "root-scope", "call-scope")
+            .await
+            .expect("child");
+        let scope = db
+            .thread_scope(child.as_str())
+            .expect("scope")
+            .expect("scope row after spawn");
+        assert_eq!(scope.thread_id, child.as_str());
+        assert_eq!(scope.parent_thread_id.as_deref(), Some("root-scope"));
+        assert_eq!(scope.root_thread_id.as_deref(), Some("root-scope"));
+        assert_eq!(scope.role, "worker");
+        assert_eq!(scope.depth, 1);
+        assert_eq!(scope.rounds, 0);
+        assert_eq!(scope.total_tokens, 0);
+        assert_eq!(scope.tool_calls, 0);
+        assert!(scope.spawned_at > 0);
+        assert_eq!(scope.stopped_reason, None);
+        assert_eq!(
+            db.thread_parent(child.as_str()).expect("child parent"),
+            Some("root-scope".to_string())
+        );
+        assert!(db.is_worker_thread(child.as_str()).expect("child worker"));
+        assert_eq!(db.bump_tool_calls(child.as_str()).expect("bump 1"), 1);
+        assert_eq!(db.bump_tool_calls(child.as_str()).expect("bump 2"), 2);
+        db.add_child_usage(child.as_str(), 2, 150).expect("usage");
+        let scope = db
+            .thread_scope(child.as_str())
+            .expect("scope")
+            .expect("scope row after bumps");
+        assert_eq!(scope.tool_calls, 2);
+        assert_eq!(scope.rounds, 2);
+        assert_eq!(scope.total_tokens, 150);
+        // bump_tool_calls creates a minimal worker scope for a pre-ledger thread.
+        ensure_root(&conv, "legacy-root").await;
+        assert_eq!(db.thread_scope("legacy-root").expect("legacy scope"), None);
+        assert_eq!(db.bump_tool_calls("legacy-root").expect("legacy bump"), 1);
+        let legacy = db
+            .thread_scope("legacy-root")
+            .expect("legacy scope")
+            .expect("legacy scope created");
+        assert_eq!(legacy.role, "worker");
+        assert_eq!(legacy.depth, 0);
+        assert_eq!(legacy.tool_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn close_thread_if_open_flips_exactly_once() {
+        let (_dir, db) = open_test_db();
+        let conv = SqliteConversationStore::new(db.clone());
+        ensure_root(&conv, "root-close").await;
+        let child = spawn_child(&conv, "root-close", "call-close")
+            .await
+            .expect("child");
+        assert!(db
+            .close_thread_if_open(child.as_str())
+            .expect("first close"));
+        assert!(!db
+            .close_thread_if_open(child.as_str())
+            .expect("second close"));
+        assert!(!db.close_thread_if_open("unknown").expect("unknown close"));
+        assert!(conv.is_thread_closed(&child).await.expect("is closed"));
+    }
+
+    #[tokio::test]
+    async fn record_stop_is_first_wins() {
+        let (_dir, db) = open_test_db();
+        let conv = SqliteConversationStore::new(db.clone());
+        ensure_root(&conv, "root-stop").await;
+        let child = spawn_child(&conv, "root-stop", "call-stop")
+            .await
+            .expect("child");
+        assert!(db
+            .record_stop(child.as_str(), "budget exceeded")
+            .expect("record stop"));
+        assert!(!db
+            .record_stop(child.as_str(), "other reason")
+            .expect("record stop again"));
+        let scope = db
+            .thread_scope(child.as_str())
+            .expect("scope")
+            .expect("scope row");
+        assert_eq!(scope.stopped_reason.as_deref(), Some("budget exceeded"));
+    }
+
+    #[tokio::test]
+    async fn mark_compaction_flips_scope_role() {
+        let (_dir, db) = open_test_db();
+        let conv = SqliteConversationStore::new(db.clone());
+        ensure_root(&conv, "root-compact").await;
+        let child = spawn_child(&conv, "root-compact", "call-compact")
+            .await
+            .expect("child");
+        conv.mark_thread_as_compaction(&child)
+            .await
+            .expect("mark compaction");
+        let scope = db
+            .thread_scope(child.as_str())
+            .expect("scope")
+            .expect("scope row");
+        assert_eq!(scope.role, "compaction");
     }
 }
