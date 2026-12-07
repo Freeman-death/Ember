@@ -158,11 +158,15 @@ tar -czf "$MACOS_TARBALL" -C dist/staging/macos-arm64 ember README.md
 ( cd dist && shasum -a 256 "$(basename "$LINUX_TARBALL")" > "$(basename "$LINUX_TARBALL").sha256" )
 ( cd dist && shasum -a 256 "$(basename "$MACOS_TARBALL")" > "$(basename "$MACOS_TARBALL").sha256" )
 
+# install.sh ships as a standalone release asset too, so the installer
+# itself can be fetched from a release (gh release download --pattern
+# install.sh) as well as from the repo via the gh api one-liner.
 ASSETS=(
   "$LINUX_TARBALL"
   "${LINUX_TARBALL}.sha256"
   "$MACOS_TARBALL"
   "${MACOS_TARBALL}.sha256"
+  "scripts/install.sh"
 )
 
 echo "Artifacts:"
