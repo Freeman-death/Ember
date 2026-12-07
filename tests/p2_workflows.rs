@@ -123,11 +123,22 @@ fn e2e_pilot_app_design_to_staging_deploy() {
 }
 
 // Exit evidence (2a): a failed test blocks release.
+// Cause-isolated: a passing review for the current revision is already
+// on record when the latest test evidence turns fail, so the test gate
+// is the only thing that can block approve/promote.
 #[test]
 fn failed_test_blocks_approve_and_promote() {
     let (_tmp, db, app, store) = fixture_app();
     let run = workflow::create_run(&db, "app", "pilot", "builder-1").expect("create");
     let rev = workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+    pass_test(&db, &run, &app, &store);
+    pass_review(&db, &run);
+
+    // Re-snapshot the identical tree: same revision, stages reset to
+    // test (history stays), so a new failing test can supersede the
+    // passing one while the passing review remains the latest review.
+    let rev_again = workflow::snapshot_artifact(&db, &run, &app, &store).expect("re-snapshot");
+    assert_eq!(rev_again, rev, "identical tree must keep the same revision");
     let ev = workflow::run_test_evidence(
         &db,
         &run,
@@ -140,12 +151,29 @@ fn failed_test_blocks_approve_and_promote() {
     assert_eq!(ev.status, "fail");
     assert_eq!(ev.exit_code, Some(3));
 
+    // Isolation proof: latest review for this revision is still pass,
+    // latest test is fail — only the test gate can be the blocker.
+    let evidence = db.list_workflow_evidence(&run).expect("evidence");
+    let latest_review = evidence
+        .iter()
+        .filter(|e| e.kind == "review" && e.revision_hash == rev)
+        .max_by_key(|e| e.id)
+        .expect("review evidence exists");
+    assert_eq!(latest_review.status, "pass");
+    let latest_test = evidence
+        .iter()
+        .filter(|e| e.kind == "test" && e.revision_hash == rev)
+        .max_by_key(|e| e.id)
+        .expect("test evidence exists");
+    assert_eq!(latest_test.status, "fail");
+
     let err = workflow::approve(&db, &run, "staging_deploy", "operator", &rev)
         .expect_err("failed test must block approval");
-    assert!(err.to_string().contains("blocked"), "{err}");
+    assert!(err.to_string().contains("latest test evidence"), "{err}");
+    assert!(err.to_string().contains("is fail"), "{err}");
     let err = workflow::promote_to_staging(&db, &run, &store.join("staging"))
         .expect_err("failed test must block promotion");
-    assert!(err.to_string().contains("blocked"), "{err}");
+    assert!(err.to_string().contains("latest test evidence"), "{err}");
     assert!(db
         .list_workflow_approvals(&run)
         .expect("approvals")
@@ -183,10 +211,24 @@ fn failed_review_blocks_approve_and_promote() {
     let err = workflow::approve(&db, &run, "staging_deploy", "operator", &rev)
         .expect_err("failed review must block approval");
     assert!(err.to_string().contains("blocked"), "{err}");
-    assert!(
-        workflow::promote_to_staging(&db, &run, &store.join("staging")).is_err(),
-        "failed review must block promotion"
-    );
+    assert!(err.to_string().contains("latest review evidence"), "{err}");
+    // Cause-isolated promotion arm: latest test is pass, so the review
+    // gate (not missing approval, not the test gate) is the blocker.
+    let evidence = db.list_workflow_evidence(&run).expect("evidence");
+    let latest_test = evidence
+        .iter()
+        .filter(|e| e.kind == "test" && e.revision_hash == rev)
+        .max_by_key(|e| e.id)
+        .expect("test evidence exists");
+    assert_eq!(latest_test.status, "pass");
+    let err = workflow::promote_to_staging(&db, &run, &store.join("staging"))
+        .expect_err("failed review must block promotion");
+    assert!(err.to_string().contains("latest review evidence"), "{err}");
+    assert!(err.to_string().contains("blocked"), "{err}");
+    assert!(db
+        .list_staging_deployments(&run)
+        .expect("deployments")
+        .is_empty());
     assert_eq!(
         workflow::get_run(&db, &run).expect("run").rework_attempts,
         1
@@ -204,17 +246,43 @@ fn revision_change_invalidates_prior_approval() {
     let rev2 = workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot rev2");
     assert_ne!(rev1, rev2);
 
-    // The old approval names rev1 only; promotion needs approval for the
-    // current revision (rev2), which does not exist.
-    let err = workflow::promote_to_staging(&db, &run, &store.join("staging"))
-        .expect_err("stale approval must not promote rev2");
-    assert!(err.to_string().contains("blocked"), "{err}");
+    // The old approval names rev1 only. Approving the stale revision
+    // directly is refused as a stale approval.
     let err = workflow::approve(&db, &run, "staging_deploy", "operator", &rev1)
         .expect_err("approving a stale revision must fail");
     assert!(err.to_string().contains("stale approval"), "{err}");
 
+    // Cause-isolated promotion arm: gate rev2 fully (test+review pass
+    // for rev2) while holding NO approval for rev2 — the only approval
+    // on record names rev1. Promotion must now fail specifically on
+    // the missing current-revision approval, not on the gates.
     pass_test(&db, &run, &app, &store);
     pass_review(&db, &run);
+    assert!(
+        workflow::approval_for(&db, &run, "staging_deploy", &rev2)
+            .expect("approvals lookup")
+            .is_none(),
+        "no approval may exist for rev2 yet"
+    );
+    assert!(
+        workflow::approval_for(&db, &run, "staging_deploy", &rev1)
+            .expect("approvals lookup")
+            .is_some(),
+        "the rev1 approval still exists but is stale for rev2"
+    );
+    let err = workflow::promote_to_staging(&db, &run, &store.join("staging"))
+        .expect_err("stale approval must not promote rev2");
+    assert!(
+        err.to_string()
+            .contains("no staging_deploy approval for current revision"),
+        "{err}"
+    );
+    assert!(err.to_string().contains(&rev2), "{err}");
+    assert!(db
+        .list_staging_deployments(&run)
+        .expect("deployments")
+        .is_empty());
+
     workflow::approve(&db, &run, "staging_deploy", "operator", &rev2).expect("approve rev2");
     let dep =
         workflow::promote_to_staging(&db, &run, &store.join("staging")).expect("promote rev2");
@@ -307,6 +375,291 @@ fn service_brief_private_preview_and_separate_external_actions() {
         workflow::authorize_external_action(&db, &run, "dns").is_err(),
         "publish approval must not authorize dns"
     );
+}
+
+// B1: authorize_external_action rechecks the gates at use time. A
+// review fail recorded after the publish approval (same revision)
+// blocks the external action and inserts no row; a fresh review pass
+// (latest test still pass) unblocks it.
+#[test]
+fn external_action_rechecks_gates_after_approval() {
+    let (_tmp, db, app, store) = fixture_app();
+    let (run, rev) = gated_app_run(&db, &app, &store);
+    workflow::approve(&db, &run, "publish", "operator", &rev).expect("approve publish");
+
+    let ev = workflow::record_review_evidence(
+        &db,
+        &run,
+        "reviewer-9",
+        "fail",
+        "post-approval regression found",
+        &WorkflowConfig::default(),
+    )
+    .expect("post-approval failing review is recorded");
+    assert_eq!(ev.status, "fail");
+    assert_eq!(ev.revision_hash, rev);
+
+    let err = workflow::authorize_external_action(&db, &run, "publish")
+        .expect_err("failing latest review must block the external action");
+    assert!(err.to_string().contains("blocked"), "{err}");
+    assert!(err.to_string().contains("latest review evidence"), "{err}");
+    assert!(
+        db.list_external_actions(&run)
+            .expect("external actions")
+            .is_empty(),
+        "blocked external action must insert no row"
+    );
+
+    // Re-pass: latest test evidence for the revision is still pass, so
+    // a fresh review pass restores the gates and the action proceeds.
+    pass_review(&db, &run);
+    let rec = workflow::authorize_external_action(&db, &run, "publish").expect("publish recorded");
+    assert_eq!(rec.external_effect, 0);
+    assert_eq!(rec.revision_hash, rev);
+    assert_eq!(
+        db.list_external_actions(&run)
+            .expect("external actions")
+            .len(),
+        1
+    );
+}
+
+// B2: stage order at evidence-recording time. A review pass with no
+// passing test evidence for the current revision is refused and
+// inserts nothing; the same holds when the latest test evidence fails.
+#[test]
+fn review_pass_requires_passing_test_evidence() {
+    // Arm 1: no test evidence at all for the current revision.
+    let (_tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "pilot", "builder-1").expect("create");
+    let _rev = workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+    let err = workflow::record_review_evidence(
+        &db,
+        &run,
+        "reviewer-9",
+        "pass",
+        "looks fine",
+        &WorkflowConfig::default(),
+    )
+    .expect_err("review pass before any test must be refused");
+    assert!(err.to_string().contains("review pass refused"), "{err}");
+    assert!(err.to_string().contains("no test evidence"), "{err}");
+    assert!(
+        db.list_workflow_evidence(&run)
+            .expect("evidence")
+            .is_empty(),
+        "refused review pass must insert no evidence row"
+    );
+    let run_row = workflow::get_run(&db, &run).expect("run");
+    assert_eq!(run_row.status, "running");
+    assert_eq!(run_row.current_stage, "test");
+    let stages = db.list_workflow_stages(&run).expect("stages");
+    let stage_status = |key: &str| {
+        stages
+            .iter()
+            .find(|s| s.stage_key == key)
+            .map(|s| s.status.as_str())
+            .expect("stage exists")
+    };
+    assert_eq!(stage_status("test"), "running");
+    assert_eq!(stage_status("review"), "pending");
+    assert_eq!(stage_status("approve"), "pending");
+
+    // Positive control: pass the test, then the review pass is accepted.
+    pass_test(&db, &run, &app, &store);
+    pass_review(&db, &run);
+
+    // Arm 2: latest test evidence is fail for the current revision.
+    let (_tmp2, db2, app2, store2) = fixture_app();
+    let run2 = workflow::create_run(&db2, "app", "pilot", "builder-1").expect("create");
+    workflow::snapshot_artifact(&db2, &run2, &app2, &store2).expect("snapshot");
+    let failed = workflow::run_test_evidence(
+        &db2,
+        &run2,
+        "exit 1",
+        &app2,
+        &store2.join("evidence"),
+        &WorkflowConfig::default(),
+    )
+    .expect("failing test recorded");
+    assert_eq!(failed.status, "fail");
+    let err = workflow::record_review_evidence(
+        &db2,
+        &run2,
+        "reviewer-9",
+        "pass",
+        "looks fine",
+        &WorkflowConfig::default(),
+    )
+    .expect_err("review pass after failed test must be refused");
+    assert!(err.to_string().contains("review pass refused"), "{err}");
+    assert!(err.to_string().contains("latest test evidence"), "{err}");
+    assert!(err.to_string().contains("is fail"), "{err}");
+    let evidence = db2.list_workflow_evidence(&run2).expect("evidence");
+    assert_eq!(evidence.len(), 1, "only the failed test row may exist");
+    assert_eq!(evidence[0].kind, "test");
+    assert_eq!(evidence[0].status, "fail");
+}
+
+// B2: test evidence is refused outside the test/rework-build stages
+// and in terminal states, inserting no evidence rows.
+#[test]
+fn evidence_refused_outside_test_stage_and_terminal() {
+    let (_tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "pilot", "builder-1").expect("create");
+    let rev = workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+    pass_test(&db, &run, &app, &store);
+    assert_eq!(
+        workflow::get_run(&db, &run).expect("run").current_stage,
+        "review"
+    );
+
+    // In the review stage a fresh test run is refused (no row, no log run).
+    let err = workflow::run_test_evidence(
+        &db,
+        &run,
+        "true",
+        &app,
+        &store.join("evidence"),
+        &WorkflowConfig::default(),
+    )
+    .expect_err("test evidence in review stage must be refused");
+    assert!(err.to_string().contains("test evidence refused"), "{err}");
+    assert_eq!(db.list_workflow_evidence(&run).expect("evidence").len(), 1);
+
+    // In awaiting_approval a fresh test run is likewise refused.
+    pass_review(&db, &run);
+    let err = workflow::run_test_evidence(
+        &db,
+        &run,
+        "true",
+        &app,
+        &store.join("evidence"),
+        &WorkflowConfig::default(),
+    )
+    .expect_err("test evidence in approve stage must be refused");
+    assert!(err.to_string().contains("test evidence refused"), "{err}");
+    assert_eq!(db.list_workflow_evidence(&run).expect("evidence").len(), 2);
+
+    // Once deployed (terminal), both evidence kinds are refused.
+    workflow::approve(&db, &run, "staging_deploy", "operator", &rev).expect("approve");
+    workflow::promote_to_staging(&db, &run, &store.join("staging")).expect("promote");
+    assert_eq!(
+        workflow::get_run(&db, &run).expect("run").status,
+        "deployed"
+    );
+    let err = workflow::run_test_evidence(
+        &db,
+        &run,
+        "true",
+        &app,
+        &store.join("evidence"),
+        &WorkflowConfig::default(),
+    )
+    .expect_err("test evidence on a deployed run must be refused");
+    assert!(err.to_string().contains("terminal"), "{err}");
+    let err = workflow::record_review_evidence(
+        &db,
+        &run,
+        "reviewer-9",
+        "fail",
+        "too late",
+        &WorkflowConfig::default(),
+    )
+    .expect_err("review evidence on a deployed run must be refused");
+    assert!(err.to_string().contains("terminal"), "{err}");
+    assert_eq!(
+        db.list_workflow_evidence(&run).expect("evidence").len(),
+        2,
+        "terminal-state refusals must insert no evidence rows"
+    );
+}
+
+// §9.2 preview arm: failed test / failed review evidence blocks the
+// private preview itself (not just approve), with no preview created.
+#[test]
+fn failed_gates_block_private_preview() {
+    fn service_run() -> (TempDir, Db, PathBuf, PathBuf, String, String) {
+        let tmp = TempDir::new().expect("tempdir");
+        let app = tmp.path().join("landing");
+        std::fs::create_dir_all(&app).expect("landing dir");
+        std::fs::write(app.join("index.html"), "<h1>client</h1>\n").expect("index");
+        let db = Db::open(&tmp.path().join("data").join("ember.db")).expect("db");
+        let store = tmp.path().join("data").join("workflow");
+        let run =
+            workflow::create_run(&db, "service", "landing page", "builder-1").expect("create");
+        let rev = workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+        (tmp, db, app, store, run, rev)
+    }
+    let pass_checks = |db: &Db, run: &str, app: &Path, store: &Path| {
+        let ev = workflow::run_test_evidence(
+            db,
+            run,
+            "grep -q client index.html",
+            app,
+            &store.join("evidence"),
+            &WorkflowConfig::default(),
+        )
+        .expect("checks");
+        assert_eq!(ev.status, "pass");
+    };
+
+    // Arm 1: latest test evidence is fail -> preview blocked by test gate.
+    let (_tmp, db, app, store, run, rev) = service_run();
+    let failed = workflow::run_test_evidence(
+        &db,
+        &run,
+        "exit 2",
+        &app,
+        &store.join("evidence"),
+        &WorkflowConfig::default(),
+    )
+    .expect("failing checks recorded");
+    assert_eq!(failed.status, "fail");
+    assert_eq!(failed.revision_hash, rev);
+    let preview_root = store.join("previews");
+    let err = workflow::create_private_preview(&db, &run, &preview_root)
+        .expect_err("failed test must block private preview");
+    assert!(err.to_string().contains("latest test evidence"), "{err}");
+    assert!(
+        !preview_root.join(&run).exists(),
+        "no preview may be created"
+    );
+    assert!(db
+        .list_workflow_approvals(&run)
+        .expect("approvals")
+        .is_empty());
+
+    // Arm 2: latest review evidence is fail -> preview and its approval
+    // both blocked by the review gate.
+    let (_tmp2, db2, app2, store2, run2, rev2) = service_run();
+    pass_checks(&db2, &run2, &app2, &store2);
+    let failed_review = workflow::record_review_evidence(
+        &db2,
+        &run2,
+        "reviewer-9",
+        "fail",
+        "copy not approved",
+        &WorkflowConfig::default(),
+    )
+    .expect("failing review recorded");
+    assert_eq!(failed_review.status, "fail");
+    assert_eq!(failed_review.revision_hash, rev2);
+    let preview_root2 = store2.join("previews");
+    let err = workflow::create_private_preview(&db2, &run2, &preview_root2)
+        .expect_err("failed review must block private preview");
+    assert!(err.to_string().contains("latest review evidence"), "{err}");
+    let err = workflow::approve(&db2, &run2, "private_preview", "operator", &rev2)
+        .expect_err("failed review must block preview approval");
+    assert!(err.to_string().contains("latest review evidence"), "{err}");
+    assert!(
+        !preview_root2.join(&run2).exists(),
+        "no preview may be created"
+    );
+    assert!(db2
+        .list_workflow_approvals(&run2)
+        .expect("approvals")
+        .is_empty());
 }
 
 #[test]

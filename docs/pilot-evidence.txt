@@ -1,11 +1,11 @@
-P2 pilot evidence — scripts/pilot-p2.sh against target/debug/ember built from this tree
+P2 pilot evidence — scripts/pilot-p2.sh against target/debug/ember built from this tree (P2 repair round 1, after B1/B2/B3 fixes)
 base: f6fed31e501aa8ce73c26be2dbe22225af718224 (P1 merge)
 
-pilot workdir: /var/folders/zh/dw43m4ys7d1_nhv5f21jwdx00000gn/T//ember-p2-pilot.kH7MCd
+pilot workdir: /var/folders/zh/dw43m4ys7d1_nhv5f21jwdx00000gn/T//ember-p2-pilot.hlQFq5
 == create (design)
-run=cc89df37-5ddf-4eea-be65-c73eb1ba8b64 kind=app
+run=a7dbb558-9846-4b7a-a957-0f137bcccc51 kind=app
 == snapshot (build artifact revision)
-run=cc89df37-5ddf-4eea-be65-c73eb1ba8b64 revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff
+run=a7dbb558-9846-4b7a-a957-0f137bcccc51 revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff
 == test (evidence)
 evidence=1 status=pass exit=0 command=sh test.sh
 == review (independent)
@@ -13,10 +13,10 @@ evidence=2 verdict=pass
 == approve exact revision (staging only)
 approval=1 action=staging_deploy revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff
 == promote to staging + verify read-back
-staging deployment=1 env=staging revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff verified=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff path=/var/folders/zh/dw43m4ys7d1_nhv5f21jwdx00000gn/T//ember-p2-pilot.kH7MCd/data/workflow/staging/cc89df37-5ddf-4eea-be65-c73eb1ba8b64
+staging deployment=1 env=staging revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff verified=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff path=/var/folders/zh/dw43m4ys7d1_nhv5f21jwdx00000gn/T//ember-p2-pilot.hlQFq5/data/workflow/staging/a7dbb558-9846-4b7a-a957-0f137bcccc51
 staging verified revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff
 == status
-run cc89df37-5ddf-4eea-be65-c73eb1ba8b64 kind=app title=p2 pilot status=deployed current_stage=staging_deploy template_version=1 rework=0
+run a7dbb558-9846-4b7a-a957-0f137bcccc51 kind=app title=p2 pilot status=deployed current_stage=staging_deploy template_version=1 rework=0
 artifact_revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff
 stage 0#01 design=done
 stage 1#01 build=done
@@ -27,6 +27,6 @@ stage 5#01 staging_deploy=done
 evidence 1 test test=pass revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff actor=test-runner
 evidence 2 review review=pass revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff actor=reviewer-9
 approval 1 action=staging_deploy revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff approver=operator
-staging 1 env=staging status=deployed revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff verified=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff path=/var/folders/zh/dw43m4ys7d1_nhv5f21jwdx00000gn/T//ember-p2-pilot.kH7MCd/data/workflow/staging/cc89df37-5ddf-4eea-be65-c73eb1ba8b64
+staging 1 env=staging status=deployed revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff verified=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff path=/var/folders/zh/dw43m4ys7d1_nhv5f21jwdx00000gn/T//ember-p2-pilot.hlQFq5/data/workflow/staging/a7dbb558-9846-4b7a-a957-0f137bcccc51
 
-PILOT PASS run=cc89df37-5ddf-4eea-be65-c73eb1ba8b64 revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff
+PILOT PASS run=a7dbb558-9846-4b7a-a957-0f137bcccc51 revision=9abd4ae243e16271358408c749059f2fb54477fa983b7b611da8b73758b38aff
