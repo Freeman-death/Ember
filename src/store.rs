@@ -188,8 +188,7 @@ CREATE TABLE IF NOT EXISTS memory (
     key TEXT NOT NULL,
     value TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    deleted_at INTEGER,
-    UNIQUE (scope_thread_id, key)
+    deleted_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_memory_root_thread_id ON memory (root_thread_id);
 CREATE TABLE IF NOT EXISTS skills (
@@ -202,6 +201,8 @@ CREATE TABLE IF NOT EXISTS skill_activations (
     thread_id TEXT NOT NULL,
     skill_name TEXT NOT NULL,
     activated_at INTEGER NOT NULL,
+    path TEXT NOT NULL DEFAULT '',
+    body_hash TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (thread_id, skill_name)
 );
 "#;
@@ -211,7 +212,7 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(err)?;
         }
-        let conn = Connection::open(path).map_err(err)?;
+        let mut conn = Connection::open(path).map_err(err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(err)?;
         conn.pragma_update(None, "busy_timeout", 5000)
@@ -238,6 +239,84 @@ impl Db {
                 )
                 .map_err(err)?;
             }
+        }
+        // Migrate pre-repair databases (P1 review @7d7434b):
+        //  * memory was UNIQUE(scope,key) with update-in-place, which
+        //    let post-spawn updates leak past the spawn cutoff (T8).
+        //    Memory is now append-only: each upsert is a fresh row and
+        //    recall picks the newest row per key at/under the cutoff.
+        //  * skill_activations gained path/body_hash snapshot columns
+        //    so an activation binds the exact body approved at
+        //    activation time, not whatever the registry later points
+        //    the name at (T9).
+        {
+            let sql: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?
+                .flatten();
+            if sql
+                .as_deref()
+                .map(|s| s.contains("UNIQUE (scope_thread_id, key)"))
+                .unwrap_or(false)
+            {
+                let tx = conn.transaction().map_err(err)?;
+                tx.execute_batch(
+                    "CREATE TABLE memory_rebuilt (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        root_thread_id TEXT NOT NULL,
+                        scope_thread_id TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        deleted_at INTEGER
+                     );
+                     INSERT INTO memory_rebuilt (id, root_thread_id, scope_thread_id, key, value, created_at, deleted_at)
+                       SELECT id, root_thread_id, scope_thread_id, key, value, created_at, deleted_at FROM memory;
+                     DROP TABLE memory;
+                     ALTER TABLE memory_rebuilt RENAME TO memory;
+                     CREATE INDEX idx_memory_root_thread_id ON memory (root_thread_id);",
+                )
+                .map_err(err)?;
+                tx.commit().map_err(err)?;
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(skill_activations)")
+                .map_err(err)?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(err)?;
+            let mut names: Vec<String> = Vec::new();
+            for c in cols {
+                names.push(c.map_err(err)?);
+            }
+            drop(stmt);
+            if !names.iter().any(|n| n == "path") {
+                conn.execute(
+                    "ALTER TABLE skill_activations ADD COLUMN path TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(err)?;
+            }
+            if !names.iter().any(|n| n == "body_hash") {
+                conn.execute(
+                    "ALTER TABLE skill_activations ADD COLUMN body_hash TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(err)?;
+            }
+            // Backfill snapshots for activations recorded before the
+            // snapshot columns existed (best available identity: the
+            // registry row at migration time).
+            conn.execute(
+                "UPDATE skill_activations SET path=(SELECT path FROM skills WHERE skills.name=skill_activations.skill_name), body_hash=(SELECT body_hash FROM skills WHERE skills.name=skill_activations.skill_name) WHERE body_hash='' AND EXISTS (SELECT 1 FROM skills WHERE skills.name=skill_activations.skill_name)",
+                [],
+            )
+            .map_err(err)?;
         }
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
@@ -562,7 +641,7 @@ impl Db {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT thread_id FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=0 ORDER BY spawn_message_order ASC, rowid ASC",
+                "SELECT thread_id FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=0 AND deleted_at IS NULL ORDER BY spawn_message_order ASC, rowid ASC",
             )
             .map_err(err)?;
         let rows = stmt
@@ -579,6 +658,8 @@ impl Db {
     /// pairs, in spawn order. Used by startup reconciliation to find
     /// children whose genuine report may have been lost with the previous
     /// process (closed=1 but no report in the parent's history, T6).
+    /// Tombstoned (purged) children are excluded: slice-5 deletion is
+    /// final and must not resurrect a report on restart.
     pub fn closed_children_of_root(
         &self,
         root_thread_id: &str,
@@ -586,7 +667,7 @@ impl Db {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT thread_id, parent_thread_id FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=1 ORDER BY spawn_message_order ASC, rowid ASC",
+                "SELECT thread_id, parent_thread_id FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=1 AND deleted_at IS NULL ORDER BY spawn_message_order ASC, rowid ASC",
             )
             .map_err(err)?;
         let rows = stmt
@@ -691,9 +772,14 @@ impl Db {
         Ok(v.flatten().is_some())
     }
 
-    /// Insert or replace one memory fact in `scope_thread_id`'s scope.
-    /// Recall itself is gated by the thread tombstone: a purged thread
-    /// recalls nothing even if a row is later written for its scope.
+    /// Insert or append one memory fact in `scope_thread_id`'s scope.
+    /// Append-only (P1 review @7d7434b): every write is a fresh row with
+    /// a new id, so a post-spawn update carries an id above every
+    /// already-spawned child's cutoff and cannot leak into its recall
+    /// (the child keeps seeing the pre-spawn row); recall resolves
+    /// duplicate keys newest-first. Recall itself is gated by the
+    /// thread tombstone: a purged thread recalls nothing even if a row
+    /// is later written for its scope.
     pub fn upsert_memory(
         &self,
         root_thread_id: &str,
@@ -703,18 +789,11 @@ impl Db {
     ) -> Result<i64, SqliteStoreError> {
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO memory (root_thread_id, scope_thread_id, key, value, created_at, deleted_at) VALUES (?1,?2,?3,?4,?5,NULL) ON CONFLICT(scope_thread_id, key) DO UPDATE SET root_thread_id=excluded.root_thread_id, value=excluded.value, created_at=excluded.created_at, deleted_at=NULL",
+            "INSERT INTO memory (root_thread_id, scope_thread_id, key, value, created_at, deleted_at) VALUES (?1,?2,?3,?4,?5,NULL)",
             params![root_thread_id, scope_thread_id, key, value, now_unix()],
         )
         .map_err(err)?;
-        let id: i64 = conn
-            .query_row(
-                "SELECT id FROM memory WHERE scope_thread_id=?1 AND key=?2",
-                params![scope_thread_id, key],
-                |r| r.get(0),
-            )
-            .map_err(err)?;
-        Ok(id)
+        Ok(conn.last_insert_rowid())
     }
 
     /// Scoped recall for `thread_id`: its own live memory rows plus
@@ -723,7 +802,8 @@ impl Db {
     /// like history). A fresh-context thread (or a fresh ancestor)
     /// severs everything above it. A tombstoned thread recalls nothing.
     /// Closest scope wins on duplicate keys; newest row wins within a
-    /// scope (keys are unique per scope).
+    /// scope (writes are append-only, so a scope may hold several rows
+    /// per key; the spawn cutoff selects the newest at/under it).
     pub fn recall_memory(&self, thread_id: &str) -> Result<Vec<MemoryRow>, SqliteStoreError> {
         let conn = self.lock()?;
         let row = conn
@@ -851,7 +931,11 @@ impl Db {
             .map_err(err)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            let row = row.map_err(err)?;
+            // Append-only writes: newest row per key wins (id DESC).
+            if !out.iter().any(|o: &MemoryRow| o.key == row.key) {
+                out.push(row);
+            }
         }
         Ok(out)
     }
@@ -898,8 +982,9 @@ impl Db {
 
     /// Replace the registry with the discovered set (frontmatter only;
     /// bodies are never stored). Skills that disappeared from disk
-    /// leave the catalogue; dangling activations then simply fail the
-    /// resolve-time join. Returns the number of registered skills.
+    /// leave the catalogue; dangling activations resolve from their
+    /// activation snapshot (path+hash) and fail body verification if
+    /// the file is gone. Returns the number of registered skills.
     pub fn refresh_skill_registry(
         &self,
         skills: &[crate::skills::DiscoveredSkill],
@@ -965,30 +1050,70 @@ impl Db {
         Ok(row)
     }
 
-    /// Record a per-thread skill activation. Returns true only when a
-    /// new activation row was inserted (idempotent re-activation).
+    /// Record a per-thread skill activation, snapshotting the exact
+    /// registry identity (path + body hash) at activation time (P1
+    /// review @7d7434b): resolve verifies the body against this
+    /// snapshot, so a later registry refresh that repoints the name
+    /// at a substituted body cannot inject it without a fresh
+    /// explicit activation. Returns true when a new activation row
+    /// was inserted or the snapshot changed (re-activation after the
+    /// body moved); false only for an unchanged repeat activation.
     pub fn activate_skill(
         &self,
         thread_id: &str,
         skill_name: &str,
     ) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn
-            .execute(
-                "INSERT OR IGNORE INTO skill_activations (thread_id, skill_name, activated_at) VALUES (?1,?2,?3)",
-                params![thread_id, skill_name, now_unix()],
+        let snapshot: Option<(String, String)> = conn
+            .query_row(
+                "SELECT path, body_hash FROM skills WHERE name=?1",
+                params![skill_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
+            .optional()
             .map_err(err)?;
-        Ok(n == 1)
+        let Some((path, body_hash)) = snapshot else {
+            return Err(err(format!("cannot activate unknown skill '{skill_name}'")));
+        };
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT path, body_hash FROM skill_activations WHERE thread_id=?1 AND skill_name=?2",
+                params![thread_id, skill_name],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(err)?;
+        match existing {
+            None => {
+                conn.execute(
+                    "INSERT INTO skill_activations (thread_id, skill_name, activated_at, path, body_hash) VALUES (?1,?2,?3,?4,?5)",
+                    params![thread_id, skill_name, now_unix(), path, body_hash],
+                )
+                .map_err(err)?;
+                Ok(true)
+            }
+            Some((old_path, old_hash)) if old_path != path || old_hash != body_hash => {
+                conn.execute(
+                    "UPDATE skill_activations SET path=?3, body_hash=?4, activated_at=?5 WHERE thread_id=?1 AND skill_name=?2",
+                    params![thread_id, skill_name, path, body_hash, now_unix()],
+                )
+                .map_err(err)?;
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+        }
     }
 
     /// Skills activated for exactly this thread (no ancestor/global
-    /// fallback — sibling isolation by construction).
+    /// fallback — sibling isolation by construction). Identity
+    /// (path/body_hash) comes from the activation snapshot, never the
+    /// live registry; the description is display-only from the
+    /// registry when the skill is still discovered.
     pub fn activated_skills(&self, thread_id: &str) -> Result<Vec<SkillRecord>, SqliteStoreError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT s.name, s.path, s.description, s.body_hash FROM skill_activations a JOIN skills s ON s.name = a.skill_name WHERE a.thread_id=?1 ORDER BY a.activated_at ASC, s.name ASC",
+                "SELECT a.skill_name, a.path, COALESCE(s.description,''), a.body_hash FROM skill_activations a LEFT JOIN skills s ON s.name = a.skill_name WHERE a.thread_id=?1 ORDER BY a.activated_at ASC, a.skill_name ASC",
             )
             .map_err(err)?;
         let rows = stmt

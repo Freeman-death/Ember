@@ -48,8 +48,10 @@ fn squash(s: &str) -> String {
 
 /// FNV-1a 64-bit hex over the exact (tool, summary) pair. Shown in the
 /// prompt and recorded in the audit line so a decision is bound to the
-/// full arguments even when the displayed summary is truncated — the
-/// user approves a hash they can see, covering text they cannot.
+/// full arguments. In ask mode, args too long to display in full are
+/// denied outright (see `ask_decision`), so the hash never stands in
+/// for unseen text there; it still binds the audit record (and any
+/// allow-mode execution) to the exact arguments.
 pub fn args_hash(tool: &str, summary: &str) -> String {
     fnv1a_hex(&[tool, summary])
 }
@@ -195,7 +197,7 @@ impl PolicyApprover {
         } else if self.is_auto_deny() {
             Decision::Deny
         } else {
-            prompt_on_tty(tool, summary)
+            ask_decision(summary, || prompt_on_tty(tool, summary))
         }
     }
     fn decide_bound(
@@ -210,7 +212,9 @@ impl PolicyApprover {
         } else if self.is_auto_deny() {
             Decision::Deny
         } else {
-            prompt_on_tty_bound(tool, summary, thread_id, tool_call_id)
+            ask_decision(summary, || {
+                prompt_on_tty_bound(tool, summary, thread_id, tool_call_id)
+            })
         }
     }
 }
@@ -293,6 +297,25 @@ pub fn parse_tty_answer(line: &str) -> Decision {
     match line.trim().to_lowercase().as_str() {
         "y" | "yes" => Decision::Allow,
         _ => Decision::Deny,
+    }
+}
+
+/// Max squashed-argument characters shown in an ask-mode prompt
+/// (P1 T7). Longer args are denied without prompting (see
+/// `ask_decision`), so truncated-display args never execute unseen.
+pub const PROMPT_MAX_CHARS: usize = 500;
+
+/// Ask-mode decision (P1 T7): if the squashed args exceed
+/// `PROMPT_MAX_CHARS` they cannot be shown in full, so fail closed —
+/// deny without prompting (the caller still audits the denial). The
+/// allow/deny policy modes never reach here: allow mode is the
+/// documented carve-out (owner policy, no display occurs), deny mode
+/// denies everything anyway.
+fn ask_decision<F: FnOnce() -> Decision>(summary: &str, prompt: F) -> Decision {
+    if squash(summary).chars().count() > PROMPT_MAX_CHARS {
+        Decision::Deny
+    } else {
+        prompt()
     }
 }
 
@@ -682,5 +705,61 @@ mod tests {
             text.contains("[prompt truncated: 106 chars of the arguments were not shown]"),
             "{text:.200}..."
         );
+    }
+
+    #[test]
+    fn ask_decision_denies_overlong_args_without_prompting() {
+        use std::cell::Cell;
+        // Over-long (would-be-truncated) args: denied, prompt never runs.
+        let prompted = Cell::new(false);
+        let long = format!("write {}", "x".repeat(PROMPT_MAX_CHARS + 1));
+        let decision = ask_decision(&long, || {
+            prompted.set(true);
+            Decision::Allow
+        });
+        assert_eq!(decision, Decision::Deny);
+        assert!(
+            !prompted.get(),
+            "prompt must not run for unseen-suffix args"
+        );
+        // At/under the limit: the prompt decides.
+        let at_limit = "x".repeat(PROMPT_MAX_CHARS);
+        let decision = ask_decision(&at_limit, || {
+            prompted.set(true);
+            Decision::Allow
+        });
+        assert_eq!(decision, Decision::Allow);
+        assert!(prompted.get());
+        // Squashing does not shrink the count: newlines count as chars.
+        let long_with_newlines = "x\n".repeat(PROMPT_MAX_CHARS); // 1000 chars
+        assert_eq!(
+            ask_decision(&long_with_newlines, || Decision::Allow),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn ask_mode_overlong_args_denied_and_audited() {
+        let dir = tempfile::tempdir().expect("td");
+        let path = dir.path().join("audit.log");
+        let a = approver("ask", path.clone());
+        let long = format!("write {}", "x".repeat(600));
+        assert_eq!(a.approve("write", &long), Decision::Deny);
+        assert_eq!(
+            a.approve_bound("write", &long, "thread-1", "call-1"),
+            Decision::Deny
+        );
+        let lines = audit_lines(&path);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("decision=deny"), "{}", lines[0]);
+        assert!(
+            lines[1].contains("thread=thread-1 call=call-1 decision=deny"),
+            "{}",
+            lines[1]
+        );
+        // Allow mode is the documented carve-out (no display occurs):
+        // over-long args still execute under owner allow policy.
+        let allow = approver("allow", path.clone());
+        assert_eq!(allow.approve("write", &long), Decision::Allow);
     }
 }

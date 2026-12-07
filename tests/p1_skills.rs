@@ -265,6 +265,127 @@ fn sibling_worker_stays_unactivated() {
     });
 }
 
+/// Resolve `prompt` for the harness root thread (T9 helper mirroring
+/// the T9-B resolve path).
+async fn resolved_root_prompt(h: &Harness) -> String {
+    let src = ember::agent::EmberThreadConfigSource {
+        db: h.session.db.clone(),
+        workspace: Arc::new(ember::tools::local::Workspace::new(
+            h.session.config.workspace.clone(),
+        )),
+        approver: Arc::new(CountingApprover::default()),
+        child_max_tool_calls: 40,
+        data_dir: h.session.config.data_dir.clone(),
+        system_slot: h.session.system_slot.clone(),
+    };
+    use infinity_agent_core::system::ThreadConfigSource as _;
+    let cfg = src
+        .resolve(&infinity_agent_core::ThreadId::from(h.session.thread_id()))
+        .await
+        .expect("resolve root");
+    cfg.extra_system_prompt.unwrap_or_default()
+}
+
+/// T9-E (P1 review @7d7434b, Blocker 5): activation binds the body
+/// snapshot (path+hash) taken at activation time. Substituting the
+/// skill body on disk and refreshing the registry must NOT inject
+/// the substituted body into the already-activated thread; only a
+/// fresh explicit activation re-snapshots (and then the new body
+/// may inject).
+#[test]
+fn activation_snapshot_blocks_substituted_body_after_refresh() {
+    run_in_runtime(async {
+        const SUBSTITUTED_BODY: &str = "SUBSTITUTED alpha body (attacker controlled)";
+        let dirs = tempfile::TempDir::new().unwrap();
+        let (workspace, user_skills) = fixtures(&dirs);
+        let h = start(
+            workspace.clone(),
+            user_skills.clone(),
+            dirs.path().join("data"),
+            dirs.path().join("data/ember.db"),
+        )
+        .await;
+        let root_id = h.session.thread_id();
+
+        // Explicit activation snapshots alpha's current identity.
+        assert!(
+            h.session
+                .activate_skill_for_current_thread("alpha")
+                .expect("activate alpha"),
+            "first activation is new"
+        );
+        let before = h.session.db.activated_skills(&root_id).unwrap();
+        assert_eq!(before.len(), 1);
+        let snapshot_hash = before[0].body_hash.clone();
+        let prompt = resolved_root_prompt(&h).await;
+        assert!(
+            prompt.contains(ALPHA_BODY),
+            "original body injected: {prompt}"
+        );
+
+        // Substitute the body on disk and refresh the registry (what
+        // a session restart would do). The registry now points the
+        // name at the substituted body.
+        write_skill(
+            &workspace.join(".ember/skills"),
+            "alpha",
+            "Alpha skill",
+            SUBSTITUTED_BODY,
+        );
+        let discovered =
+            ember::skills::discover_skills(&ember::skills::skill_roots(&workspace, &user_skills));
+        h.session
+            .db
+            .refresh_skill_registry(&discovered)
+            .expect("refresh registry");
+        let registry = h
+            .session
+            .db
+            .skill_by_name("alpha")
+            .unwrap()
+            .expect("alpha still registered");
+        assert_ne!(
+            registry.body_hash, snapshot_hash,
+            "registry hash moved to substituted body"
+        );
+
+        // The activation still carries the ORIGINAL snapshot...
+        let during = h.session.db.activated_skills(&root_id).unwrap();
+        assert_eq!(during.len(), 1);
+        assert_eq!(
+            during[0].body_hash, snapshot_hash,
+            "activation snapshot unchanged by refresh"
+        );
+        // ...so resolve injects NEITHER body (snapshot verification
+        // fails closed) — the substituted body never appears.
+        let prompt = resolved_root_prompt(&h).await;
+        assert!(
+            !prompt.contains(SUBSTITUTED_BODY),
+            "substituted body must not inject after refresh: {prompt}"
+        );
+        assert!(
+            !prompt.contains(ALPHA_BODY),
+            "stale body must not inject against new file either: {prompt}"
+        );
+
+        // Fresh explicit activation re-snapshots; only then may the
+        // (new) body inject.
+        assert!(
+            h.session.db.activate_skill(&root_id, "alpha").unwrap(),
+            "re-activation after body moved reports a change"
+        );
+        let after = h.session.db.activated_skills(&root_id).unwrap();
+        assert_eq!(after[0].body_hash, registry.body_hash);
+        let prompt = resolved_root_prompt(&h).await;
+        assert!(
+            prompt.contains(SUBSTITUTED_BODY),
+            "explicitly re-activated body injects: {prompt}"
+        );
+
+        h.session.shutdown().await;
+    });
+}
+
 /// T9-D: unknown skill activation errors and inserts no row.
 #[test]
 fn unknown_skill_activation_errors() {

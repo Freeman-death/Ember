@@ -12,6 +12,12 @@ use ember::agent::Session;
 use ember::approver::{Approver, Decision};
 use ember::config::{AppConfig, BudgetConfig, Settings};
 use ember::provider::RecordedRequest;
+use ember::store::Db;
+use ember::tools::job::DelayedJobTool;
+use ember::tools::local::{EditTool, LocalTools, ShellTool, Workspace, WriteTool};
+use infinity_agent_core::tools::{Tool, ToolContext};
+use infinity_provider_protocol::message::ToolResultContent;
+use rap_protocol::ToolCallId;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -743,6 +749,31 @@ fn restart_with_open_child_delivers_report_exactly_once() {
             delivered,
             "open-child restart report must land in root history exactly once"
         );
+        // P1 review @7d7434b (Blocker 1): pass 2 must not also
+        // synthesize a lost-report for this pass-1-stopped child in
+        // the SAME startup — assert right after first-restart
+        // delivery settles, before any shutdown can drop a queued
+        // duplicate. (The same asserts repeat after restart 2 below.)
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            processed_count(&db_path, &root_id, &format!("restart-report-{child_id}")),
+            0,
+            "loop1-stopped child must not receive a lost-report (restart-report processed)"
+        );
+        assert_eq!(
+            processed_count(&db_path, &root_id, &dedup),
+            1,
+            "exactly one stop report processed for the loop1-stopped child"
+        );
+        assert_eq!(
+            count_messages(
+                &db_path,
+                &root_id,
+                "report lost when the previous session ended"
+            ),
+            0,
+            "no lost-report text in root history for loop1-stopped child"
+        );
 
         let children = child_rows(&db_path);
         assert_eq!(children[0].1, 1, "restart reconciliation closed the child");
@@ -781,6 +812,23 @@ fn restart_with_open_child_delivers_report_exactly_once() {
             count_messages(&db_path, &root_id, &needle),
             history_reports_before,
             "no duplicate stop report after second restart"
+        );
+        // P1 review @7d7434b (Blocker 1): the open child stopped in
+        // pass 1 must NOT also receive a pass-2 lost-report in the
+        // same startup — exactly one report total.
+        assert_eq!(
+            processed_count(&db_path, &root_id, &format!("restart-report-{child_id}")),
+            0,
+            "loop1-stopped child must not receive a lost-report (restart-report processed)"
+        );
+        assert_eq!(
+            count_messages(
+                &db_path,
+                &root_id,
+                "report lost when the previous session ended"
+            ),
+            0,
+            "no lost-report text in root history for loop1-stopped child"
         );
         session.shutdown().await;
     });
@@ -897,5 +945,247 @@ fn restart_after_clean_report_does_not_duplicate() {
         assert_eq!(scope_after, scope_before, "child scope counters intact");
 
         session.shutdown().await;
+    });
+}
+
+/// T6/T8 (P1 review @7d7434b, Blocker 2): a child purged (tombstoned)
+/// before its report was delivered must NOT resurrect on restart —
+/// slice-5 deletion is final (docs/P1.md). Closed=1 + deleted_at, no
+/// report in parent history: restart synthesizes nothing for it.
+#[test]
+fn restart_after_purged_child_delivers_no_report() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(loop_budget(), &dirs).await;
+        let root_id = h.session.thread_id();
+        let db_path = h.db_path.clone();
+
+        let driven = tokio::time::timeout(
+            std::time::Duration::from_millis(600),
+            h.session
+                .send_and_drive("spawn worker LOOP_READ read file hello.txt"),
+        )
+        .await;
+        assert!(driven.is_err(), "looping turn abandoned mid-flight");
+        let children = child_rows(&db_path);
+        assert_eq!(children.len(), 1);
+        let child_id = children[0].0.clone();
+        h.session.shutdown().await;
+
+        // Crash window again (closed, undelivered), then slice-5
+        // deletion: purge tombstones the child (closed=1 + deleted_at)
+        // and wipes its scope while no report ever reached the parent.
+        {
+            let db = Db::open(&db_path).unwrap();
+            assert!(db.purge_thread_scope(&child_id).unwrap(), "purge succeeds");
+            assert!(db.is_thread_deleted(&child_id).unwrap());
+        }
+        // Exact blocker precondition: closed=1 AND tombstoned.
+        let children = child_rows(&db_path);
+        assert_eq!(
+            children[0].1, 1,
+            "purged child is closed=1 (closed+deleted precondition)"
+        );
+        let needle = format!("Child thread with ID {child_id} has shut down");
+        assert_eq!(
+            count_messages(&db_path, &root_id, &needle),
+            0,
+            "no report pre-restart"
+        );
+        assert_eq!(
+            count_messages(&db_path, &root_id, "was stopped by Ember"),
+            0,
+            "no stop report pre-restart"
+        );
+
+        let session = restart_on_same_db(&dirs, loop_budget()).await;
+        assert_eq!(session.thread_id(), root_id, "root thread reattached");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            count_messages(&db_path, &root_id, &needle),
+            0,
+            "purged child must not resurrect a lost-report on restart"
+        );
+        assert_eq!(
+            count_messages(
+                &db_path,
+                &root_id,
+                "report lost when the previous session ended"
+            ),
+            0,
+            "no lost-report text for purged child"
+        );
+        assert_eq!(
+            processed_count(&db_path, &root_id, &format!("restart-report-{child_id}")),
+            0,
+            "no restart-report processed for purged child"
+        );
+        assert_eq!(
+            processed_count(&db_path, &root_id, &format!("stop-{child_id}")),
+            0,
+            "no stop-report processed for purged child"
+        );
+        session.shutdown().await;
+    });
+}
+
+/// T2 (P1 review @7d7434b, Blocker 4): execute()-level worker runtime
+/// gate. The scripted forced vectors only prove the cached worker
+/// tool list excludes mutating tools; here the real tool objects are
+/// invoked directly in a worker-thread context and must return the
+/// gate scope error BEFORE any approver call or side effect.
+#[test]
+fn worker_execute_level_gate_refuses_mutating_tools() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(loop_budget(), &dirs).await;
+        let root_id = h.session.thread_id();
+        let db_path = h.db_path.clone();
+        let workspace = h.workspace.clone();
+
+        // A genuinely live worker thread (looping child).
+        let driven = tokio::time::timeout(
+            std::time::Duration::from_millis(600),
+            h.session
+                .send_and_drive("spawn worker LOOP_READ read file hello.txt"),
+        )
+        .await;
+        assert!(driven.is_err(), "looping turn abandoned mid-flight");
+        let children = child_rows(&db_path);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].1, 0, "worker genuinely open");
+        let child_id = children[0].0.clone();
+
+        // Real sender from the running session system + worker context.
+        let sender = {
+            let slot = h.session.system_slot.lock().unwrap();
+            slot.as_ref().expect("system running").sender()
+        };
+        let ctx = ToolContext {
+            message_sender: sender,
+            group_id: infinity_agent_core::ThreadId::from(child_id.clone()),
+            callback_url: String::new(),
+            user_id: None,
+            thread_stack: vec![
+                infinity_agent_core::ThreadId::from(root_id.clone()),
+                infinity_agent_core::ThreadId::from(child_id.clone()),
+            ],
+            safe_spawn_point: None,
+        };
+        let local_tools = || LocalTools {
+            workspace: Arc::new(Workspace::new(workspace.clone())),
+            approver: h.approver.clone() as Arc<dyn Approver>,
+            db: Db::open(&db_path).unwrap(),
+            child_max_tool_calls: 40,
+        };
+        let result_text = |r: Option<infinity_provider_protocol::message::ToolResult>| {
+            let r = r.expect("gate must return a tool result");
+            match &r.content[..] {
+                [ToolResultContent::Text(t)] => t.text.clone(),
+                other => panic!("unexpected tool result content: {other:?}"),
+            }
+        };
+
+        // write: gate error, no file, approver untouched.
+        let text = result_text(
+            WriteTool(local_tools())
+                .execute_synchronous(
+                    &serde_json::json!({"path": "forced.txt", "content": "pwned\n"}),
+                    &ToolCallId::from("worker-write-1"),
+                    None,
+                    &ctx,
+                )
+                .await,
+        );
+        assert!(
+            text.starts_with("Error: worker threads are read-only"),
+            "write gate error: {text}"
+        );
+        assert!(
+            !workspace.join("forced.txt").exists(),
+            "write must not execute"
+        );
+
+        // edit: gate error, target byte-identical.
+        let before = std::fs::read(workspace.join("hello.txt")).unwrap();
+        let text = result_text(
+            EditTool(local_tools())
+                .execute_synchronous(
+                    &serde_json::json!({"path": "hello.txt", "old_string": "hello", "new_string": "pwned"}),
+                    &ToolCallId::from("worker-edit-1"),
+                    None,
+                    &ctx,
+                )
+                .await,
+        );
+        assert!(
+            text.starts_with("Error: worker threads are read-only"),
+            "edit gate error: {text}"
+        );
+        assert_eq!(
+            std::fs::read(workspace.join("hello.txt")).unwrap(),
+            before,
+            "edit target byte-identical"
+        );
+
+        // shell: gate error, nothing executed.
+        let text = result_text(
+            ShellTool(local_tools())
+                .execute_synchronous(
+                    &serde_json::json!({"command": "touch pwned.txt"}),
+                    &ToolCallId::from("worker-shell-1"),
+                    None,
+                    &ctx,
+                )
+                .await,
+        );
+        assert!(
+            text.starts_with("Error: worker threads are read-only"),
+            "shell gate error: {text}"
+        );
+        assert!(
+            !workspace.join("pwned.txt").exists(),
+            "shell must not execute"
+        );
+
+        // run_delayed_job: gate refusal delivered as tool result to the
+        // worker thread, no job row, approver still untouched.
+        let job_tool = DelayedJobTool {
+            db: Db::open(&db_path).unwrap(),
+            approver: h.approver.clone() as Arc<dyn Approver>,
+            data_dir: dirs.path().join("data"),
+        };
+        job_tool
+            .execute(
+                serde_json::json!({"seconds": 1, "label": "worker-forced"}),
+                ToolCallId::from("worker-job-1"),
+                None,
+                &ctx,
+            )
+            .await
+            .expect("job execute returns after gate refusal");
+        // Gate evidence for run_delayed_job: execute() returned Ok via
+        // the early gate-refusal path (had the gate missed, the
+        // approver would have been consulted and a job row created —
+        // both asserted 0 below). The refusal is delivered as a tool
+        // result to the worker's input queue; the looping worker may
+        // not persist it to history while spinning, so the
+        // no-approver/no-job assertions are the robust proof here.
+
+        // Approver never consulted for any worker mutating call.
+        assert!(
+            h.approver.calls.lock().unwrap().is_empty(),
+            "approver must stay at 0 for worker gate refusals"
+        );
+        // No job row was created.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let n: i64 = conn
+                .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "no delayed job row from worker gate refusal");
+        }
+
+        h.session.shutdown().await;
     });
 }

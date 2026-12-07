@@ -368,11 +368,22 @@ async fn deliver_thread_report(
 /// with a stable dedup id. Repeated restarts stay exactly-once:
 /// open children are closed by the flip, closed children are skipped
 /// because the delivered report is now in the parent's history.
+///
+/// The second pass iterates the closed set snapshotted *before* the
+/// first pass stopped anything (P1 review @7d7434b): report delivery
+/// is enqueue-only, so a child stopped in pass 1 is `closed=1` but
+/// its report is not yet in the parent's persisted history when pass
+/// 2 re-checks — re-querying would deterministically synthesize a
+/// second, bogus lost-report for it. Children stopped in pass 1 are
+/// therefore excluded from pass 2 in the same startup (if pass 1's
+/// delivery failed, pass 2 of the *next* startup picks them up).
 pub async fn reconcile_children_on_startup(
     system: &EmberSystem,
     db: &Db,
     root_id: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Snapshot already-closed children BEFORE pass 1 flips open ones.
+    let closed_before = db.closed_children_of_root(root_id)?;
     let open = db.open_children_of_root(root_id)?;
     for child_id in &open {
         let parent_id = db
@@ -386,8 +397,7 @@ pub async fn reconcile_children_on_startup(
             eprintln!("[restart] reconciled open child {child_id} (stopped, parent notified)");
         }
     }
-    let closed = db.closed_children_of_root(root_id)?;
-    for (child_id, parent_id) in &closed {
+    for (child_id, parent_id) in &closed_before {
         if db.parent_report_delivered(parent_id, child_id)? {
             continue;
         }

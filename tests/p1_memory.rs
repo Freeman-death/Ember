@@ -268,3 +268,181 @@ fn deleted_thread_memory_cannot_be_resurrected() {
         assert!(db.recall_memory("root").unwrap().is_empty());
     });
 }
+
+/// T8-E (P1 review @7d7434b, Blocker 3): a post-spawn update to the
+/// parent must not leak into an already-spawned inherit child's
+/// recall — the child keeps the value as of its spawn point, while
+/// the parent (and children spawned after the update) see the new
+/// value. Append-only writes give the update a fresh id above the
+/// child's recorded cutoff.
+#[test]
+fn post_spawn_update_not_visible_to_inherit_child() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(&dirs).await;
+        let root_id = h.session.thread_id();
+
+        h.session
+            .send_and_drive("remember alpha=1")
+            .await
+            .expect("remember turn");
+        h.session
+            .send_and_drive("spawn inherit worker read file hello.txt")
+            .await
+            .expect("spawn inherit turn");
+        let children = child_rows(&h.db_path);
+        assert_eq!(children.len(), 1, "one child");
+        let child_id = children[0].0.clone();
+
+        // Parent updates the key AFTER the spawn.
+        let id_v1 = h.session.db.recall_memory(&root_id).unwrap()[0].id;
+        let id_v2 = h
+            .session
+            .db
+            .upsert_memory(&root_id, &root_id, "alpha", "2")
+            .unwrap();
+        assert!(id_v2 > id_v1, "append-only update gets a fresh id");
+
+        // Child recall: still the spawn-point value.
+        let child_rows_now = h.session.db.recall_memory(&child_id).unwrap();
+        let alpha = child_rows_now.iter().find(|r| r.key == "alpha");
+        assert_eq!(
+            alpha.map(|r| r.value.as_str()),
+            Some("1"),
+            "inherit child must not see post-spawn update: {child_rows_now:?}"
+        );
+        // Parent recall: the new value (newest row wins).
+        let root_rows = h.session.db.recall_memory(&root_id).unwrap();
+        assert_eq!(root_rows.len(), 1, "one live row per key for parent");
+        assert_eq!(root_rows[0].value, "2");
+
+        // (A later spawn would now see "2": the parent's own recall
+        // above proves the newest row; the scripted provider spawns
+        // only once per root history, so no second child is driven.)
+        let _ = &h;
+
+        h.session.shutdown().await;
+    });
+}
+
+/// T8-F (P1 review @7d7434b, Blocker 3): delete-then-update cannot
+/// resurrect. After the parent scope is purged (tombstoned), a later
+/// write to the same key gets a fresh id above the spawned child's
+/// cutoff and the tombstone gate keeps both recalls empty/clean: the
+/// inherit child sees neither the deleted row nor the resurrecting
+/// write.
+#[test]
+fn delete_then_update_does_not_resurrect_for_child() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(&dirs).await;
+        let root_id = h.session.thread_id();
+
+        h.session
+            .send_and_drive("remember alpha=1")
+            .await
+            .expect("remember turn");
+        h.session
+            .send_and_drive("spawn inherit worker read file hello.txt")
+            .await
+            .expect("spawn inherit turn");
+        let children = child_rows(&h.db_path);
+        assert_eq!(children.len(), 1, "one child");
+        let child_id = children[0].0.clone();
+        // Positive control: child recalls alpha=1 before delete/update.
+        let id_v1 = h.session.db.recall_memory(&child_id).unwrap()[0].id;
+        assert_eq!(
+            h.session.db.recall_memory(&child_id).unwrap()[0].value,
+            "1",
+            "positive control: inherit child sees alpha=1 pre-delete"
+        );
+
+        // Delete the parent scope, then write the same key again.
+        assert!(h.session.db.purge_thread_scope(&root_id).unwrap());
+        let id_v3 = h
+            .session
+            .db
+            .upsert_memory(&root_id, &root_id, "alpha", "3")
+            .unwrap();
+        assert!(id_v3 > id_v1, "rewrite gets a fresh append-only id");
+
+        // Root recalls nothing (its own tombstone gates).
+        assert!(
+            h.session.db.recall_memory(&root_id).unwrap().is_empty(),
+            "tombstoned root recalls nothing after rewrite"
+        );
+        // The pre-spawn inherit child: the v1 row is tombstone-deleted
+        // and the v3 row is above its cutoff — no alpha at all.
+        let child_rows_now = h.session.db.recall_memory(&child_id).unwrap();
+        assert!(
+            child_rows_now.iter().all(|r| r.key != "alpha"),
+            "deleted-then-rewritten key must not resurrect for child: {child_rows_now:?}"
+        );
+
+        h.session.shutdown().await;
+    });
+}
+
+/// T8 migration (P1 review @7d7434b, Blocker 3): a pre-repair DB whose
+/// `memory` table still carries the old `UNIQUE(scope,key)` constraint
+/// is rebuilt on open — ids and soft-deletes preserved, the unique
+/// constraint gone, and repeat-key writes (append-only) succeed with
+/// ids continuing past the old rows.
+#[test]
+fn old_schema_memory_migrates_to_append_only() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(&dirs).await;
+        let root_id = h.session.thread_id();
+        h.session
+            .send_and_drive("remember alpha=1")
+            .await
+            .expect("remember turn");
+        let id_v1 = h.session.db.recall_memory(&root_id).unwrap()[0].id;
+        h.session.shutdown().await;
+
+        // Rebuild `memory` in the pre-repair shape (UNIQUE + a
+        // soft-deleted row), exactly as a 7d7434b-era DB would look.
+        {
+            let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE memory_old (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    root_thread_id TEXT NOT NULL,
+                    scope_thread_id TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    deleted_at INTEGER,
+                    UNIQUE (scope_thread_id, key)
+                 );
+                 INSERT INTO memory_old SELECT * FROM memory;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_old (root_thread_id, scope_thread_id, key, value, created_at, deleted_at) VALUES (?1, ?1, 'beta', 'gone', 1, 123)",
+                rusqlite::params![root_id],
+            )
+            .unwrap();
+            conn.execute_batch("DROP TABLE memory; ALTER TABLE memory_old RENAME TO memory;")
+                .unwrap();
+        }
+
+        // Reopen the DB directly (Db::open migrates the table); the
+        // old root thread row still exists, so recall resolves as-is.
+        let db = ember::store::Db::open(&h.db_path).unwrap();
+        let rows = db.recall_memory(&root_id).unwrap();
+        assert_eq!(rows.len(), 1, "soft-deleted beta stays deleted: {rows:?}");
+        assert_eq!(rows[0].key, "alpha");
+        assert_eq!(rows[0].value, "1");
+        assert_eq!(rows[0].id, id_v1, "pre-migration id preserved");
+
+        // Append-only repeat write now works (old UNIQUE would error)
+        // and continues the id sequence past the preserved rows.
+        let id_v2 = db.upsert_memory(&root_id, &root_id, "alpha", "2").unwrap();
+        assert!(id_v2 > id_v1, "post-migration id continues sequence");
+        let rows = db.recall_memory(&root_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "2", "newest row wins for the parent");
+    });
+}

@@ -131,8 +131,11 @@ Recorded as implemented and exercised during the P0 build (re-run
   now kill the whole process group. Approvals are per-call bound with a
   fail-closed mode and an integrity-tested audit log (each bound line
   carries `thread=`/`call=` ids and a hash over tool + args + thread +
-  call, binding the decision to that exact call even when the prompt
-  display is truncated). Covered offline by `tests/p1_subagents.rs`
+  call, binding the decision to that exact call). In ask mode, args too
+  long to display in full (>500 squashed chars) are denied outright
+  without prompting, so truncated-display args never execute unseen;
+  allow mode is the documented carve-out (owner policy, no display).
+  Covered offline by `tests/p1_subagents.rs`
   and `tests/p1_approvals.rs`.
 - P1 scoped memory (slice 5): a durable `memory` table scoped to the
   thread tree; recall is injected into the resolving thread's prompt and
