@@ -6,6 +6,8 @@
 //! - `--resume`           reconcile pending durable jobs for the saved thread and exit
 //! - `--doctor`           environment/provider checks (secrets redacted)
 //! - `--models`           list live tool-capable models from the selected provider
+//! - `update [--check|--force]`  self-update from GitHub releases (`--check` reports only)
+//! - `--version`          print the ember version and exit
 //! - `__job-worker ...`   detached worker process for `run_delayed_job` (internal)
 
 use ember::agent::{Session, TurnStats};
@@ -40,6 +42,10 @@ struct Cli {
     model: Option<String>,
     permission_mode: Option<String>,
     fake: bool,
+    update: bool,
+    update_check: bool,
+    update_force: bool,
+    version: bool,
 }
 
 fn print_help() {
@@ -53,6 +59,14 @@ fn print_help() {
     println!(
         "  ember --models [--limit N]     list tool-capable models from the selected provider"
     );
+    println!("  ember update [--check] [--force]  self-update from the latest GitHub release");
+    println!(
+        "                                  --check: report current vs latest, install nothing"
+    );
+    println!(
+        "                                  --force: reinstall (also allows downgrade to latest)"
+    );
+    println!("  ember --version                print the ember version and exit");
     println!();
     println!("Options:");
     println!(
@@ -71,6 +85,7 @@ fn print_help() {
     println!("REPL commands: /model  /status  /tools  /stop <thread_id>  /new  /help  /exit");
     println!("Environment: OPENROUTER_API_KEY, EMBER_MODEL, EMBER_DATA_DIR, EMBER_DB,");
     println!("  EMBER_WORKSPACE, EMBER_PERMISSION_MODE, EMBER_FAKE_MODEL=1, EMBER_ENV_FILE");
+    println!("  EMBER_GITHUB_TOKEN (optional; only used by `ember update` for private repos)");
     println!("Budget: EMBER_MAX_ROUNDS_PER_TURN, EMBER_MAX_TOKENS_PER_TURN,");
     println!(
         "  EMBER_TURN_TIMEOUT_SECS, EMBER_MAX_SUBAGENT_DEPTH, EMBER_MAX_CONCURRENT_SUBAGENTS,"
@@ -101,6 +116,10 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--doctor" => cli.doctor = true,
             "--models" => cli.list_models = true,
             "--fake" => cli.fake = true,
+            "--update" => cli.update = true,
+            "--check" => cli.update_check = true,
+            "--force" => cli.update_force = true,
+            "--version" => cli.version = true,
             "--limit" => {
                 i += 1;
                 cli.models_limit = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(50);
@@ -138,9 +157,29 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     Some(other.trim_start_matches("--permission-mode=").to_string());
             }
             other if other.starts_with("--") => return Err(format!("unknown argument: {other}")),
-            other => prompt_words.push(other.to_string()),
+            other => {
+                // `update` subcommand: only as the first bare token and not
+                // after `--once` (so `--once update the code` stays a prompt).
+                if other == "update" && !cli.update && !want_once && prompt_words.is_empty() {
+                    cli.update = true;
+                } else {
+                    prompt_words.push(other.to_string());
+                }
+            }
         }
         i += 1;
+    }
+    if (cli.update_check || cli.update_force) && !cli.update {
+        return Err("--check/--force are only valid with the `update` subcommand".into());
+    }
+    if cli.update && want_once {
+        return Err("`update` cannot be combined with --once".into());
+    }
+    if cli.update && !prompt_words.is_empty() {
+        return Err(format!(
+            "unexpected argument(s) for `update`: {}",
+            prompt_words.join(" ")
+        ));
     }
     if want_once {
         if prompt_words.is_empty() {
@@ -821,6 +860,12 @@ fn main() {
         print_help();
         return;
     }
+    if cli.version {
+        println!("ember {VERSION}");
+        return;
+    }
+    // Self-update mode: must not start the agent runtime/session.
+    let update_args = cli.update.then_some((cli.update_check, cli.update_force));
     // Keep referenced constants honest about the default provider wiring.
     let _ = SCRIPTED_MODEL_ID;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -828,6 +873,64 @@ fn main() {
         .build()
         .expect("tokio runtime");
     let local = tokio::task::LocalSet::new();
-    let code = local.block_on(&runtime, async move { run_async(cli).await });
+    let code = local.block_on(&runtime, async move {
+        match update_args {
+            Some((check, force)) => ember::update::run_update_cli(check, force).await,
+            None => run_async(cli).await,
+        }
+    });
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cli;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_update_subcommand_and_flags() {
+        let cli = parse_cli(&args(&["update"])).unwrap();
+        assert!(cli.update && !cli.update_check && !cli.update_force);
+
+        let cli = parse_cli(&args(&["update", "--check"])).unwrap();
+        assert!(cli.update && cli.update_check && !cli.update_force);
+
+        let cli = parse_cli(&args(&["update", "--force", "--check"])).unwrap();
+        assert!(cli.update && cli.update_force && cli.update_check);
+
+        // Flags may precede the subcommand, like other flags anywhere.
+        let cli = parse_cli(&args(&["--check", "update"])).unwrap();
+        assert!(cli.update && cli.update_check);
+
+        let cli = parse_cli(&args(&["--update"])).unwrap();
+        assert!(cli.update);
+
+        let cli = parse_cli(&args(&["update", "--help"])).unwrap();
+        assert!(cli.update && cli.help);
+    }
+
+    #[test]
+    fn parse_update_rejects_misuse() {
+        assert!(parse_cli(&args(&["--check"])).is_err());
+        assert!(parse_cli(&args(&["--force"])).is_err());
+        assert!(parse_cli(&args(&["update", "extra"])).is_err());
+        assert!(parse_cli(&args(&["update", "--once", "hi"])).is_err());
+        assert!(parse_cli(&args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parse_once_prompt_starting_with_update_is_preserved() {
+        let cli = parse_cli(&args(&["--once", "update", "the", "code"])).unwrap();
+        assert!(!cli.update);
+        assert_eq!(cli.once.as_deref(), Some("update the code"));
+    }
+
+    #[test]
+    fn parse_version_flag() {
+        let cli = parse_cli(&args(&["--version"])).unwrap();
+        assert!(cli.version);
+    }
 }
