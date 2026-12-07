@@ -225,6 +225,37 @@ impl Tool<ChannelSender> for DelayedJobTool {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let tool_call_id = id.as_str().to_owned();
         let thread_id = context.group_id.as_str().to_owned();
+        // Worker runtime gate (P1 §2.3.3): worker threads are read-only, so
+        // a delayed job from a worker is refused here — before any approver
+        // call — with a denial-style tool result (same pattern as below).
+        if self
+            .db
+            .is_worker_thread(context.group_id.as_str())
+            .unwrap_or(true)
+        // fail closed on store error
+        {
+            let msg = InputMessage {
+                content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
+                    id: tool_call_id.clone(),
+                    call_id: call_id.map(|c| c.into_inner()),
+                    content: vec![ToolResultContent::Text(Text {
+                        text: "Error: worker threads are read-only: run_delayed_job cannot be used from a worker thread"
+                            .into(),
+                    })],
+                })),
+                group_id: context.group_id.clone(),
+                metadata: None,
+                synthetic: None,
+                display_as: None,
+                subscription: false,
+            };
+            context
+                .message_sender
+                .send_to_input_queue(msg, &tool_call_id)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            return Ok(());
+        }
         let seconds = args
             .get("seconds")
             .and_then(|v| v.as_i64())

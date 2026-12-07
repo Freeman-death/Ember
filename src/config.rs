@@ -21,14 +21,145 @@ pub struct Settings {
     pub workspace: Option<String>,
 }
 
+/// Budgeted-loop limits for a single turn / subagent fan-out.
+///
+/// `0` for `max_rounds_per_turn` / `max_total_tokens_per_turn` means
+/// unlimited (the P0 behaviour). Defaults: rounds 0, tokens 0,
+/// turn timeout 900s, subagent depth 1, concurrent subagents 4.
+/// Child (worker thread) limits are finite by default: rounds 20,
+/// total tokens 200000, tool calls 40, wall-clock timeout 600s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BudgetConfig {
+    pub max_rounds_per_turn: u64,
+    pub max_total_tokens_per_turn: u64,
+    pub turn_timeout_secs: i64,
+    pub max_subagent_depth: usize,
+    pub max_concurrent_subagents: usize,
+    pub child_max_rounds: u64,
+    pub child_max_total_tokens: u64,
+    pub child_max_tool_calls: u64,
+    pub child_timeout_secs: i64,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_rounds_per_turn: 0,
+            max_total_tokens_per_turn: 0,
+            turn_timeout_secs: 900,
+            max_subagent_depth: 1,
+            max_concurrent_subagents: 4,
+            child_max_rounds: 20,
+            child_max_total_tokens: 200_000,
+            child_max_tool_calls: 40,
+            child_timeout_secs: 600,
+        }
+    }
+}
+
+fn parse_budget_u64(raw: Option<String>, default: u64) -> u64 {
+    let Some(v) = raw else {
+        return default;
+    };
+    let v = v.trim();
+    if v.is_empty() {
+        return default;
+    }
+    v.parse::<u64>().unwrap_or(default)
+}
+
+fn parse_budget_usize(raw: Option<String>, default: usize) -> usize {
+    let Some(v) = raw else {
+        return default;
+    };
+    let v = v.trim();
+    if v.is_empty() {
+        return default;
+    }
+    v.parse::<usize>().unwrap_or(default)
+}
+
+fn parse_budget_i64(raw: Option<String>, default: i64) -> i64 {
+    let Some(v) = raw else {
+        return default;
+    };
+    let v = v.trim();
+    if v.is_empty() {
+        return default;
+    }
+    match v.parse::<i64>() {
+        Ok(n) if n >= 0 => n,
+        _ => default,
+    }
+}
+
+impl BudgetConfig {
+    /// Build a budget config from a lookup closure (e.g. env lookup or a
+    /// test map). Empty, invalid, or negative values fall back to that
+    /// field's default; a parsed `"0"` stays `0` (unlimited for
+    /// rounds/tokens).
+    pub fn from_lookup<F>(mut lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        Self {
+            max_rounds_per_turn: parse_budget_u64(
+                lookup("EMBER_MAX_ROUNDS_PER_TURN"),
+                defaults.max_rounds_per_turn,
+            ),
+            max_total_tokens_per_turn: parse_budget_u64(
+                lookup("EMBER_MAX_TOKENS_PER_TURN"),
+                defaults.max_total_tokens_per_turn,
+            ),
+            turn_timeout_secs: parse_budget_i64(
+                lookup("EMBER_TURN_TIMEOUT_SECS"),
+                defaults.turn_timeout_secs,
+            ),
+            max_subagent_depth: parse_budget_usize(
+                lookup("EMBER_MAX_SUBAGENT_DEPTH"),
+                defaults.max_subagent_depth,
+            ),
+            max_concurrent_subagents: parse_budget_usize(
+                lookup("EMBER_MAX_CONCURRENT_SUBAGENTS"),
+                defaults.max_concurrent_subagents,
+            ),
+            child_max_rounds: parse_budget_u64(
+                lookup("EMBER_CHILD_MAX_ROUNDS"),
+                defaults.child_max_rounds,
+            ),
+            child_max_total_tokens: parse_budget_u64(
+                lookup("EMBER_CHILD_MAX_TOKENS"),
+                defaults.child_max_total_tokens,
+            ),
+            child_max_tool_calls: parse_budget_u64(
+                lookup("EMBER_CHILD_MAX_TOOL_CALLS"),
+                defaults.child_max_tool_calls,
+            ),
+            child_timeout_secs: parse_budget_i64(
+                lookup("EMBER_CHILD_TIMEOUT_SECS"),
+                defaults.child_timeout_secs,
+            ),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+}
+
 #[derive(Clone)]
 pub struct AppConfig {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub workspace: PathBuf,
+    /// User skills dir for slice-6 discovery (read-only; default
+    /// `~/.hermes/skills`, override via `EMBER_USER_SKILLS_DIR`).
+    pub user_skills_dir: PathBuf,
     pub fake_model: bool,
     pub permission_mode: String, // ask | allow | deny
     pub settings: Arc<Mutex<Settings>>,
+    pub budget: BudgetConfig,
 }
 
 impl AppConfig {
@@ -89,6 +220,15 @@ pub fn resolve_data_dir() -> PathBuf {
         }
     }
     home_dir().join(".ember")
+}
+
+pub fn resolve_user_skills_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("EMBER_USER_SKILLS_DIR") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    home_dir().join(".hermes/skills")
 }
 
 pub fn resolve_db_path(data_dir: &Path) -> PathBuf {
@@ -162,4 +302,142 @@ pub fn env_flag(name: &str) -> bool {
         std::env::var(name).as_deref(),
         Ok("1") | Ok("true") | Ok("True") | Ok("TRUE") | Ok("yes")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from_map(map: HashMap<String, String>) -> BudgetConfig {
+        BudgetConfig::from_lookup(move |name| map.get(name).cloned())
+    }
+
+    fn map_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn budget_defaults_when_absent() {
+        let budget = from_map(HashMap::new());
+        assert_eq!(budget, BudgetConfig::default());
+        assert_eq!(budget.max_rounds_per_turn, 0);
+        assert_eq!(budget.max_total_tokens_per_turn, 0);
+        assert_eq!(budget.turn_timeout_secs, 900);
+        assert_eq!(budget.max_subagent_depth, 1);
+        assert_eq!(budget.max_concurrent_subagents, 4);
+        assert_eq!(budget.child_max_rounds, 20);
+        assert_eq!(budget.child_max_total_tokens, 200_000);
+        assert_eq!(budget.child_max_tool_calls, 40);
+        assert_eq!(budget.child_timeout_secs, 600);
+    }
+
+    #[test]
+    fn budget_valid_overrides() {
+        let budget = from_map(map_of(&[
+            ("EMBER_MAX_ROUNDS_PER_TURN", "12"),
+            ("EMBER_MAX_TOKENS_PER_TURN", "50000"),
+            ("EMBER_TURN_TIMEOUT_SECS", "60"),
+            ("EMBER_MAX_SUBAGENT_DEPTH", "3"),
+            ("EMBER_MAX_CONCURRENT_SUBAGENTS", "8"),
+        ]));
+        assert_eq!(budget.max_rounds_per_turn, 12);
+        assert_eq!(budget.max_total_tokens_per_turn, 50_000);
+        assert_eq!(budget.turn_timeout_secs, 60);
+        assert_eq!(budget.max_subagent_depth, 3);
+        assert_eq!(budget.max_concurrent_subagents, 8);
+    }
+
+    #[test]
+    fn budget_invalid_values_fall_back_to_defaults() {
+        let budget = from_map(map_of(&[
+            ("EMBER_MAX_ROUNDS_PER_TURN", "not-a-number"),
+            ("EMBER_MAX_TOKENS_PER_TURN", ""),
+            ("EMBER_TURN_TIMEOUT_SECS", "-5"),
+            ("EMBER_MAX_SUBAGENT_DEPTH", "-1"),
+            ("EMBER_MAX_CONCURRENT_SUBAGENTS", "abc"),
+        ]));
+        assert_eq!(budget, BudgetConfig::default());
+    }
+
+    #[test]
+    fn budget_negative_and_empty_each_field_fall_back() {
+        // Negative timeout is the i64 field: must fall back, not stay negative.
+        let budget = from_map(map_of(&[("EMBER_TURN_TIMEOUT_SECS", "-1")]));
+        assert_eq!(budget.turn_timeout_secs, 900);
+        // Empty strings fall back per-field while valid neighbours apply.
+        let budget = from_map(map_of(&[
+            ("EMBER_MAX_ROUNDS_PER_TURN", "  "),
+            ("EMBER_MAX_TOKENS_PER_TURN", "1234"),
+            ("EMBER_TURN_TIMEOUT_SECS", ""),
+            ("EMBER_MAX_SUBAGENT_DEPTH", "2"),
+            ("EMBER_MAX_CONCURRENT_SUBAGENTS", ""),
+        ]));
+        assert_eq!(budget.max_rounds_per_turn, 0);
+        assert_eq!(budget.max_total_tokens_per_turn, 1234);
+        assert_eq!(budget.turn_timeout_secs, 900);
+        assert_eq!(budget.max_subagent_depth, 2);
+        assert_eq!(budget.max_concurrent_subagents, 4);
+    }
+
+    #[test]
+    fn budget_zero_stays_zero_for_rounds_and_tokens() {
+        let budget = from_map(map_of(&[
+            ("EMBER_MAX_ROUNDS_PER_TURN", "0"),
+            ("EMBER_MAX_TOKENS_PER_TURN", "0"),
+        ]));
+        assert_eq!(budget.max_rounds_per_turn, 0);
+        assert_eq!(budget.max_total_tokens_per_turn, 0);
+        // Untouched fields keep their defaults.
+        assert_eq!(budget.turn_timeout_secs, 900);
+        assert_eq!(budget.max_subagent_depth, 1);
+        assert_eq!(budget.max_concurrent_subagents, 4);
+    }
+
+    #[test]
+    fn budget_child_valid_overrides() {
+        let budget = from_map(map_of(&[
+            ("EMBER_CHILD_MAX_ROUNDS", "7"),
+            ("EMBER_CHILD_MAX_TOKENS", "123456"),
+            ("EMBER_CHILD_MAX_TOOL_CALLS", "9"),
+            ("EMBER_CHILD_TIMEOUT_SECS", "42"),
+        ]));
+        assert_eq!(budget.child_max_rounds, 7);
+        assert_eq!(budget.child_max_total_tokens, 123_456);
+        assert_eq!(budget.child_max_tool_calls, 9);
+        assert_eq!(budget.child_timeout_secs, 42);
+        // Root fields keep their defaults.
+        assert_eq!(budget.max_rounds_per_turn, 0);
+        assert_eq!(budget.turn_timeout_secs, 900);
+    }
+
+    #[test]
+    fn budget_child_invalid_values_fall_back_to_defaults() {
+        let budget = from_map(map_of(&[
+            ("EMBER_CHILD_MAX_ROUNDS", "not-a-number"),
+            ("EMBER_CHILD_MAX_TOKENS", ""),
+            ("EMBER_CHILD_MAX_TOOL_CALLS", "-3"),
+            ("EMBER_CHILD_TIMEOUT_SECS", "-1"),
+        ]));
+        assert_eq!(budget.child_max_rounds, 20);
+        assert_eq!(budget.child_max_total_tokens, 200_000);
+        assert_eq!(budget.child_max_tool_calls, 40);
+        assert_eq!(budget.child_timeout_secs, 600);
+    }
+
+    #[test]
+    fn budget_child_zero_stays_zero_and_empty_falls_back() {
+        let budget = from_map(map_of(&[
+            ("EMBER_CHILD_MAX_ROUNDS", "0"),
+            ("EMBER_CHILD_MAX_TOKENS", "0"),
+            ("EMBER_CHILD_MAX_TOOL_CALLS", "  "),
+            ("EMBER_CHILD_TIMEOUT_SECS", ""),
+        ]));
+        assert_eq!(budget.child_max_rounds, 0);
+        assert_eq!(budget.child_max_total_tokens, 0);
+        assert_eq!(budget.child_max_tool_calls, 40);
+        assert_eq!(budget.child_timeout_secs, 600);
+    }
 }

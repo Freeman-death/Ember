@@ -9,10 +9,13 @@ personal agent needs around it: a durable SQLite conversation/state store, a
 job ledger for genuinely asynchronous work, tool approvals, and a CLI with a
 Hermes-style `/model` picker.
 
-> Status: P0 in progress. The CLI, providers, tools, and restart/resume
-> machinery are implemented; see "Verified behaviour" below for what has
-> actually been exercised end to end, and "Known limitations" for what has
-> not.
+> Status: P0 complete and shipped as v0.1.0. P1 (personal agent:
+> budgeted loops, isolated subagents, scoped memory, skill import,
+> hardened approvals) is in progress on branch
+> `p1-guardrails-subagents`; see [docs/P1.md](docs/P1.md). The CLI,
+> providers, tools, and restart/resume machinery are implemented; see
+> "Verified behaviour" below for what has actually been exercised end
+> to end, and "Known limitations" for what has not.
 
 ## Quick start
 
@@ -29,7 +32,8 @@ cargo build
 ```
 
 In the REPL: just type to chat. Slash commands: `/model` (provider picker,
-then model picker — arrow keys), `/status`, `/tools`, `/new`, `/help`, `/exit`.
+then model picker — arrow keys), `/status`, `/tools`, `/skills`, `/skill
+<name>`, `/stop <id>`, `/purge <id>`, `/new`, `/help`, `/exit`.
 
 ## How it works
 
@@ -113,6 +117,36 @@ Recorded as implemented and exercised during the P0 build (re-run
   `--doctor` catalog (374 tool-capable models), a plain `--once` turn, and a
   tool-using turn (`read Cargo.toml` → correct answer, exits promptly,
   usage recorded). Flags work in any order around `--once "<prompt>"`.
+- P1 guardrails + isolated subagents (branch `p1-guardrails-subagents`):
+  root and per-worker budget caps (rounds/tokens/tool-calls/wall-clock,
+  env-tuned, persisted in `thread_scopes`); workers are read-only threads
+  spawned via upstream `spawn_thread` with fresh context, scoped toolsets
+  (config source + runtime gate before the approver), and depth/concurrency
+  caps enforced at the store seam; `stop_child` (parent tool + `/stop` CLI)
+  and a budget supervisor stop workers with a synthesized parent report;
+  late child reports are drained after each root turn. Shell timeouts now
+  kill the whole process group. Approvals are per-call bound with a
+  fail-closed mode and an integrity-tested audit log (each line carries an
+  `args_hash` binding the decision to the full arguments, even when the
+  prompt display is truncated). Covered offline by `tests/p1_subagents.rs`
+  and `tests/p1_approvals.rs`.
+- P1 scoped memory (slice 5): a durable `memory` table scoped to the
+  thread tree; recall is injected into the resolving thread's prompt and
+  follows the same ancestry/fresh boundary as history (a `fresh_context`
+  child recalls no parent memory; an inherit child recalls up to its spawn
+  point). `remember {key, value}` (root threads only) writes a fact;
+  deletion is a tombstone (`/purge <id>` or the store API) that purges the
+  thread's messages/memory rows while keeping its `threads` row so the
+  parent's spawn-call resolution still works. Covered by `tests/p1_memory.rs`.
+- P1 on-demand skill import (slice 6): discovery scans
+  `<workspace>/.ember/skills` and the user skills dir (default
+  `~/.hermes/skills`, override `EMBER_USER_SKILLS_DIR`) reading frontmatter
+  `name`/`description` only — bodies are never copied or stored (only a
+  body hash). Activation is explicit only (`load_skill` tool or `/skill
+  <name>`) and per-thread; the root prompt lists the catalogue without
+  bodies, an activated skill's body is injected from the next resolve, and
+  sibling/worker threads stay unactivated (no auto-activation). Covered by
+  `tests/p1_skills.rs`.
 - `/model` picker non-TTY fallback: provider → model selection persists to
   `settings.json` and applies from the next round. The interactive
   arrow-key (raw-mode) path shares the same selection code but has not been
@@ -120,8 +154,6 @@ Recorded as implemented and exercised during the P0 build (re-run
 
 ## Known limitations (v1)
 
-- Shell timeout reports failure but the child process may keep running
-  (process-group kill is a hardening item).
 - `/new` clears the saved thread and takes effect on restart;
   mid-process thread swap is not yet wired.
 - The picker falls back to a numbered list when stdin/stderr are not TTYs.
@@ -142,6 +174,10 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_FAKE_MODEL=1` | Use the scripted offline model |
 | `EMBER_ENV_FILE` | Extra `.env` file to read the key from |
 | `EMBER_TURN_TIMEOUT_SECS` | Per-turn deadline (default 900) |
+| `EMBER_MAX_ROUNDS_PER_TURN` / `EMBER_MAX_TOKENS_PER_TURN` | Root-turn budget caps (0 = unlimited) |
+| `EMBER_MAX_SUBAGENT_DEPTH` / `EMBER_MAX_CONCURRENT_SUBAGENTS` | Subagent spawn caps enforced at the store seam (defaults 1 / 4) |
+| `EMBER_USER_SKILLS_DIR` | User skills dir for slice-6 discovery (default `~/.hermes/skills`, read-only) |
+| `EMBER_CHILD_MAX_ROUNDS` / `EMBER_CHILD_MAX_TOKENS` / `EMBER_CHILD_MAX_TOOL_CALLS` / `EMBER_CHILD_TIMEOUT_SECS` | Per-worker budgets (defaults 20 / 200000 / 40 / 600; supervisor stops over-budget workers) |
 
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.

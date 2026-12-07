@@ -9,6 +9,7 @@
 //! * outputs are truncated, shell runs time out.
 
 use crate::approver::{Approver, Decision};
+use crate::store::Db;
 use async_trait::async_trait;
 use infinity_agent_core::system::local::ChannelSender;
 use infinity_agent_core::tools::{Tool, ToolContext};
@@ -16,7 +17,7 @@ use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent};
 use rap_protocol::{ProviderCallId, ToolCallId};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub struct Workspace {
@@ -113,9 +114,98 @@ fn arg_str<'a>(args: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
 }
 
+/// Pure worker-runtime gate decision (P1 §2.3.3).
+///
+/// * root threads (`is_worker == false`) are never gated;
+/// * a mutating call from a worker thread is a scope error (no approval
+///   is ever sought for it);
+/// * a read-only call from a worker thread is a budget error once the
+///   post-increment tool-call count exceeds `child_max_tool_calls`.
+///   A cap of `0` therefore means zero reads are allowed: the first
+///   read (count 1) already exceeds it.
+pub fn worker_gate_error(
+    is_worker: bool,
+    mutating: bool,
+    tool_calls_after_increment: u64,
+    child_max_tool_calls: u64,
+) -> Option<String> {
+    if !is_worker {
+        return None;
+    }
+    if mutating {
+        return Some(
+            "Error: worker threads are read-only: mutating tools are not available in worker threads; report results to the parent instead"
+                .to_string(),
+        );
+    }
+    if tool_calls_after_increment > child_max_tool_calls {
+        return Some(format!(
+            "Error: worker tool-call budget exceeded: tool_calls={tool_calls_after_increment} exceeds child tool-call budget {child_max_tool_calls}; report results to the parent instead"
+        ));
+    }
+    None
+}
+
+/// Whether any process remains in the group whose pgid is `pgid`
+/// (`kill(-pgid, 0)`; EPERM counts as alive, ESRCH as dead).
+#[cfg(unix)]
+fn process_group_alive(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Terminate the shell child's whole process group: SIGTERM, poll up to
+/// ~2s for the group to disappear, then SIGKILL if anything remains.
+/// The pid may not have been published yet (spawn race) — poll briefly
+/// for it; a poisoned lock is recovered rather than panicking.
+#[cfg(unix)]
+fn terminate_process_group(pid_shared: &Arc<Mutex<Option<i32>>>) {
+    let read_pid = |pid_shared: &Arc<Mutex<Option<i32>>>| -> Option<i32> {
+        match pid_shared.lock() {
+            Ok(slot) => *slot,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut pid = read_pid(pid_shared);
+    while pid.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        pid = read_pid(pid_shared);
+    }
+    let Some(pid) = pid else {
+        return;
+    };
+    if pid <= 1 {
+        return;
+    }
+    if !process_group_alive(pid) {
+        // Already exited (e.g. it finished just as the timeout fired).
+        return;
+    }
+    let _ = unsafe { libc::kill(-pid, libc::SIGTERM) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if !process_group_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if process_group_alive(pid) {
+        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+}
+
 pub struct LocalTools {
     pub workspace: Arc<Workspace>,
     pub approver: Arc<dyn Approver>,
+    pub db: Db,
+    pub child_max_tool_calls: u64,
 }
 
 impl LocalTools {
@@ -325,25 +415,80 @@ impl LocalTools {
             None => self.workspace.root.clone(),
         };
         // Run with timeout via a blocking thread + channel recv_timeout.
+        // On unix the child starts its own session/process group so a
+        // timeout can terminate the whole group, not just the leader.
         let (tx, rx) = std::sync::mpsc::channel();
+        let pid_shared = Arc::new(Mutex::new(None::<i32>));
+        let pid_for_thread = Arc::clone(&pid_shared);
         let command_owned = command.to_string();
         let cwd_owned = cwd.clone();
         let handle = std::thread::spawn(move || {
-            let mut cmd = Command::new("/bin/zsh");
-            cmd.arg("-lc").arg(&command_owned).current_dir(&cwd_owned);
-            // Strip secret-looking env vars from the child.
-            for (k, _) in std::env::vars_os() {
-                let name = k.to_string_lossy().to_uppercase();
-                if name.contains("API_KEY")
-                    || name.contains("SECRET")
-                    || name.contains("TOKEN")
-                    || name.contains("PASSWORD")
-                {
-                    cmd.env_remove(&k);
+            // Prefer zsh (the macOS default), fall back to bash/sh so the
+            // shell tool also works on stock Linux (e.g. minimal containers
+            // without zsh installed).
+            const SHELL_CANDIDATES: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
+            let mut last_err: Option<std::io::Error> = None;
+            let mut child_opt = None;
+            for shell in SHELL_CANDIDATES {
+                let mut cmd = Command::new(shell);
+                cmd.arg("-lc").arg(&command_owned).current_dir(&cwd_owned);
+                // Strip secret-looking env vars from the child.
+                for (k, _) in std::env::vars_os() {
+                    let name = k.to_string_lossy().to_uppercase();
+                    if name.contains("API_KEY")
+                        || name.contains("SECRET")
+                        || name.contains("TOKEN")
+                        || name.contains("PASSWORD")
+                        || name.contains("PASSWD")
+                        || name.contains("CREDENTIAL")
+                        || name.contains("PRIVATE")
+                        || name.contains("ACCESS_KEY")
+                        || name.contains("DATABASE_URL")
+                        || name.contains("AUTH")
+                        || name.starts_with("AWS_")
+                    {
+                        cmd.env_remove(&k);
+                    }
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                #[cfg(unix)]
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    cmd.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                match cmd.spawn() {
+                    Ok(child) => {
+                        child_opt = Some(child);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
                 }
             }
-            cmd.stdin(Stdio::null());
-            let out = cmd.output();
+            let Some(child) = child_opt else {
+                let _ = tx.send(Err(last_err.expect("at least one shell candidate tried")));
+                return;
+            };
+            // Publish the pid before waiting so the waiting thread can
+            // signal the whole process group on timeout.
+            match pid_for_thread.lock() {
+                Ok(mut slot) => *slot = Some(child.id() as i32),
+                Err(poisoned) => *poisoned.into_inner() = Some(child.id() as i32),
+            }
+            let out = child.wait_with_output();
             let _ = tx.send(out);
         });
         match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
@@ -364,9 +509,23 @@ impl LocalTools {
             }
             Ok(Err(e)) => format!("Error: failed to run shell command: {e}"),
             Err(_) => {
-                // Timed out: thread keeps running detached; report timeout.
-                // (Killing the process group is a v2 hardening item; noted in README.)
-                format!("Error: shell command timed out after {timeout_secs}s (child may still be running)")
+                // Timed out: terminate the child's whole process group
+                // (SIGTERM, brief poll, SIGKILL), then reap with a
+                // bounded wait instead of leaving it running detached.
+                #[cfg(unix)]
+                {
+                    terminate_process_group(&pid_shared);
+                    if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                        let _ = handle.join();
+                    }
+                    // Otherwise dropping `handle` detaches the worker
+                    // rather than blocking past the timeout return.
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = handle;
+                }
+                format!("Error: shell command timed out after {timeout_secs}s (process group was terminated)")
             }
         }
     }
@@ -409,8 +568,36 @@ macro_rules! sync_impl {
                 args: &serde_json::Value,
                 id: &ToolCallId<str>,
                 _call_id: Option<&ProviderCallId<str>>,
-                _context: &ToolContext<ChannelSender>,
+                context: &ToolContext<ChannelSender>,
             ) -> Option<ToolResult> {
+                // Worker runtime gate (P1 §2.3.3), before any approval:
+                // root threads (unknown thread ids included) skip gating
+                // and counting entirely. Mutating worker calls are refused
+                // here with no approver call; read-only worker calls bump
+                // the persisted counter and then face the budget gate.
+                let is_worker = self
+                    .0
+                    .db
+                    .is_worker_thread(context.group_id.as_str())
+                    .unwrap_or(true); // fail closed on store error
+                if is_worker {
+                    let tool_calls_after_increment = if $mutating {
+                        0
+                    } else {
+                        self.0
+                            .db
+                            .bump_tool_calls(context.group_id.as_str())
+                            .unwrap_or_else(|_| self.0.child_max_tool_calls.saturating_add(1))
+                    };
+                    if let Some(gate_error) = worker_gate_error(
+                        is_worker,
+                        $mutating,
+                        tool_calls_after_increment,
+                        self.0.child_max_tool_calls,
+                    ) {
+                        return Some(result(id, gate_error));
+                    }
+                }
                 if $mutating && !self.0.approve($tool_name, args) {
                     return Some(result(
                         id,
@@ -433,6 +620,8 @@ impl LocalTools {
         LocalTools {
             workspace: self.workspace.clone(),
             approver: self.approver.clone(),
+            db: self.db.clone(),
+            child_max_tool_calls: self.child_max_tool_calls,
         }
     }
 }
@@ -481,10 +670,14 @@ sync_impl!(ShellTool, "shell",
 pub fn local_tools(
     workspace: Arc<Workspace>,
     approver: Arc<dyn Approver>,
+    db: Db,
+    child_max_tool_calls: u64,
 ) -> Vec<Box<dyn Tool<ChannelSender>>> {
     let mk = || LocalTools {
         workspace: workspace.clone(),
         approver: approver.clone(),
+        db: db.clone(),
+        child_max_tool_calls,
     };
     vec![
         Box::new(ReadTool(mk())) as Box<dyn Tool<ChannelSender>>,
@@ -493,6 +686,29 @@ pub fn local_tools(
         Box::new(WriteTool(mk())),
         Box::new(EditTool(mk())),
         Box::new(ShellTool(mk())),
+    ]
+}
+
+/// Read-only tool set for worker (child) threads: `read`, `list`,
+/// `search` only (P1 §2.3.1). The runtime gate in `execute_synchronous`
+/// still backstops these tools (budget counting and scope errors) for
+/// threads resolved against a cached full tool list.
+pub fn worker_tools(
+    workspace: Arc<Workspace>,
+    approver: Arc<dyn Approver>,
+    db: Db,
+    child_max_tool_calls: u64,
+) -> Vec<Box<dyn Tool<ChannelSender>>> {
+    let mk = || LocalTools {
+        workspace: workspace.clone(),
+        approver: approver.clone(),
+        db: db.clone(),
+        child_max_tool_calls,
+    };
+    vec![
+        Box::new(ReadTool(mk())) as Box<dyn Tool<ChannelSender>>,
+        Box::new(ListTool(mk())),
+        Box::new(SearchTool(mk())),
     ]
 }
 
@@ -505,7 +721,56 @@ mod tests {
         LocalTools {
             workspace: Arc::new(Workspace::new(dir.to_path_buf())),
             approver: Arc::new(FixedApprover(Decision::Allow)),
+            db: Db::open(&dir.join("ember-local-test.db")).expect("open test db"),
+            child_max_tool_calls: 40,
         }
+    }
+
+    #[test]
+    fn worker_gate_root_mutating_none() {
+        assert_eq!(worker_gate_error(false, true, 1, 40), None);
+    }
+
+    #[test]
+    fn worker_gate_root_read_none() {
+        assert_eq!(worker_gate_error(false, false, 1, 40), None);
+        // Root threads skip counting entirely, so even a huge count/cap 0 is fine.
+        assert_eq!(worker_gate_error(false, false, 999, 0), None);
+    }
+
+    #[test]
+    fn worker_gate_worker_mutating_scope_error() {
+        let err = worker_gate_error(true, true, 0, 40).expect("scope error");
+        assert!(
+            err.starts_with("Error: worker threads are read-only"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn worker_gate_worker_read_under_cap_none() {
+        assert_eq!(worker_gate_error(true, false, 1, 40), None);
+        // Exactly at the cap is still allowed.
+        assert_eq!(worker_gate_error(true, false, 40, 40), None);
+    }
+
+    #[test]
+    fn worker_gate_worker_read_over_cap_budget_error() {
+        let err = worker_gate_error(true, false, 41, 40).expect("budget error");
+        assert!(
+            err.starts_with("Error: worker tool-call budget exceeded"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn worker_gate_worker_read_cap_zero_budget_error() {
+        // Cap 0 means zero reads allowed: the first read errors.
+        let err = worker_gate_error(true, false, 1, 0).expect("budget error");
+        assert!(
+            err.starts_with("Error: worker tool-call budget exceeded"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -529,5 +794,88 @@ mod tests {
         let abs_escape =
             t.do_write(&serde_json::json!({"path":"/tmp/ember-escape.txt","content":"x"}));
         assert!(abs_escape.starts_with("Error:"), "{abs_escape}");
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[cfg(unix)]
+    fn read_pid_file(path: &Path) -> i32 {
+        let content = std::fs::read_to_string(path).expect("pid file written");
+        content
+            .trim()
+            .parse::<i32>()
+            .expect("pid file parses as pid")
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_dead(pid: i32, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !pid_is_alive(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !pid_is_alive(pid),
+            "{what} pid {pid} still alive (kill(pid,0) did not report ESRCH)"
+        );
+    }
+
+    #[test]
+    fn shell_normal_command_returns_exit_code_0() {
+        let dir = tempfile::tempdir().expect("td");
+        let t = tools(dir.path());
+        let out = t.do_shell(&serde_json::json!({"command": "echo hello-ember"}));
+        assert!(out.starts_with("exit_code=0"), "{out}");
+        assert!(out.contains("hello-ember"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_timeout_kills_leader() {
+        let dir = tempfile::tempdir().expect("td");
+        let t = tools(dir.path());
+        let start = std::time::Instant::now();
+        let out = t.do_shell(
+            &serde_json::json!({"command": "echo $$ > pid.txt; sleep 30", "timeout_secs": 1}),
+        );
+        let elapsed = start.elapsed();
+        assert!(out.contains("timed out"), "{out}");
+        assert!(out.contains("process group was terminated"), "{out}");
+        assert!(!out.contains("may still be running"), "{out}");
+        assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}: {out}");
+        let pid = read_pid_file(&dir.path().join("pid.txt"));
+        assert_pid_dead(pid, "leader");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_timeout_kills_grandchild() {
+        let dir = tempfile::tempdir().expect("td");
+        let t = tools(dir.path());
+        let start = std::time::Instant::now();
+        let out = t.do_shell(
+            &serde_json::json!({"command": "sleep 30 & echo $! > grandchild_pid.txt; echo $$ > pid.txt; wait", "timeout_secs": 1}),
+        );
+        let elapsed = start.elapsed();
+        assert!(out.contains("timed out"), "{out}");
+        assert!(out.contains("process group was terminated"), "{out}");
+        assert!(!out.contains("may still be running"), "{out}");
+        assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}: {out}");
+        let leader = read_pid_file(&dir.path().join("pid.txt"));
+        let grandchild = read_pid_file(&dir.path().join("grandchild_pid.txt"));
+        assert_ne!(leader, grandchild);
+        assert_pid_dead(leader, "leader");
+        assert_pid_dead(grandchild, "grandchild");
     }
 }

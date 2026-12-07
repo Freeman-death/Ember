@@ -11,7 +11,8 @@
 use ember::agent::{Session, TurnStats};
 use ember::approver::PolicyApprover;
 use ember::config::{
-    env_flag, resolve_data_dir, resolve_db_path, resolve_openrouter_key, AppConfig,
+    env_flag, resolve_data_dir, resolve_db_path, resolve_openrouter_key, resolve_user_skills_dir,
+    AppConfig, BudgetConfig,
 };
 use ember::provider::openrouter::OpenRouterProvider;
 use ember::provider::{
@@ -64,9 +65,16 @@ fn print_help() {
     println!("  --fake                         use the deterministic offline scripted model");
     println!("  -h, --help                     this help");
     println!();
-    println!("REPL commands: /model  /status  /tools  /new  /help  /exit");
+    println!("REPL commands: /model  /status  /tools  /stop <thread_id>  /new  /help  /exit");
     println!("Environment: OPENROUTER_API_KEY, EMBER_MODEL, EMBER_DATA_DIR, EMBER_DB,");
     println!("  EMBER_WORKSPACE, EMBER_PERMISSION_MODE, EMBER_FAKE_MODEL=1, EMBER_ENV_FILE");
+    println!("Budget: EMBER_MAX_ROUNDS_PER_TURN, EMBER_MAX_TOKENS_PER_TURN,");
+    println!(
+        "  EMBER_TURN_TIMEOUT_SECS, EMBER_MAX_SUBAGENT_DEPTH, EMBER_MAX_CONCURRENT_SUBAGENTS,"
+    );
+    println!("  EMBER_CHILD_MAX_ROUNDS, EMBER_CHILD_MAX_TOKENS, EMBER_CHILD_MAX_TOOL_CALLS,");
+    println!("  EMBER_CHILD_TIMEOUT_SECS");
+    println!("  (rounds/tokens 0 = unlimited; defaults: timeout 900s, depth 1, concurrent 4)");
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
@@ -180,9 +188,11 @@ fn build_config(cli: &Cli) -> AppConfig {
         data_dir,
         db_path,
         workspace,
+        user_skills_dir: resolve_user_skills_dir(),
         fake_model: fake,
         permission_mode,
         settings: Arc::new(Mutex::new(settings)),
+        budget: BudgetConfig::from_env(),
     }
 }
 
@@ -222,6 +232,42 @@ async fn run_doctor(
     }
     println!("  permission_mode: {}", config.permission_mode);
     println!("  fake_model: {}", config.fake_model);
+    println!(
+        "  budget_max_rounds_per_turn: {} (0 = unlimited)",
+        config.budget.max_rounds_per_turn
+    );
+    println!(
+        "  budget_max_total_tokens_per_turn: {} (0 = unlimited)",
+        config.budget.max_total_tokens_per_turn
+    );
+    println!(
+        "  budget_turn_timeout_secs: {}",
+        config.budget.turn_timeout_secs
+    );
+    println!(
+        "  budget_max_subagent_depth: {}",
+        config.budget.max_subagent_depth
+    );
+    println!(
+        "  budget_max_concurrent_subagents: {}",
+        config.budget.max_concurrent_subagents
+    );
+    println!(
+        "  budget_child_max_rounds: {}",
+        config.budget.child_max_rounds
+    );
+    println!(
+        "  budget_child_max_total_tokens: {}",
+        config.budget.child_max_total_tokens
+    );
+    println!(
+        "  budget_child_max_tool_calls: {}",
+        config.budget.child_max_tool_calls
+    );
+    println!(
+        "  budget_child_timeout_secs: {}",
+        config.budget.child_timeout_secs
+    );
 
     // Provider catalog (live; /models is public but we send the key if present).
     let mut registry = ProviderRegistry::new();
@@ -391,6 +437,10 @@ async fn run_repl(session: &mut Session) -> i32 {
                 println!("/model   pick provider, then model (arrow keys)");
                 println!("/status  show provider/model, thread, pending jobs");
                 println!("/tools   list tools and permission mode");
+                println!("/stop <thread_id>  stop a child worker thread");
+                println!("/skills   list discovered skills (frontmatter only)");
+                println!("/skill <name>  activate a skill for this thread (next resolve)");
+                println!("/purge <thread_id>  tombstone-delete a thread's messages/memory");
                 println!("/new     start a new thread (old history stays in the database)");
                 println!("/exit    quit");
                 continue;
@@ -414,7 +464,21 @@ async fn run_repl(session: &mut Session) -> i32 {
                 continue;
             }
             "/tools" => {
-                println!("tools: {}", ember::tools::TOOL_NAMES.join(", "));
+                // TOOL_NAMES lists Ember-provided tools only; the six
+                // upstream built-ins are appended by the runtime on top.
+                println!(
+                    "tools: {}, {}",
+                    ember::tools::TOOL_NAMES.join(", "),
+                    [
+                        "spawn_thread",
+                        "report_to_parent",
+                        "close_thread",
+                        "send_message_to_child",
+                        "cancel_subscription",
+                        "sleep_until_event_or_input",
+                    ]
+                    .join(", ")
+                );
                 println!("permission_mode: {} (read/list/search auto; write/edit/shell/run_delayed_job need approval unless allow)", session.config.permission_mode);
                 continue;
             }
@@ -429,6 +493,66 @@ async fn run_repl(session: &mut Session) -> i32 {
                 // and swapping mid-process needs a relaunch flow (v2).
                 session.config.update_settings(|s| s.thread_id = None);
                 println!("Saved thread cleared. Restart Ember to start a fresh thread (history remains in the database).");
+                continue;
+            }
+            _ if trimmed == "/stop" || trimmed.starts_with("/stop ") => {
+                let target = trimmed["/stop".len()..].trim();
+                if target.is_empty() {
+                    println!("usage: /stop <thread_id>");
+                } else {
+                    match session
+                        .stop_child(target, "stopped by user via /stop")
+                        .await
+                    {
+                        Ok(true) => println!("stopped child {target}"),
+                        Ok(false) => println!("child {target} was already closed"),
+                        Err(e) => println!("failed to stop child {target}: {e}"),
+                    }
+                }
+                continue;
+            }
+            "/skills" => {
+                match session.refresh_skill_registry() {
+                    Ok(_) => match session.db.list_skills() {
+                        Ok(skills) if skills.is_empty() => println!("no skills discovered"),
+                        Ok(skills) => {
+                            for s in &skills {
+                                println!("{}: {} ({})", s.name, s.description, s.path);
+                            }
+                        }
+                        Err(e) => println!("failed to list skills: {e}"),
+                    },
+                    Err(e) => println!("skill discovery failed: {e}"),
+                }
+                continue;
+            }
+            _ if trimmed.starts_with("/skill ") => {
+                let name = trimmed["/skill".len()..].trim();
+                if name.is_empty() {
+                    println!("usage: /skill <name>");
+                } else {
+                    match session.activate_skill_for_current_thread(name) {
+                        Ok(true) => {
+                            println!(
+                                "skill {name} activated for this thread; applies from next resolve"
+                            )
+                        }
+                        Ok(false) => println!("skill {name} is already active for this thread"),
+                        Err(e) => println!("failed to activate skill {name}: {e}"),
+                    }
+                }
+                continue;
+            }
+            _ if trimmed.starts_with("/purge ") => {
+                let target = trimmed["/purge".len()..].trim();
+                if target.is_empty() {
+                    println!("usage: /purge <thread_id>");
+                } else {
+                    match session.purge_thread_scope(target) {
+                        Ok(_) => println!("purged thread {target} (tombstoned; parent spawn resolution preserved)"),
+                        Err(e) => println!("failed to purge thread {target}: {e}"),
+                    }
+                }
                 continue;
             }
             _ if trimmed.starts_with('/') => {
