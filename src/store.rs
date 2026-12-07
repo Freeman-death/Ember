@@ -575,6 +575,60 @@ impl Db {
         Ok(out)
     }
 
+    /// Closed children of `root_thread_id` as `(thread_id, parent_thread_id)`
+    /// pairs, in spawn order. Used by startup reconciliation to find
+    /// children whose genuine report may have been lost with the previous
+    /// process (closed=1 but no report in the parent's history, T6).
+    pub fn closed_children_of_root(
+        &self,
+        root_thread_id: &str,
+    ) -> Result<Vec<(String, String)>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT thread_id, parent_thread_id FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=1 ORDER BY spawn_message_order ASC, rowid ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![root_thread_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    /// True when `parent_thread_id`'s persisted history already carries a
+    /// report for `child_thread_id` — either the genuine close report
+    /// ("Child thread with ID <id> has shut down. Report from child
+    /// thread: ...") or Ember's synthesized stop report ("... was
+    /// stopped by Ember ..."). Startup reconciliation uses this to stay
+    /// exactly-once: a delivered report is never re-synthesized.
+    pub fn parent_report_delivered(
+        &self,
+        parent_thread_id: &str,
+        child_thread_id: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let conn = self.lock()?;
+        let genuine = format!("Child thread with ID {child_thread_id} has shut down");
+        let stopped = format!("Child thread with ID {child_thread_id} was stopped by Ember");
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id=?1 AND (message_json LIKE ?2 OR message_json LIKE ?3)",
+                params![
+                    parent_thread_id,
+                    format!("%{genuine}%"),
+                    format!("%{stopped}%")
+                ],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        Ok(n > 0)
+    }
+
     pub fn record_stop(&self, thread_id: &str, reason: &str) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
         let n = conn

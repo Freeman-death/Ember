@@ -209,9 +209,21 @@ pub struct LocalTools {
 }
 
 impl LocalTools {
-    fn approve(&self, tool: &str, args: &serde_json::Value) -> bool {
+    /// Bound approval (P1 T7): the decision binds
+    /// `(tool, args_json, thread_id, tool_call_id)` in prompt + audit.
+    fn approve_bound(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        thread_id: &str,
+        tool_call_id: &str,
+    ) -> bool {
         let summary = format!("{tool} {}", serde_json::to_string(args).unwrap_or_default());
-        matches!(self.approver.approve(tool, &summary), Decision::Allow)
+        matches!(
+            self.approver
+                .approve_bound(tool, &summary, thread_id, tool_call_id),
+            Decision::Allow
+        )
     }
 
     fn do_read(&self, args: &serde_json::Value) -> String {
@@ -598,7 +610,14 @@ macro_rules! sync_impl {
                         return Some(result(id, gate_error));
                     }
                 }
-                if $mutating && !self.0.approve($tool_name, args) {
+                if $mutating
+                    && !self.0.approve_bound(
+                        $tool_name,
+                        args,
+                        context.group_id.as_str(),
+                        id.as_str(),
+                    )
+                {
                     return Some(result(
                         id,
                         format!("Error: user denied {} tool execution", $tool_name),

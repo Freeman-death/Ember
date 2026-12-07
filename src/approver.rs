@@ -22,6 +22,21 @@ pub enum Decision {
 
 pub trait Approver: Send + Sync {
     fn approve(&self, tool: &str, summary: &str) -> Decision;
+
+    /// Approval bound to the calling thread + tool call (P1 §5.3/T7):
+    /// the audit line and the prompt hash cover
+    /// `(tool, args_json, thread_id, tool_call_id)`, so a decision can
+    /// never be replayed for a different call. Defaults to the legacy
+    /// unbound `approve` for approvers that carry no audit/prompt.
+    fn approve_bound(
+        &self,
+        tool: &str,
+        summary: &str,
+        _thread_id: &str,
+        _tool_call_id: &str,
+    ) -> Decision {
+        self.approve(tool, summary)
+    }
 }
 
 /// Replace CR/LF with spaces so `s` stays on a single audit/prompt line.
@@ -36,10 +51,30 @@ fn squash(s: &str) -> String {
 /// full arguments even when the displayed summary is truncated — the
 /// user approves a hash they can see, covering text they cannot.
 pub fn args_hash(tool: &str, summary: &str) -> String {
+    fnv1a_hex(&[tool, summary])
+}
+
+/// Bound hash (P1 T7): FNV-1a over `(tool, args_json, thread_id,
+/// tool_call_id)` with NUL separators so field boundaries cannot be
+/// shifted by crafted args. A decision recorded against this hash is
+/// valid only for that exact thread + call.
+pub fn bound_args_hash(tool: &str, summary: &str, thread_id: &str, tool_call_id: &str) -> String {
+    fnv1a_hex(&[tool, summary, thread_id, tool_call_id])
+}
+
+fn fnv1a_hex(fields: &[&str]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in tool.bytes().chain(summary.bytes()) {
+    let mut mix = |byte: u8| {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            mix(0);
+        }
+        for byte in field.bytes() {
+            mix(byte);
+        }
     }
     format!("{hash:016x}")
 }
@@ -71,6 +106,49 @@ fn write_audit(path: &Path, tool: &str, summary: &str, decision: Decision) {
         args_hash(tool, summary),
         shown
     );
+    append_audit_line(path, &line);
+}
+
+/// Bound audit line (P1 T7): `ts tool=... thread=... call=... decision=...
+/// hash=... args=...` where hash covers (tool,args,thread,call).
+fn write_audit_bound(
+    path: &Path,
+    tool: &str,
+    summary: &str,
+    thread_id: &str,
+    tool_call_id: &str,
+    decision: Decision,
+) {
+    let squashed = squash(summary);
+    let shown = if squashed.chars().count() > 2000 {
+        format!(
+            "{}…[audit truncated]",
+            squashed.chars().take(2000).collect::<String>()
+        )
+    } else {
+        squashed
+    };
+    let line = format!(
+        "{} tool={} thread={} call={} decision={} hash={} args={}\n",
+        crate::store::now_unix(),
+        squash(tool),
+        squash(thread_id),
+        squash(tool_call_id),
+        if decision == Decision::Allow {
+            "allow"
+        } else {
+            "deny"
+        },
+        bound_args_hash(tool, summary, thread_id, tool_call_id),
+        shown
+    );
+    append_audit_line(path, &line);
+}
+
+fn append_audit_line(path: &Path, line: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -99,18 +177,60 @@ impl PolicyApprover {
             write_audit(path, tool, summary, decision);
         }
     }
-}
-
-impl Approver for PolicyApprover {
-    fn approve(&self, tool: &str, summary: &str) -> Decision {
-        let decision = if self.is_auto_allow() {
+    fn audit_bound(
+        &self,
+        tool: &str,
+        summary: &str,
+        thread_id: &str,
+        tool_call_id: &str,
+        decision: Decision,
+    ) {
+        if let Some(path) = &self.audit_path {
+            write_audit_bound(path, tool, summary, thread_id, tool_call_id, decision);
+        }
+    }
+    fn decide(&self, tool: &str, summary: &str) -> Decision {
+        if self.is_auto_allow() {
             Decision::Allow
         } else if self.is_auto_deny() {
             Decision::Deny
         } else {
             prompt_on_tty(tool, summary)
-        };
+        }
+    }
+    fn decide_bound(
+        &self,
+        tool: &str,
+        summary: &str,
+        thread_id: &str,
+        tool_call_id: &str,
+    ) -> Decision {
+        if self.is_auto_allow() {
+            Decision::Allow
+        } else if self.is_auto_deny() {
+            Decision::Deny
+        } else {
+            prompt_on_tty_bound(tool, summary, thread_id, tool_call_id)
+        }
+    }
+}
+
+impl Approver for PolicyApprover {
+    fn approve(&self, tool: &str, summary: &str) -> Decision {
+        let decision = self.decide(tool, summary);
         self.audit(tool, summary, decision);
+        decision
+    }
+
+    fn approve_bound(
+        &self,
+        tool: &str,
+        summary: &str,
+        thread_id: &str,
+        tool_call_id: &str,
+    ) -> Decision {
+        let decision = self.decide_bound(tool, summary, thread_id, tool_call_id);
+        self.audit_bound(tool, summary, thread_id, tool_call_id, decision);
         decision
     }
 }
@@ -139,6 +259,19 @@ impl Approver for AuditedFixedApprover {
     fn approve(&self, tool: &str, summary: &str) -> Decision {
         if let Some(path) = &self.audit_path {
             write_audit(path, tool, summary, self.decision);
+        }
+        self.decision
+    }
+
+    fn approve_bound(
+        &self,
+        tool: &str,
+        summary: &str,
+        thread_id: &str,
+        tool_call_id: &str,
+    ) -> Decision {
+        if let Some(path) = &self.audit_path {
+            write_audit_bound(path, tool, summary, thread_id, tool_call_id, self.decision);
         }
         self.decision
     }
@@ -185,6 +318,35 @@ fn prompt_text(tool: &str, summary: &str) -> String {
 }
 
 fn prompt_on_tty(tool: &str, summary: &str) -> Decision {
+    prompt_on_tty_with_text(prompt_text(tool, summary))
+}
+
+/// Bound prompt (P1 T7): shows thread + call ids and the bound hash over
+/// (tool, args, thread, call) so the human approves that exact call.
+fn prompt_text_bound(tool: &str, summary: &str, thread_id: &str, tool_call_id: &str) -> String {
+    let total = summary.chars().count();
+    let mut text = format!(
+        "\nEmber wants to run {} in thread {} (call {}, args_hash={}):\n  {}\nAllow? [y/N]",
+        squash(tool),
+        squash(thread_id),
+        squash(tool_call_id),
+        bound_args_hash(tool, summary, thread_id, tool_call_id),
+        truncate(&squash(summary), 500)
+    );
+    if total > 500 {
+        text.push_str(&format!(
+            "\n[prompt truncated: {} chars of the arguments were not shown]",
+            total - 500
+        ));
+    }
+    text
+}
+
+fn prompt_on_tty_bound(tool: &str, summary: &str, thread_id: &str, tool_call_id: &str) -> Decision {
+    prompt_on_tty_with_text(prompt_text_bound(tool, summary, thread_id, tool_call_id))
+}
+
+fn prompt_on_tty_with_text(text: String) -> Decision {
     let tty_read = match std::fs::OpenOptions::new().read(true).open("/dev/tty") {
         Ok(f) => f,
         Err(_) => return Decision::Deny, // fail closed without a terminal
@@ -193,7 +355,7 @@ fn prompt_on_tty(tool: &str, summary: &str) -> Decision {
         Ok(f) => f,
         Err(_) => return Decision::Deny,
     };
-    let _ = writeln!(tty_write, "{}", prompt_text(tool, summary));
+    let _ = writeln!(tty_write, "{}", text);
     let _ = tty_write.flush();
     let mut reader = BufReader::new(tty_read);
     let mut line = String::new();
@@ -436,6 +598,50 @@ mod tests {
         assert_eq!(
             FixedApprover(Decision::Deny).approve("write", "anything"),
             Decision::Deny
+        );
+    }
+
+    #[test]
+    fn bound_audit_carries_thread_and_call_and_hash_binds_them() {
+        let dir = tempfile::tempdir().expect("td");
+        let path = dir.path().join("audit.log");
+        let a = approver("deny", path.clone());
+        let summary = "write {\"path\":\"a.txt\"}";
+        assert_eq!(
+            a.approve_bound("write", summary, "thread-1", "call-1"),
+            Decision::Deny
+        );
+        assert_eq!(
+            a.approve_bound("write", summary, "thread-1", "call-2"),
+            Decision::Deny
+        );
+        let lines = audit_lines(&path);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!(
+                "tool=write thread=thread-1 call=call-1 decision=deny hash={} args={summary}",
+                bound_args_hash("write", summary, "thread-1", "call-1")
+            )),
+            "{}",
+            lines[0]
+        );
+        // Same args, different call id => different bound hash: a
+        // decision for call-1 never binds call-2 (T7).
+        assert_ne!(
+            bound_args_hash("write", summary, "thread-1", "call-1"),
+            bound_args_hash("write", summary, "thread-1", "call-2")
+        );
+        assert_ne!(
+            bound_args_hash("write", summary, "thread-1", "call-1"),
+            bound_args_hash("write", summary, "thread-2", "call-1")
+        );
+        // Bound prompt names the exact thread/call and bound hash.
+        let prompt = prompt_text_bound("write", summary, "thread-1", "call-1");
+        assert!(prompt.contains("thread-1"), "{prompt}");
+        assert!(prompt.contains("call-1"), "{prompt}");
+        assert!(
+            prompt.contains(&bound_args_hash("write", summary, "thread-1", "call-1")),
+            "{prompt}"
         );
     }
 

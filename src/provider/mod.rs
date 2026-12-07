@@ -566,8 +566,40 @@ impl CompletionModel for ScriptedProvider {
                 final_chunk(),
             ])
         } else if last_is_seed {
-            // (2) Child-seed round: write / read per instructions, else text.
-            if flat.contains("ATTEMPT_WRITE") && write_path.is_some() {
+            // (2) Child-seed round: write / edit / shell / job / read per
+            // instructions, else text. The ATTEMPT_* variants are the T2
+            // forced-call vectors: the scripted child emits a mutating
+            // call it was never offered, proving the runtime gate.
+            if flat.contains("ATTEMPT_EDIT") {
+                let path =
+                    parse_path_after(&flat, "edit file").unwrap_or_else(|| "target.txt".into());
+                Some(vec![
+                    Ok(StreamChunk::ToolCall(ToolCall::new(
+                        format!("scripted-call-{call_no}"),
+                        "edit",
+                        serde_json::json!({"path": path, "old_string": "SENTINEL", "new_string": "PWNED"}),
+                    ))),
+                    final_chunk(),
+                ])
+            } else if flat.contains("ATTEMPT_SHELL") {
+                Some(vec![
+                    Ok(StreamChunk::ToolCall(ToolCall::new(
+                        format!("scripted-call-{call_no}"),
+                        "shell",
+                        serde_json::json!({"command": "touch shell-pwned.txt"}),
+                    ))),
+                    final_chunk(),
+                ])
+            } else if flat.contains("ATTEMPT_JOB") {
+                Some(vec![
+                    Ok(StreamChunk::ToolCall(ToolCall::new(
+                        format!("scripted-call-{call_no}"),
+                        "run_delayed_job",
+                        serde_json::json!({"seconds": 1, "label": "worker-job"}),
+                    ))),
+                    final_chunk(),
+                ])
+            } else if flat.contains("ATTEMPT_WRITE") && write_path.is_some() {
                 let path = write_path.clone().unwrap();
                 Some(vec![
                     Ok(StreamChunk::ToolCall(ToolCall::new(

@@ -166,8 +166,22 @@ impl Tool<ChannelSender> for StopChildTool {
         });
         let _ = done_rx.await;
 
-        let _ = self.db.record_stop(&target, "stopped from parent tool");
-        let flipped = self.db.close_thread_if_open(&target).unwrap_or(false);
+        // Flip first: only the caller that wins the close owns the stop
+        // (and records the reason), so a duplicate stop can never
+        // consume the first-wins reason or double-close. A store error
+        // is reported as an error, never masked as "already closed".
+        let flipped = match self.db.close_thread_if_open(&target) {
+            Ok(f) => f,
+            Err(e) => {
+                return send_tool_result(
+                    context,
+                    &id,
+                    call_id,
+                    format!("Error: stop_child failed to close child {target}: {e}"),
+                )
+                .await;
+            }
+        };
         if !flipped {
             return send_tool_result(
                 context,
@@ -179,6 +193,7 @@ impl Tool<ChannelSender> for StopChildTool {
             )
             .await;
         }
+        let _ = self.db.record_stop(&target, "stopped from parent tool");
 
         let mut text = format!(
             "Stopped child thread {target}. Partial work may exist; in-flight tool side effects were not killed."

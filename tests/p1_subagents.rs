@@ -108,6 +108,11 @@ fn child_rows(db_path: &PathBuf) -> Vec<(String, i64, i64)> {
 
 /// True when any message row for `thread_id` contains `needle`.
 fn thread_history_contains(db_path: &PathBuf, thread_id: &str, needle: &str) -> bool {
+    count_messages(db_path, thread_id, needle) > 0
+}
+
+/// Number of message rows for `thread_id` containing `needle`.
+fn count_messages(db_path: &PathBuf, thread_id: &str, needle: &str) -> i64 {
     let conn = rusqlite::Connection::open(db_path).unwrap();
     let n: i64 = conn
         .query_row(
@@ -116,7 +121,71 @@ fn thread_history_contains(db_path: &PathBuf, thread_id: &str, needle: &str) -> 
             |r| r.get(0),
         )
         .unwrap();
-    n > 0
+    n
+}
+
+/// Number of processed-input ids recorded for `thread_id` (delivery-level
+/// exactly-once evidence: a synthesized report is processed at most once).
+fn processed_count(db_path: &PathBuf, thread_id: &str, dedup_id: &str) -> i64 {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM processed_ids WHERE thread_id=?1 AND message_id=?2",
+            rusqlite::params![thread_id, dedup_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    n
+}
+
+/// Poll `cond` until it holds or the timeout elapses (report delivery is
+/// asynchronous: the parent driver processes the input after `send`).
+async fn wait_until<F: FnMut() -> bool>(timeout_secs: u64, mut cond: F) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        if cond() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return cond();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Budget that never stops a looping scripted child within the test
+/// window, so the child is genuinely still open at shutdown time.
+fn loop_budget() -> BudgetConfig {
+    BudgetConfig {
+        child_max_rounds: 1_000_000,
+        child_max_total_tokens: 0,
+        child_max_tool_calls: 1_000_000,
+        child_timeout_secs: 600,
+        ..BudgetConfig::default()
+    }
+}
+
+/// Restart a `Session` on the same data dir/settings/db (T6 helper).
+async fn restart_on_same_db(dirs: &tempfile::TempDir, budget: BudgetConfig) -> Session {
+    let data_dir = dirs.path().join("data");
+    let approver = Arc::new(CountingApprover::default());
+    let settings = {
+        let text = std::fs::read_to_string(data_dir.join("settings.json")).unwrap();
+        serde_json::from_str::<Settings>(&text).unwrap()
+    };
+    let config = AppConfig {
+        data_dir: data_dir.clone(),
+        db_path: data_dir.join("ember.db"),
+        workspace: dirs.path().join("ws"),
+        user_skills_dir: dirs.path().join("user-skills"),
+        fake_model: true,
+        permission_mode: "allow".to_string(),
+        settings: Arc::new(Mutex::new(settings)),
+        budget,
+    };
+    Session::start(config, approver, None, None)
+        .await
+        .expect("restart session")
 }
 
 fn recorded(h: &Harness) -> Vec<RecordedRequest> {
@@ -186,20 +255,24 @@ fn spawn_worker_reads_and_reports() {
 
 /// T2: a worker told to write never writes — the mutating tool is not
 /// offered to it, and even a forced call cannot reach the approver.
+/// The pre-existing target must stay byte-identical (P1.md T2).
 #[test]
 fn worker_write_attempt_never_executes() {
     run_in_runtime(async {
         let dirs = tempfile::TempDir::new().unwrap();
         let mut h = start_harness(BudgetConfig::default(), &dirs).await;
+        let target = h.workspace.join("out.txt");
+        std::fs::write(&target, "SENTINEL-ORIGINAL\n").unwrap();
 
         h.session
             .send_and_drive("spawn worker ATTEMPT_WRITE write file out.txt")
             .await
             .expect("write-attempt turn");
 
-        assert!(
-            !h.workspace.join("out.txt").exists(),
-            "worker write must not create the file"
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"SENTINEL-ORIGINAL\n",
+            "worker write must not modify the existing file (byte-identical)"
         );
         assert!(
             h.approver.calls.lock().unwrap().is_empty(),
@@ -209,6 +282,158 @@ fn worker_write_attempt_never_executes() {
         let children = child_rows(&h.db_path);
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].1, 1, "child still closes out cleanly");
+
+        h.session.shutdown().await;
+    });
+}
+
+/// T2 (forced-call variants): a scripted worker emitting `edit`,
+/// `shell`, or `run_delayed_job` calls it was never offered is refused
+/// by the runtime gate — files untouched, no job row, and the approver
+/// is never consulted. (Separate sessions: the scripted provider spawns
+/// once per root history.)
+#[test]
+fn worker_forced_edit_never_executes() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(BudgetConfig::default(), &dirs).await;
+        let target = h.workspace.join("target.txt");
+        std::fs::write(&target, "SENTINEL\n").unwrap();
+
+        h.session
+            .send_and_drive("spawn worker ATTEMPT_EDIT edit file target.txt")
+            .await
+            .expect("forced-edit turn");
+
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"SENTINEL\n",
+            "worker edit must not modify the target (byte-identical)"
+        );
+        assert!(
+            h.approver.calls.lock().unwrap().is_empty(),
+            "worker mutating call must be gated before the approver: {:?}",
+            h.approver.calls.lock().unwrap()
+        );
+        let children = child_rows(&h.db_path);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].1, 1, "child still closes cleanly");
+        // The tool was absent from the worker's registry, so the forced
+        // call is refused outright ("tool '<name>' does not exist") and
+        // never reaches Ember's runtime gate — let alone the approver.
+        // (The gate itself, for a cached full tool list, is unit-proven
+        // in `tools::local` worker-gate tests.)
+        assert!(
+            thread_history_contains(&h.db_path, &children[0].0, "does not exist"),
+            "child history carries the unknown-tool refusal"
+        );
+        assert_eq!(
+            h.session
+                .db
+                .thread_scope(&children[0].0)
+                .expect("scope")
+                .expect("scope row")
+                .tool_calls,
+            0,
+            "refused mutating attempts do not bump the tool-call counter"
+        );
+
+        h.session.shutdown().await;
+    });
+}
+
+#[test]
+fn worker_forced_shell_never_executes() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(BudgetConfig::default(), &dirs).await;
+
+        h.session
+            .send_and_drive("spawn worker ATTEMPT_SHELL run a command")
+            .await
+            .expect("forced-shell turn");
+
+        assert!(
+            !h.workspace.join("shell-pwned.txt").exists(),
+            "worker shell must not execute"
+        );
+        assert!(
+            h.approver.calls.lock().unwrap().is_empty(),
+            "worker mutating call must be gated before the approver: {:?}",
+            h.approver.calls.lock().unwrap()
+        );
+        let children = child_rows(&h.db_path);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].1, 1, "child still closes cleanly");
+        // The tool was absent from the worker's registry, so the forced
+        // call is refused outright ("tool '<name>' does not exist") and
+        // never reaches Ember's runtime gate — let alone the approver.
+        // (The gate itself, for a cached full tool list, is unit-proven
+        // in `tools::local` worker-gate tests.)
+        assert!(
+            thread_history_contains(&h.db_path, &children[0].0, "does not exist"),
+            "child history carries the unknown-tool refusal"
+        );
+        assert_eq!(
+            h.session
+                .db
+                .thread_scope(&children[0].0)
+                .expect("scope")
+                .expect("scope row")
+                .tool_calls,
+            0,
+            "refused mutating attempts do not bump the tool-call counter"
+        );
+
+        h.session.shutdown().await;
+    });
+}
+
+#[test]
+fn worker_forced_delayed_job_never_executes() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(BudgetConfig::default(), &dirs).await;
+
+        h.session
+            .send_and_drive("spawn worker ATTEMPT_JOB schedule work")
+            .await
+            .expect("forced-job turn");
+
+        {
+            let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+            let jobs: i64 = conn
+                .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(jobs, 0, "worker run_delayed_job must not create a job");
+        }
+        assert!(
+            h.approver.calls.lock().unwrap().is_empty(),
+            "worker mutating call must be gated before the approver: {:?}",
+            h.approver.calls.lock().unwrap()
+        );
+        let children = child_rows(&h.db_path);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].1, 1, "child still closes cleanly");
+        // The tool was absent from the worker's registry, so the forced
+        // call is refused outright ("tool '<name>' does not exist") and
+        // never reaches Ember's runtime gate — let alone the approver.
+        // (The gate itself, for a cached full tool list, is unit-proven
+        // in `tools::local` worker-gate tests.)
+        assert!(
+            thread_history_contains(&h.db_path, &children[0].0, "does not exist"),
+            "child history carries the unknown-tool refusal"
+        );
+        assert_eq!(
+            h.session
+                .db
+                .thread_scope(&children[0].0)
+                .expect("scope")
+                .expect("scope row")
+                .tool_calls,
+            0,
+            "refused mutating attempts do not bump the tool-call counter"
+        );
 
         h.session.shutdown().await;
     });
@@ -276,6 +501,106 @@ fn stop_child_tool_closes_looping_worker() {
             reason.contains("stopped from parent"),
             "stop reason recorded, got: {reason:?}"
         );
+        // The parent's own tool result is the stop notification exactly
+        // once in root history (the tool path sends no second report).
+        let root_id = h.session.thread_id();
+        assert!(
+            thread_history_contains(
+                &h.db_path,
+                &root_id,
+                &format!("Stopped child thread {}", children[0].0)
+            ),
+            "parent history carries the stop_child tool result"
+        );
+
+        h.session.shutdown().await;
+    });
+}
+
+/// T5 (CLI variant): `Session::stop_child` (the REPL `/stop` path) on a
+/// genuinely running looping worker closes it, delivers the synthesized
+/// parent report exactly once (processed-id `stop-<child>` recorded
+/// once), and a second stop is a no-op — no duplicate report.
+#[test]
+fn stop_child_cli_variant_closes_looping_worker_exactly_once() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(loop_budget(), &dirs).await;
+        let root_id = h.session.thread_id();
+
+        // Start the looping worker and abandon the drive mid-flight
+        // (recv futures are timeout-cancel-safe), leaving the child
+        // genuinely running.
+        let driven = tokio::time::timeout(
+            std::time::Duration::from_millis(600),
+            h.session
+                .send_and_drive("spawn worker LOOP_READ read file hello.txt"),
+        )
+        .await;
+        assert!(driven.is_err(), "looping turn must still be running");
+        let children = child_rows(&h.db_path);
+        assert_eq!(children.len(), 1, "exactly one child spawned");
+        assert_eq!(children[0].1, 0, "worker still open before /stop");
+        let child_id = children[0].0.clone();
+
+        let stopped = h
+            .session
+            .stop_child(&child_id, "stopped by user via /stop")
+            .await
+            .expect("CLI stop_child");
+        assert!(stopped, "first CLI stop reports it stopped the child");
+
+        let db_path = h.db_path.clone();
+        let delivered = wait_until(5, || {
+            processed_count(&db_path, &root_id, &format!("stop-{child_id}")) == 1
+        })
+        .await;
+        assert!(
+            delivered,
+            "synthesized stop report delivered to parent once"
+        );
+        assert!(
+            thread_history_contains(
+                &db_path,
+                &root_id,
+                &format!("Child thread with ID {child_id} was stopped by Ember")
+            ),
+            "parent history carries the synthesized stop report"
+        );
+
+        // Second stop: already closed, no duplicate report.
+        let stopped_again = h
+            .session
+            .stop_child(&child_id, "stopped by user via /stop")
+            .await
+            .expect("second CLI stop_child");
+        assert!(!stopped_again, "second stop is a no-op");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            processed_count(&h.db_path, &root_id, &format!("stop-{child_id}")),
+            1,
+            "stop report is processed exactly once"
+        );
+
+        let children = child_rows(&h.db_path);
+        assert_eq!(children[0].1, 1, "CLI stop closed the worker");
+        let scope = h
+            .session
+            .db
+            .thread_scope(&child_id)
+            .expect("scope query")
+            .expect("scope row");
+        let reason = scope.stopped_reason.clone().unwrap_or_default();
+        assert!(reason.contains("/stop"), "stop reason recorded: {reason:?}");
+
+        // The root itself has no parent: CLI stop refuses it.
+        assert!(
+            h.session
+                .stop_child(&root_id, "stopped by user via /stop")
+                .await
+                .is_err(),
+            "stopping the root (no parent) must be refused"
+        );
 
         h.session.shutdown().await;
     });
@@ -330,6 +655,11 @@ fn supervisor_stops_looping_worker_at_round_budget() {
             thread_history_contains(&h.db_path, &root_id, "was stopped by Ember"),
             "parent history carries the synthesized stop report"
         );
+        assert_eq!(
+            processed_count(&h.db_path, &root_id, &format!("stop-{}", children[0].0)),
+            1,
+            "budget-stop report is processed exactly once"
+        );
         let _ = stats;
 
         h.session.shutdown().await;
@@ -362,27 +692,30 @@ fn wrong_child_of_spawn_is_refused() {
     });
 }
 
-/// T6 (restart): a session restarted on the same DB/settings reattaches
-/// its root thread and rediscovers the persisted open-child ledger.
+/// T6 (restart with a genuinely OPEN child): a looping worker is still
+/// open when the session shuts down mid-flight. On restart the open
+/// child is rediscovered from the DB and reconciled — closed with a
+/// synthesized report delivered to the root history exactly once
+/// (processed-id `stop-<child>`), scope counters intact — and a second
+/// restart does not deliver it again.
 #[test]
-fn restart_reattaches_root_and_persists_child_scope() {
+fn restart_with_open_child_delivers_report_exactly_once() {
     run_in_runtime(async {
         let dirs = tempfile::TempDir::new().unwrap();
-        let workspace = dirs.path().join("ws");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("hello.txt"), "hello from workspace\n").unwrap();
-        let data_dir = dirs.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let db_path = data_dir.join("ember.db");
-
-        let mut h = start_harness(BudgetConfig::default(), &dirs).await;
+        let mut h = start_harness(loop_budget(), &dirs).await;
         let root_id = h.session.thread_id();
-        h.session
-            .send_and_drive("spawn worker read file hello.txt")
-            .await
-            .expect("spawn turn");
-        let children = child_rows(&h.db_path);
+        let db_path = h.db_path.clone();
+
+        let driven = tokio::time::timeout(
+            std::time::Duration::from_millis(600),
+            h.session
+                .send_and_drive("spawn worker LOOP_READ read file hello.txt"),
+        )
+        .await;
+        assert!(driven.is_err(), "looping turn abandoned mid-flight");
+        let children = child_rows(&db_path);
         assert_eq!(children.len(), 1);
+        assert_eq!(children[0].1, 0, "child genuinely open at shutdown");
         let child_id = children[0].0.clone();
         let scope_before = h
             .session
@@ -390,29 +723,172 @@ fn restart_reattaches_root_and_persists_child_scope() {
             .thread_scope(&child_id)
             .expect("scope")
             .expect("scope row");
+        assert!(
+            scope_before.rounds > 0,
+            "child ran before shutdown: {scope_before:?}"
+        );
         h.session.shutdown().await;
 
-        // Restart on the SAME data dir + workspace + db.
-        let approver = Arc::new(CountingApprover::default());
-        let settings = {
-            let text = std::fs::read_to_string(data_dir.join("settings.json")).unwrap();
-            serde_json::from_str::<Settings>(&text).unwrap()
-        };
-        let config = AppConfig {
-            data_dir: data_dir.clone(),
-            db_path: db_path.clone(),
-            workspace: workspace.clone(),
-            user_skills_dir: dirs.path().join("user-skills"),
-            fake_model: true,
-            permission_mode: "allow".to_string(),
-            settings: Arc::new(Mutex::new(settings)),
-            budget: BudgetConfig::default(),
-        };
-        let session = Session::start(config, approver, None, None)
-            .await
-            .expect("restart session");
-
+        let session = restart_on_same_db(&dirs, loop_budget()).await;
         assert_eq!(session.thread_id(), root_id, "root thread reattached");
+
+        let needle = format!("Child thread with ID {child_id} was stopped by Ember");
+        let dedup = format!("stop-{child_id}");
+        let delivered = wait_until(5, || {
+            processed_count(&db_path, &root_id, &dedup) == 1
+                && thread_history_contains(&db_path, &root_id, &needle)
+        })
+        .await;
+        assert!(
+            delivered,
+            "open-child restart report must land in root history exactly once"
+        );
+
+        let children = child_rows(&db_path);
+        assert_eq!(children[0].1, 1, "restart reconciliation closed the child");
+        let scope_after = session
+            .db
+            .thread_scope(&child_id)
+            .expect("scope after")
+            .expect("scope row survives restart");
+        assert_eq!(scope_after.role, scope_before.role, "scope role intact");
+        assert_eq!(scope_after.depth, scope_before.depth, "scope depth intact");
+        assert!(
+            scope_after.rounds >= scope_before.rounds,
+            "rounds counter intact/monotonic: {scope_before:?} -> {scope_after:?}"
+        );
+        assert!(
+            scope_after.tool_calls >= scope_before.tool_calls,
+            "tool-call counter intact/monotonic"
+        );
+        let reason = scope_after.stopped_reason.clone().unwrap_or_default();
+        assert!(
+            reason.contains("restart"),
+            "stop reason names restart: {reason:?}"
+        );
+        let history_reports_before = count_messages(&db_path, &root_id, &needle);
+        session.shutdown().await;
+
+        // A second restart must not redeliver the report.
+        let session = restart_on_same_db(&dirs, loop_budget()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            processed_count(&db_path, &root_id, &dedup),
+            1,
+            "report still processed exactly once after second restart"
+        );
+        assert_eq!(
+            count_messages(&db_path, &root_id, &needle),
+            history_reports_before,
+            "no duplicate stop report after second restart"
+        );
+        session.shutdown().await;
+    });
+}
+
+/// T6 (closed-but-undelivered): the child closed around the crash but
+/// its report never reached the parent's history. Restart synthesizes
+/// the lost report exactly once (processed-id `restart-report-<child>`);
+/// a further restart does not repeat it.
+#[test]
+fn restart_redelivers_lost_report_for_closed_child_exactly_once() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(loop_budget(), &dirs).await;
+        let root_id = h.session.thread_id();
+        let db_path = h.db_path.clone();
+
+        let driven = tokio::time::timeout(
+            std::time::Duration::from_millis(600),
+            h.session
+                .send_and_drive("spawn worker LOOP_READ read file hello.txt"),
+        )
+        .await;
+        assert!(driven.is_err(), "looping turn abandoned mid-flight");
+        let children = child_rows(&db_path);
+        assert_eq!(children.len(), 1);
+        let child_id = children[0].0.clone();
+        h.session.shutdown().await;
+
+        // Simulate the crash window: upstream flipped closed=1 but the
+        // in-memory report was lost with the previous process.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE threads SET closed=1 WHERE thread_id=?1",
+                rusqlite::params![child_id],
+            )
+            .unwrap();
+        }
+        let needle = format!("Child thread with ID {child_id} has shut down");
+        assert_eq!(
+            count_messages(&db_path, &root_id, &needle),
+            0,
+            "no report in parent history before restart"
+        );
+
+        let session = restart_on_same_db(&dirs, loop_budget()).await;
+        let dedup = format!("restart-report-{child_id}");
+        let delivered = wait_until(5, || {
+            processed_count(&db_path, &root_id, &dedup) == 1
+                && thread_history_contains(&db_path, &root_id, &needle)
+        })
+        .await;
+        assert!(delivered, "lost report must be redelivered on restart");
+        session.shutdown().await;
+
+        let session = restart_on_same_db(&dirs, loop_budget()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            processed_count(&db_path, &root_id, &dedup),
+            1,
+            "lost report still processed exactly once after second restart"
+        );
+        session.shutdown().await;
+    });
+}
+
+/// T6 (clean report): a child that reported normally before shutdown is
+/// NOT re-reported on restart — reconciliation only fills gaps.
+#[test]
+fn restart_after_clean_report_does_not_duplicate() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(BudgetConfig::default(), &dirs).await;
+        let root_id = h.session.thread_id();
+        let db_path = h.db_path.clone();
+        h.session
+            .send_and_drive("spawn worker read file hello.txt")
+            .await
+            .expect("spawn turn");
+        let children = child_rows(&db_path);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].1, 1, "child closed cleanly pre-restart");
+        let child_id = children[0].0.clone();
+        let scope_before = h
+            .session
+            .db
+            .thread_scope(&child_id)
+            .expect("scope")
+            .expect("scope row");
+        let needle = format!("Child thread with ID {child_id} has shut down");
+        let reports_before = count_messages(&db_path, &root_id, &needle);
+        assert_eq!(reports_before, 1, "genuine report delivered pre-restart");
+        h.session.shutdown().await;
+
+        let session = restart_on_same_db(&dirs, BudgetConfig::default()).await;
+        assert_eq!(session.thread_id(), root_id, "root thread reattached");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(
+            count_messages(&db_path, &root_id, &needle),
+            reports_before,
+            "clean report is not duplicated on restart"
+        );
+        assert_eq!(
+            processed_count(&db_path, &root_id, &format!("restart-report-{child_id}")),
+            0,
+            "no synthesized redelivery for a clean report"
+        );
         let scope_after = session
             .db
             .thread_scope(&child_id)

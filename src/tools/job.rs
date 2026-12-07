@@ -271,7 +271,8 @@ impl Tool<ChannelSender> for DelayedJobTool {
             serde_json::to_string(&args).unwrap_or_default()
         );
         if !matches!(
-            self.approver.approve("run_delayed_job", &summary),
+            self.approver
+                .approve_bound("run_delayed_job", &summary, &thread_id, &tool_call_id),
             Decision::Allow
         ) {
             let msg = InputMessage {

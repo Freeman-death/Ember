@@ -124,11 +124,15 @@ Recorded as implemented and exercised during the P0 build (re-run
   (config source + runtime gate before the approver), and depth/concurrency
   caps enforced at the store seam; `stop_child` (parent tool + `/stop` CLI)
   and a budget supervisor stop workers with a synthesized parent report;
-  late child reports are drained after each root turn. Shell timeouts now
-  kill the whole process group. Approvals are per-call bound with a
-  fail-closed mode and an integrity-tested audit log (each line carries an
-  `args_hash` binding the decision to the full arguments, even when the
-  prompt display is truncated). Covered offline by `tests/p1_subagents.rs`
+  late child reports are drained after each root turn. On restart, open
+  children left by the previous process are reconciled the same way
+  (stopped, parent notified exactly once) and reports lost in the crash
+  are redelivered — a clean report is never duplicated. Shell timeouts
+  now kill the whole process group. Approvals are per-call bound with a
+  fail-closed mode and an integrity-tested audit log (each bound line
+  carries `thread=`/`call=` ids and a hash over tool + args + thread +
+  call, binding the decision to that exact call even when the prompt
+  display is truncated). Covered offline by `tests/p1_subagents.rs`
   and `tests/p1_approvals.rs`.
 - P1 scoped memory (slice 5): a durable `memory` table scoped to the
   thread tree; recall is injected into the resolving thread's prompt and

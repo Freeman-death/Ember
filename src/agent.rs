@@ -294,11 +294,33 @@ pub async fn stop_child_on_system(
         "Child thread with ID {target_id} was stopped by Ember ({reason}). \
          Partial work may exist; in-flight tool side effects were not killed."
     );
-    // Synthesize the parent report the way upstream `close_thread` does
-    // for normal children (tagged ThreadReport carrying the spawn call
-    // id), delivered via `handle.send` like `resume_pending_jobs`
-    // delivers job results. Falls back to an untagged tool result when
-    // the spawn call id is unavailable.
+    deliver_thread_report(
+        system,
+        db,
+        parent_id,
+        target_id,
+        &text,
+        &format!("stop-{target_id}"),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Deliver a synthesized child report to the parent the way upstream
+/// `close_thread` does for normal children (tagged ThreadReport
+/// carrying the spawn call id), via `handle.send` with a stable dedup
+/// id so a retry after a crash deduplicates in the parent's history
+/// instead of duplicating. Falls back to an untagged tool result when
+/// the spawn call id is unavailable.
+async fn deliver_thread_report(
+    system: &EmberSystem,
+    db: &Db,
+    parent_id: &str,
+    target_id: &str,
+    text: &str,
+    dedup_id: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let target_tid = ThreadId::from(target_id.to_string());
     let spawn_tool_call_id = SqliteConversationStore::new(db.clone())
         .get_thread_parent_info(&target_tid)
         .await
@@ -315,7 +337,9 @@ pub async fn stop_child_on_system(
         content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
             id: String::new(),
             call_id: None,
-            content: vec![ToolResultContent::Text(Text { text })],
+            content: vec![ToolResultContent::Text(Text {
+                text: text.to_string(),
+            })],
         })),
         group_id: ThreadId::from(parent_id.to_string()),
         metadata: None,
@@ -325,11 +349,69 @@ pub async fn stop_child_on_system(
     };
     let parent_tid = ThreadId::from(parent_id.to_string());
     if let Ok(Some(parent_handle)) = system.thread_handle(&parent_tid).await {
-        parent_handle
-            .send(msg, &format!("stop-{target_id}"))
-            .await?;
+        parent_handle.send(msg, dedup_id).await?;
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Startup reconciliation for children left open by a previous process
+/// (P1 T6). A restart reattaches only the root; open children keep
+/// their persisted rows/scopes but their in-memory queued inputs are
+/// gone, so nothing would ever drive them to close or report. For each
+/// open child of the root (spawn order, so a parent receives its
+/// child's report before the parent itself is reconciled) run the
+/// shared hard-stop path with a restart reason — flip-once close plus
+/// the synthesized parent report, exactly like a budget stop. Then, for
+/// each already-closed child whose report never reached its parent's
+/// history (crash between the upstream close flip and the parent
+/// processing the in-memory report), synthesize an honest lost-report
+/// with a stable dedup id. Repeated restarts stay exactly-once:
+/// open children are closed by the flip, closed children are skipped
+/// because the delivered report is now in the parent's history.
+pub async fn reconcile_children_on_startup(
+    system: &EmberSystem,
+    db: &Db,
+    root_id: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let open = db.open_children_of_root(root_id)?;
+    for child_id in &open {
+        let parent_id = db
+            .thread_parent(child_id)?
+            .unwrap_or_else(|| root_id.to_string());
+        let reason = "restart: child thread was still open when the session restarted; \
+                      stopped instead of resuming orphaned work";
+        if let Err(e) = stop_child_on_system(system, db, &parent_id, child_id, reason).await {
+            eprintln!("[restart] failed to reconcile open child {child_id}: {e}");
+        } else {
+            eprintln!("[restart] reconciled open child {child_id} (stopped, parent notified)");
+        }
+    }
+    let closed = db.closed_children_of_root(root_id)?;
+    for (child_id, parent_id) in &closed {
+        if db.parent_report_delivered(parent_id, child_id)? {
+            continue;
+        }
+        let text = format!(
+            "Child thread with ID {child_id} has shut down. Report from child thread: \
+             (report lost when the previous session ended before it was delivered; \
+             the child's result is unavailable)"
+        );
+        if let Err(e) = deliver_thread_report(
+            system,
+            db,
+            parent_id,
+            child_id,
+            &text,
+            &format!("restart-report-{child_id}"),
+        )
+        .await
+        {
+            eprintln!("[restart] failed to redeliver report for child {child_id}: {e}");
+        } else {
+            eprintln!("[restart] redelivered lost report for child {child_id}");
+        }
+    }
+    Ok(())
 }
 
 struct ChildTrack {
@@ -596,6 +678,7 @@ impl Session {
     // SystemSlot is an Arc of Mutex over the !Send/!Sync LaunchingSystem:
     // intended — the slot never leaves the local runtime thread.
     #[allow(clippy::arc_with_non_send_sync)]
+    #[allow(clippy::await_holding_lock)]
     pub async fn start(
         config: AppConfig,
         approver: Arc<dyn Approver>,
@@ -669,6 +752,21 @@ impl Session {
         if config.fake_model {
             if let Some(scripted) = scripted.as_ref() {
                 scripted.set_root_id(&root_id);
+            }
+        }
+        // Restart reconciliation (P1 T6): children left open by a previous
+        // process are stopped with a synthesized parent report, and
+        // closed children whose report was lost in the crash get it
+        // redelivered — exactly once across repeated restarts. The slot
+        // guard is held across the awaits on purpose (sole owner of the
+        // !Clone system; supervisor not spawned yet, so no contention).
+        {
+            if let Ok(guard) = system_slot.lock() {
+                if let Some(system) = guard.as_ref() {
+                    if let Err(e) = reconcile_children_on_startup(system, &db, &root_id).await {
+                        eprintln!("[restart] child reconciliation failed: {e}");
+                    }
+                }
             }
         }
         // Budget supervisor for the process lifetime. `spawn_local` (not

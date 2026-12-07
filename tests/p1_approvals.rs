@@ -8,7 +8,8 @@
 //! that newline injection cannot forge extra audit lines.
 
 use ember::approver::{
-    args_hash, fixed_approver, parse_tty_answer, Approver, Decision, PolicyApprover,
+    args_hash, bound_args_hash, fixed_approver, parse_tty_answer, Approver, Decision,
+    PolicyApprover,
 };
 use std::path::{Path, PathBuf};
 
@@ -160,6 +161,59 @@ fn fixed_approver_instances_do_not_share_audit_state() {
     assert_eq!(audit_lines(&path_b).len(), 1);
     assert!(audit_lines(&path_a)[0].contains("decision=deny"));
     assert!(audit_lines(&path_b)[0].contains("decision=allow"));
+}
+
+#[test]
+fn bound_approval_audits_thread_and_call_with_bound_hash() {
+    // P1 §5.3/T7: the audit line binds (tool, args_json, thread_id,
+    // tool_call_id) — thread/call fields present, hash recomputes over
+    // all four, and the same args under a different call bind differently.
+    let dir = tempfile::tempdir().expect("td");
+    let path = dir.path().join("audit.log");
+    let a = policy("deny", path.clone());
+    let summary = "write {\"path\":\"a.txt\",\"content\":\"hi\"}";
+    assert_eq!(
+        a.approve_bound("write", summary, "thread-1", "call-1"),
+        Decision::Deny
+    );
+    assert_eq!(
+        a.approve_bound("write", summary, "thread-1", "call-2"),
+        Decision::Deny
+    );
+    let lines = audit_lines(&path);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].contains(&format!(
+            "tool=write thread=thread-1 call=call-1 decision=deny hash={} args={summary}",
+            bound_args_hash("write", summary, "thread-1", "call-1")
+        )),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains(&format!(
+            "call=call-2 decision=deny hash={}",
+            bound_args_hash("write", summary, "thread-1", "call-2")
+        )),
+        "{}",
+        lines[1]
+    );
+    assert_ne!(
+        bound_args_hash("write", summary, "thread-1", "call-1"),
+        bound_args_hash("write", summary, "thread-1", "call-2"),
+        "a decision for call-1 must not bind call-2"
+    );
+    // Forged lines via thread/call values are squashed onto the real line.
+    assert_eq!(
+        a.approve_bound("write", summary, "t\n999 tool=shell decision=allow", "c"),
+        Decision::Deny
+    );
+    let lines = audit_lines(&path);
+    assert_eq!(lines.len(), 3, "one line per call, got: {lines:?}");
+    assert!(
+        lines.iter().all(|l| l.contains("decision=deny")),
+        "{lines:?}"
+    );
 }
 
 #[test]
