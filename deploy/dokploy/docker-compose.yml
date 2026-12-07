@@ -1,0 +1,59 @@
+# Ember P3 — Dokploy staging service (register as its OWN Dokploy project;
+# never a beside-Dokploy compose marked done). See docs/P3.md for the full
+# registration, DNS, backup, readback, and rollback procedure.
+#
+# Deployment model (same proven pattern as HyperTech RUNE on this VPS):
+# the image is built from the reviewed commit, tagged with the full git
+# SHA, and pinned here via EMBER_IMAGE. Pushes alone never change the
+# running service; shipping = bump the pin + redeploy in Dokploy.
+#
+# Required operator-set environment (Dokploy project env, never in git):
+#   EMBER_IMAGE                 e.g. ember-staging:<full-40-char-git-sha>
+#   EMBER_REVISION              the same full git SHA (health readback)
+#   EMBER_INGRESS_TOKEN         >= 16 chars, generated per deployment
+#   EMBER_TELEGRAM_WEBHOOK_SECRET  optional; fresh secret, NOT a bot token
+#
+# The public hostname is NOT set here: register it in Dokploy Domains
+# (host -> this service, port 8080, HTTPS) after the operator creates the
+# Cloudflare DNS record documented in docs/P3.md.
+
+services:
+  ember-staging:
+    image: ${EMBER_IMAGE:?EMBER_IMAGE must be pinned to ember-staging:<full-git-sha>}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      EMBER_INGRESS_TENANT: staging
+      EMBER_DATA_DIR: /data
+      EMBER_INGRESS_ADDR: 0.0.0.0:8080
+      EMBER_REVISION: ${EMBER_REVISION:-unknown}
+      # Secrets are injected by Dokploy from the project environment:
+      EMBER_INGRESS_TOKEN: ${EMBER_INGRESS_TOKEN:?EMBER_INGRESS_TOKEN is required}
+      EMBER_TELEGRAM_WEBHOOK_SECRET: ${EMBER_TELEGRAM_WEBHOOK_SECRET:-}
+    volumes:
+      - ember-data:/data
+    # No host ports published. Traefik (via Dokploy Domains) is the only
+    # ingress; the container listens on 8080 inside the Dokploy network.
+    expose:
+      - "8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "ember-ingress", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+volumes:
+  ember-data:

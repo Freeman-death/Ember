@@ -1,6 +1,8 @@
 pub mod agent;
 pub mod approver;
+pub mod backup;
 pub mod config;
+pub mod ingress;
 pub mod picker;
 pub mod provider;
 pub mod skills;

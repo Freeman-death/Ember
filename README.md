@@ -12,9 +12,11 @@ Hermes-style `/model` picker.
 > Status: P0 complete and shipped as v0.1.0. P1 (personal agent:
 > budgeted loops, isolated subagents, scoped memory, skill import,
 > hardened approvals) merged via PR #1; see [docs/P1.md](docs/P1.md).
-> P2 (app/service workflows, bounded rework, staging pilot) is
-> implemented on branch `p2-app-service-workflows`; see
-> [docs/P2.md](docs/P2.md). The CLI,
+> P2 (app/service workflows, bounded rework, staging pilot) merged
+> via PR #2; see [docs/P2.md](docs/P2.md).
+> P3 (Dokploy staging service: authenticated ingress, replay-safe
+> callbacks, backup/restore) is implemented on branch
+> `p3-vps-service`; see [docs/P3.md](docs/P3.md). The CLI,
 > providers, tools, and restart/resume machinery are implemented; see
 > "Verified behaviour" below for what has actually been exercised end
 > to end, and "Known limitations" for what has not.
@@ -210,6 +212,7 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_USER_SKILLS_DIR` | User skills dir for slice-6 discovery (default `~/.hermes/skills`, read-only) |
 | `EMBER_CHILD_MAX_ROUNDS` / `EMBER_CHILD_MAX_TOKENS` / `EMBER_CHILD_MAX_TOOL_CALLS` / `EMBER_CHILD_TIMEOUT_SECS` | Per-worker budgets (defaults 20 / 200000 / 40 / 600; supervisor stops over-budget workers) |
 | `EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS` | P2 bounded-rework cap (default 3; exceeding it escalates the run to the operator) |
+| `EMBER_INGRESS_TOKEN` / `EMBER_INGRESS_TENANT` / `EMBER_INGRESS_DB` / `EMBER_INGRESS_ADDR` | P3 `ember-ingress` service: bearer token (required, ≥16 chars), tenant (default `staging`), ledger DB path, listen address — see [docs/P3.md](docs/P3.md) |
 
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.
