@@ -1,5 +1,5 @@
 # Ember — multi-stage build
-# Stages: base -> test | build (native) | build-x86_64 (cross) -> runtime (last, default)
+# Stages: base -> test | build (native) | build-x86_64 (cross) -> service (P3 ingress) | runtime (last, default)
 
 FROM rust:1-slim AS base
 
@@ -41,6 +41,28 @@ RUN apt-get update \
 
 RUN CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
     cargo build --release --locked --target x86_64-unknown-linux-gnu
+
+
+FROM debian:bookworm-slim AS service
+
+# P3 staging service: authenticated ingress only (no agent loop, no TTY).
+# Runs non-root; state lives in the /data volume mounted by Dokploy.
+RUN groupadd --system --gid 10001 ember \
+    && useradd --system --uid 10001 --gid ember --home-dir /data ember \
+    && mkdir -p /data \
+    && chown ember:ember /data
+
+COPY --from=build /app/target/release/ember-ingress /usr/local/bin/ember-ingress
+
+ENV EMBER_DATA_DIR=/data \
+    EMBER_INGRESS_ADDR=0.0.0.0:8080
+
+USER ember
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+    CMD ["ember-ingress", "--healthcheck"]
+
+ENTRYPOINT ["/usr/local/bin/ember-ingress"]
 
 
 FROM debian:bookworm-slim AS runtime
