@@ -9,10 +9,10 @@ personal agent needs around it: a durable SQLite conversation/state store, a
 job ledger for genuinely asynchronous work, tool approvals, and a CLI with a
 Hermes-style `/model` picker.
 
-> Status: P0 in progress. The CLI, providers, tools, and restart/resume
-> machinery are implemented; see "Verified behaviour" below for what has
-> actually been exercised end to end, and "Known limitations" for what has
-> not.
+> Status: P0 complete (v0.1.0 released); pipeline fixes landing. The CLI,
+> providers, tools, and restart/resume machinery are implemented; see
+> "Verified behaviour" below for what has actually been exercised end
+> to end, and "Known limitations" for what has not.
 
 ## Quick start
 
@@ -149,14 +149,18 @@ CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 ## Development pipeline
 
 No GitHub Actions — the pipeline runs locally with Docker:
-DESIGN (bump the version in `Cargo.toml`, tag `vVERSION`, push) →
+DESIGN (bump the version in `Cargo.toml`, commit, push the branch) →
 LOCAL BUILD/TEST (`./scripts/ci.sh` runs `docker build --target test`
 on `rust:1-slim`: fmt, clippy, and the full test suite including the P0
-restart test) → SHIP LOCALLY (`./scripts/release.sh vVERSION`: Docker
+restart test) → tag `vVERSION` and push it only after that gate is
+green → SHIP LOCALLY (`./scripts/release.sh vVERSION`: Docker
 cross-builds Linux x86_64, host cargo builds macOS arm64 — Docker cannot
-emit macOS binaries — tarballs + SHA-256 checksums land in `dist/`, and
-`gh release` publishes them from this machine). See
+emit macOS binaries — tarballs containing `ember`, `README.md`, and
+`LICENSE` at the archive root, plus SHA-256 checksums, land in `dist/`,
+and `gh release` publishes them from this machine; `--dry-run` builds,
+packages, and checksum-verifies locally and skips publishing). See
 [docs/PIPELINE.md](docs/PIPELINE.md) for prerequisites, `--dry-run`,
-failure semantics, installing from a tarball, and limitations.
+failure semantics, installing from a tarball, and limitations (including
+the Linux binary's glibc 2.36 floor).
 
 License: Apache-2.0 (matching upstream Infinity).

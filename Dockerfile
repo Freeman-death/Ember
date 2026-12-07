@@ -1,7 +1,7 @@
 # Ember — multi-stage build
 # Stages: base -> test | build (native) | build-x86_64 (cross) -> runtime (last, default)
 
-FROM rust:1-slim AS base
+FROM rust:1-slim-bookworm AS base
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config \
