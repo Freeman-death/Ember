@@ -471,7 +471,19 @@ fn cross_mode_isolation_databases_and_settings() {
     drop(personal_db);
 
     let sec_tables = table_names(&security_db_path);
-    assert_eq!(sec_tables, vec!["scope_refusals", "sec_metadata"]);
+    // P6 M1 (schema v2, additive): security runs/provenance + catalog
+    // diagnostics join the P5 tables. The isolation invariant below —
+    // no personal table may appear — is unchanged.
+    assert_eq!(
+        sec_tables,
+        vec![
+            "catalog_diagnostics",
+            "run_skill_provenance",
+            "scope_refusals",
+            "sec_metadata",
+            "security_runs"
+        ]
+    );
     for personal_table in &personal_tables_before {
         assert!(
             !sec_tables.contains(personal_table),
