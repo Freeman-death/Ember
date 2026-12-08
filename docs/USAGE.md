@@ -42,13 +42,21 @@ From inspection of `src/provider/openrouter.rs` / `src/provider/mod.rs`
   and `usage.cost` (falling back to `usage.total_cost`). Any field the
   provider does not report stays absent → stored NULL.
 - The upstream `Usage`/`FinalResponse` types (infinity-provider-protocol
-  0.2.0) have no slots for cache-write/reasoning/cost, so the OpenRouter
-  stream pushes those three fields into a provider-held
-  `UsageExtraSink` before yielding `Final`; `CountingProvider` drains
-  the oldest entry for the call's model and queues the combined row.
-  Limitation: concurrent calls to the same model may cross-pair those
-  three extra fields (global sums stay exact; the main token fields
-  always travel on the per-call `Usage`).
+  0.2.0) have no slots for cache-write/reasoning/cost and only
+  non-optional token fields, so the OpenRouter stream pushes the full
+  parsed record (every field `Option`) into a provider-held
+  `UsageExtraSink` before yielding `Final`; `CountingProvider` drains the
+  entry for the call's model and queues the combined row. A matched sink
+  entry is authoritative for ALL token fields — fields the provider did
+  not report stay `None` → SQL NULL (the upstream `Usage` zeros are
+  placeholders only). Only when no entry matches (provider reported usage
+  solely via upstream `Usage`) are those values used. The sink is bounded
+  (64 entries) and checkpointed per call: `CountingProvider` snapshots the
+  push sequence at call start and only entries pushed during that call may
+  pair with it; undrained leftovers from earlier calls are purged, never
+  stolen by a later same-model call. Limitation: truly concurrent calls
+  to the same model may still cross-pair fresh extras (global sums stay
+  exact).
 - If a stream never sends a usable `usage` object, the message is
   stored with **no** usage row (verified by fixture test).
 
@@ -112,20 +120,26 @@ Same-transaction mechanics (decision recorded per spec): at
 (upstream buffers the turn and appends it afterwards via
 `append_messages`), so the usage row's `ord` does not exist yet.
 `CountingProvider` therefore queues the captured usage in an in-memory
-per-thread FIFO on `Db` (`queue_pending_usage`); `append_messages`
-drains it and `INSERT OR IGNORE`s the `message_usage` row inside the
-**same transaction** as the assistant/tool_call message insert — a
-usage-write failure can never lose the message, and a rollback rolls
-back both. Queueing cannot fail the stream. A completion that appends
-no message leaves its entry queued for the next assistant row (totals
-unaffected); a process exit in that window loses the entry together
-with the unflushed message.
+per-thread FIFO on `Db` (`queue_pending_usage`, bounded at 64 entries per
+thread — overflow drops the oldest with a warning); `append_messages`
+peeks at the FIFO head (it does not pop) and `INSERT OR IGNORE`s the
+`message_usage` row inside the **same transaction** as the
+assistant/tool_call message insert. Entries are consumed from the queue
+only after that transaction commits, so a failed append leaves them
+queued and a retry pairs the same entries with the same messages. A
+non-conflict usage-insert error is logged and skipped — the message
+still commits (usage is best-effort accounting; messages are the record)
+— and that entry is dropped so later pairings stay aligned. Queueing
+cannot fail the stream. A completion that appends no message leaves its
+entry queued for the next assistant row (totals unaffected); a process
+exit in that window loses the entry together with the unflushed message.
 
 ## Hostwatch pusher (`scripts/hostwatch_push.py`)
 
 - `tokens{input,output,cache_read,cache_write,reasoning}` ← global sums.
 - `models[]` ← per-model sums (`sessions` = distinct threads per model,
-  `api_calls` = usage rows, `cost` when reported).
+  `api_calls` = usage rows, `cost` when reported). NULL-model rows are
+  grouped under `''` so per-model sums reconcile with the globals.
 - `api_calls` ← count of `message_usage` rows (exact). Transition rule:
   while the table is empty/absent, keep the message-kind proxy
   (`assistant` + `tool_call`); once rows exist, report rows only.
@@ -141,7 +155,7 @@ with the unflushed message.
 | T-U2 | Provider response without usage → message stored, no usage row, aggregates unaffected | Rust test |
 | T-U3 | Pre-feature DB fixture opens; old rows intact; aggregates count only new rows | Rust migration test |
 | T-U4 | Per-thread / per-model / per-day aggregates exact on fixture data | Rust tests |
-| T-U5 | Streaming final-chunk usage captured; absent-usage stream stores message only | Rust test with chunked fixture |
+| T-U5 | Streaming final-chunk usage captured; absent-usage stream stores message only | Rust tests over a loopback chunked-HTTP SSE server (real reqwest response path, payloads split mid-line), incl. end-to-end persisted row |
 | T-U6 | Pusher `collect()` against fixture DB shows non-zero tokens + models populated, `api_calls` = usage rows | Recorded python run on the build card |
 
 Gate: `./scripts/ci.sh` PASS (Docker fmt + clippy + tests). No live
