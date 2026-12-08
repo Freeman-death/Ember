@@ -85,6 +85,19 @@ fn main() -> ExitCode {
                 eprintln!("usage: ember-ingress {flag} <src> <dst>");
                 return ExitCode::from(2);
             };
+            // Reciprocal mode-separation guard (same as serve path):
+            // backup/restore operands must never touch security-mode
+            // state, as source or destination.
+            let sec_cfg = ember::security::SecurityConfig::resolve();
+            for operand in [src, dst] {
+                if let Err(e) = ember::security::assert_path_outside_security_roots(
+                    Path::new(operand),
+                    &sec_cfg,
+                ) {
+                    eprintln!("ember-ingress: {e} code={}", e.code());
+                    return ExitCode::from(1);
+                }
+            }
             let result = if flag == "--backup" {
                 backup_db(Path::new(src), Path::new(dst))
             } else {
