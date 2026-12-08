@@ -17,7 +17,7 @@ use infinity_agent_core::traits::{ConversationStore, SpawnContext, StateStore};
 use infinity_agent_core::ThreadId;
 use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, UserContent};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,10 +41,71 @@ fn err(e: impl std::fmt::Display) -> SqliteStoreError {
     SqliteStoreError(e.to_string())
 }
 
+/// One provider-reported usage measurement set for a single completion
+/// call. Every measurement is `Option`: `None` means the provider did not
+/// report that field (stored as SQL NULL) — values are never estimated or
+/// invented. `cost_usd` is stored only when the provider reports it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewMessageUsage {
+    pub model: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    /// Epoch seconds at persist time (messages carry no timestamps).
+    pub created_at: f64,
+}
+
+/// Aggregated usage sums. Token sums treat NULL (unreported) as 0; `cost_usd`
+/// stays `None` when no row reported a cost.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageTotals {
+    pub api_calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelUsage {
+    pub model: String,
+    pub api_calls: i64,
+    pub sessions: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DayUsage {
+    /// Epoch-day bucket: created_at / 86400 (matches the Hostwatch pusher).
+    pub day: i64,
+    pub api_calls: i64,
+    pub sessions: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     pub path: std::path::PathBuf,
+    /// Provider usage captured at `StreamChunk::Final`, keyed by thread,
+    /// waiting for the assistant message insert that owns its `ord`.
+    /// Drained FIFO by `append_messages` into the message transaction.
+    pending_usage: Arc<Mutex<HashMap<String, VecDeque<NewMessageUsage>>>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +266,21 @@ CREATE TABLE IF NOT EXISTS messages (
     message_json TEXT NOT NULL,
     PRIMARY KEY (thread_id, ord)
 );
+CREATE TABLE IF NOT EXISTS message_usage (
+    thread_id TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    cost_usd REAL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (thread_id, ord)
+);
+CREATE INDEX IF NOT EXISTS idx_message_usage_model ON message_usage (model, created_at);
+CREATE INDEX IF NOT EXISTS idx_message_usage_created ON message_usage (created_at);
 CREATE TABLE IF NOT EXISTS compactions (
     thread_id TEXT NOT NULL,
     ord INTEGER NOT NULL,
@@ -486,6 +562,7 @@ impl Db {
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
+            pending_usage: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -797,6 +874,179 @@ impl Db {
         )
         .map_err(err)?;
         Ok(())
+    }
+
+    /// Persist one provider-reported usage row for the message at
+    /// `(thread_id, ord)`. Called by `append_messages` (same transaction
+    /// as the message insert) and directly by tests/callers that already
+    /// know the `ord`.
+    pub fn record_usage(
+        &self,
+        thread_id: &str,
+        ord: i64,
+        usage: &NewMessageUsage,
+    ) -> Result<(), SqliteStoreError> {
+        fn tok(v: Option<u64>) -> Option<i64> {
+            v.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                thread_id,
+                ord,
+                usage.model,
+                tok(usage.input_tokens),
+                tok(usage.output_tokens),
+                tok(usage.cache_read_tokens),
+                tok(usage.cache_write_tokens),
+                tok(usage.reasoning_tokens),
+                usage.cost_usd,
+                usage.created_at,
+            ],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    /// Queue usage captured at `StreamChunk::Final` for `thread_id`. The
+    /// assistant message (and its `ord`) does not exist yet at that point;
+    /// `append_messages` drains this FIFO inside the message transaction.
+    /// Best-effort by construction (in-memory); a process exit before the
+    /// flush loses the pending entry together with the unflushed message.
+    pub fn queue_pending_usage(&self, thread_id: &str, usage: NewMessageUsage) {
+        if let Ok(mut guard) = self.pending_usage.lock() {
+            guard
+                .entry(thread_id.to_string())
+                .or_default()
+                .push_back(usage);
+        }
+    }
+
+    fn pop_pending_usage(&self, thread_id: &str, max: usize) -> VecDeque<NewMessageUsage> {
+        let mut out = VecDeque::new();
+        if max == 0 {
+            return out;
+        }
+        if let Ok(mut guard) = self.pending_usage.lock() {
+            if let Some(queue) = guard.get_mut(thread_id) {
+                for _ in 0..max {
+                    match queue.pop_front() {
+                        Some(u) => out.push_back(u),
+                        None => break,
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn usage_totals_where(
+        &self,
+        where_sql: &str,
+        thread_id: Option<&str>,
+    ) -> Result<UsageTotals, SqliteStoreError> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), SUM(cost_usd) FROM message_usage {where_sql}"
+        );
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<f64>>(6)?,
+            ))
+        };
+        let row = match thread_id {
+            Some(tid) => conn.query_row(&sql, params![tid], map_row),
+            None => conn.query_row(&sql, [], map_row),
+        }
+        .map_err(err)?;
+        Ok(UsageTotals {
+            api_calls: row.0,
+            input_tokens: row.1,
+            output_tokens: row.2,
+            cache_read_tokens: row.3,
+            cache_write_tokens: row.4,
+            reasoning_tokens: row.5,
+            cost_usd: row.6,
+        })
+    }
+
+    /// Global usage sums over all recorded calls. Historical messages
+    /// recorded before usage persistence have no rows and contribute 0.
+    pub fn usage_totals(&self) -> Result<UsageTotals, SqliteStoreError> {
+        self.usage_totals_where("", None)
+    }
+
+    /// Usage sums for one thread.
+    pub fn usage_for_thread(&self, thread_id: &str) -> Result<UsageTotals, SqliteStoreError> {
+        self.usage_totals_where("WHERE thread_id=?1", Some(thread_id))
+    }
+
+    /// Per-model usage sums (all calls), busiest first.
+    pub fn usage_by_model(&self) -> Result<Vec<ModelUsage>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT COALESCE(model,''), COUNT(*), COUNT(DISTINCT thread_id), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), SUM(cost_usd) FROM message_usage GROUP BY model ORDER BY COALESCE(SUM(input_tokens),0)+COALESCE(SUM(output_tokens),0) DESC, model ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ModelUsage {
+                    model: r.get(0)?,
+                    api_calls: r.get(1)?,
+                    sessions: r.get(2)?,
+                    input_tokens: r.get(3)?,
+                    output_tokens: r.get(4)?,
+                    cache_read_tokens: r.get(5)?,
+                    cache_write_tokens: r.get(6)?,
+                    reasoning_tokens: r.get(7)?,
+                    cost_usd: r.get(8)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    /// Per-day usage buckets (epoch day) for calls at or after `since`
+    /// (epoch seconds).
+    pub fn usage_by_day(&self, since: f64) -> Result<Vec<DayUsage>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT CAST(created_at/86400.0 AS INTEGER), COUNT(*), COUNT(DISTINCT thread_id), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), SUM(cost_usd) FROM message_usage WHERE created_at>=?1 GROUP BY 1 ORDER BY 1 ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![since], |r| {
+                Ok(DayUsage {
+                    day: r.get(0)?,
+                    api_calls: r.get(1)?,
+                    sessions: r.get(2)?,
+                    input_tokens: r.get(3)?,
+                    output_tokens: r.get(4)?,
+                    cache_read_tokens: r.get(5)?,
+                    cache_write_tokens: r.get(6)?,
+                    reasoning_tokens: r.get(7)?,
+                    cost_usd: r.get(8)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
     }
 
     pub fn open_children_of_root(
@@ -1126,6 +1376,7 @@ impl Db {
         }
         for sql in [
             "DELETE FROM messages WHERE thread_id=?1",
+            "DELETE FROM message_usage WHERE thread_id=?1",
             "DELETE FROM processed_ids WHERE thread_id=?1",
             "DELETE FROM compactions WHERE thread_id=?1",
             "DELETE FROM subscriptions WHERE thread_id=?1",
@@ -1765,6 +2016,24 @@ impl ConversationStore for SqliteConversationStore {
         session_id: &ThreadId<str>,
         messages: Vec<(InfinityMessage, String)>,
     ) -> Result<(), Self::Error> {
+        // Drain pending provider usage for this thread up to the number
+        // of assistant/tool-call rows in this batch (providers queue usage
+        // at Final-chunk time, before the message and its ord exist).
+        let assistant_count = messages
+            .iter()
+            .filter(|(m, _)| {
+                matches!(
+                    m,
+                    InfinityMessage::Assistant { .. } | InfinityMessage::ToolCall { .. }
+                )
+            })
+            .count();
+        let mut pending = self
+            .db
+            .pop_pending_usage(session_id.as_str(), assistant_count);
+        fn tok(v: Option<u64>) -> Option<i64> {
+            v.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+        }
         let mut conn = self.db.lock()?;
         let tx = conn.transaction().map_err(err)?;
         let start: i64 = tx
@@ -1782,6 +2051,34 @@ impl ConversationStore for SqliteConversationStore {
                 params![session_id.as_str(), next, dedup_id, json],
             )
             .map_err(err)?;
+            // Persist queued provider usage for this assistant/tool-call
+            // message in the SAME transaction. INSERT OR IGNORE: a usage
+            // conflict must never lose the message. User/tool-result rows
+            // never consume usage; unconsumed pending entries (completions
+            // that appended no message) stay queued for the next row.
+            if matches!(
+                msg,
+                InfinityMessage::Assistant { .. } | InfinityMessage::ToolCall { .. }
+            ) {
+                if let Some(u) = pending.pop_front() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                        params![
+                            session_id.as_str(),
+                            next,
+                            u.model,
+                            tok(u.input_tokens),
+                            tok(u.output_tokens),
+                            tok(u.cache_read_tokens),
+                            tok(u.cache_write_tokens),
+                            tok(u.reasoning_tokens),
+                            u.cost_usd,
+                            u.created_at,
+                        ],
+                    )
+                    .map_err(err)?;
+                }
+            }
         }
         tx.commit().map_err(err)?;
         Ok(())
@@ -2477,5 +2774,194 @@ mod tests {
             .expect("scope")
             .expect("scope row");
         assert_eq!(scope.role, "compaction");
+    }
+
+    fn usage_row(
+        model: &str,
+        input: u64,
+        output: u64,
+        cached: u64,
+        reasoning: Option<u64>,
+        cost: Option<f64>,
+        created_at: f64,
+    ) -> NewMessageUsage {
+        NewMessageUsage {
+            model: model.into(),
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cache_read_tokens: Some(cached),
+            cache_write_tokens: None,
+            reasoning_tokens: reasoning,
+            cost_usd: cost,
+            created_at,
+        }
+    }
+
+    #[test]
+    fn usage_aggregates_per_thread_model_and_day() {
+        let (_dir, db) = open_test_db();
+        let day1 = 86400.0 * 20_000.0 + 3600.0;
+        let day2 = day1 + 86400.0;
+        db.record_usage(
+            "thread-a",
+            0,
+            &usage_row("m/1", 100, 40, 10, Some(7), Some(0.5), day1),
+        )
+        .expect("row1");
+        db.record_usage(
+            "thread-a",
+            1,
+            &usage_row("m/1", 200, 60, 20, None, None, day1),
+        )
+        .expect("row2");
+        db.record_usage(
+            "thread-b",
+            0,
+            &usage_row("m/2", 50, 25, 0, Some(3), Some(0.25), day2),
+        )
+        .expect("row3");
+
+        let total = db.usage_totals().expect("totals");
+        assert_eq!(total.api_calls, 3);
+        assert_eq!(total.input_tokens, 350);
+        assert_eq!(total.output_tokens, 125);
+        assert_eq!(total.cache_read_tokens, 30);
+        assert_eq!(total.reasoning_tokens, 10);
+        assert_eq!(total.cost_usd, Some(0.75));
+
+        let a = db.usage_for_thread("thread-a").expect("thread a");
+        assert_eq!(a.api_calls, 2);
+        assert_eq!(a.input_tokens, 300);
+        assert_eq!(a.cost_usd, Some(0.5));
+        let none = db.usage_for_thread("thread-unknown").expect("unknown");
+        assert_eq!(none.api_calls, 0);
+        assert_eq!(none.cost_usd, None);
+
+        let by_model = db.usage_by_model().expect("by model");
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[0].model, "m/1");
+        assert_eq!(by_model[0].api_calls, 2);
+        assert_eq!(by_model[0].sessions, 1);
+        assert_eq!(by_model[0].input_tokens, 300);
+        assert_eq!(by_model[0].cache_read_tokens, 30);
+        assert_eq!(by_model[0].reasoning_tokens, 7);
+        assert_eq!(by_model[1].model, "m/2");
+        assert_eq!(by_model[1].sessions, 1);
+        assert_eq!(by_model[1].cost_usd, Some(0.25));
+
+        let days = db.usage_by_day(day1).expect("by day");
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0].day, (day1 / 86400.0) as i64);
+        assert_eq!(days[0].api_calls, 2);
+        assert_eq!(days[0].input_tokens, 300);
+        assert_eq!(days[0].sessions, 1);
+        assert_eq!(days[1].day, (day1 / 86400.0) as i64 + 1);
+        assert_eq!(days[1].input_tokens, 50);
+        assert_eq!(days[1].sessions, 1);
+    }
+
+    #[tokio::test]
+    async fn prechange_db_opens_with_rows_intact_and_zero_usage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("old.db");
+        {
+            let conn = Connection::open(&path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE threads (
+                    thread_id TEXT PRIMARY KEY,
+                    parent_thread_id TEXT,
+                    root_thread_id TEXT NOT NULL,
+                    spawn_message_order INTEGER,
+                    spawn_tool_call_id TEXT,
+                    closed INTEGER NOT NULL DEFAULT 0,
+                    is_subscription INTEGER NOT NULL DEFAULT 0,
+                    is_compaction INTEGER NOT NULL DEFAULT 0,
+                    fresh_context INTEGER NOT NULL DEFAULT 0,
+                    deleted_at INTEGER,
+                    spawn_memory_seq INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE messages (
+                    thread_id TEXT NOT NULL,
+                    ord INTEGER NOT NULL,
+                    dedup_id TEXT NOT NULL,
+                    message_json TEXT NOT NULL,
+                    PRIMARY KEY (thread_id, ord)
+                );",
+            )
+            .expect("old schema");
+            conn.execute(
+                "INSERT INTO threads (thread_id, root_thread_id) VALUES ('legacy', 'legacy')",
+                [],
+            )
+            .expect("old thread");
+            let msg = InfinityMessage::from_message(infinity_provider_protocol::Message::user(
+                "legacy hello",
+            ));
+            let json = serde_json::to_string(&msg).expect("json");
+            conn.execute(
+                "INSERT INTO messages (thread_id, ord, dedup_id, message_json) VALUES ('legacy',0,'d0',?1)",
+                params![json],
+            )
+            .expect("old message");
+        }
+        let db = Db::open(&path).expect("migrated open");
+        let conv = SqliteConversationStore::new(db.clone());
+        let tid = ThreadId::from("legacy".to_string());
+        let hist = conv
+            .load_history_up_to(&tid, None, None)
+            .await
+            .expect("load legacy");
+        assert_eq!(hist.len(), 1);
+        let totals = db.usage_totals().expect("totals");
+        assert_eq!(totals.api_calls, 0);
+        assert_eq!(totals.input_tokens, 0);
+        assert!(db.usage_by_model().expect("by model").is_empty());
+    }
+
+    #[tokio::test]
+    async fn append_persists_queued_usage_with_assistant_only() {
+        use infinity_provider_protocol::message::{AssistantContent, Text};
+        let (_dir, db) = open_test_db();
+        let conv = SqliteConversationStore::new(db.clone());
+        let tid = ThreadId::from("thread-link".to_string());
+        conv.ensure_root_thread(&tid).await.expect("ensure");
+        db.queue_pending_usage(
+            "thread-link",
+            usage_row("m/1", 10, 5, 2, Some(1), None, now_unix() as f64),
+        );
+        let user = InfinityMessage::from_message(infinity_provider_protocol::Message::user("hi"));
+        conv.append_messages(&tid, vec![(user, "d-user".into())])
+            .await
+            .expect("append user");
+        assert_eq!(
+            db.usage_totals().expect("totals").api_calls,
+            0,
+            "user rows never consume usage"
+        );
+        let assistant = InfinityMessage::Assistant {
+            content: AssistantContent::Text(Text {
+                text: "reply".into(),
+            }),
+        };
+        conv.append_messages(&tid, vec![(assistant, "d-asst".into())])
+            .await
+            .expect("append assistant");
+        let totals = db.usage_totals().expect("totals");
+        assert_eq!(totals.api_calls, 1);
+        assert_eq!(totals.input_tokens, 10);
+        assert_eq!(totals.reasoning_tokens, 1);
+        let conn = db.conn.lock().expect("lock");
+        let ord: i64 = conn
+            .query_row(
+                "SELECT ord FROM message_usage WHERE thread_id='thread-link'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("ord row");
+        assert_eq!(ord, 1);
+        drop(conn);
+
+        assert!(db.purge_thread_scope("thread-link").expect("purge"));
+        assert_eq!(db.usage_totals().expect("totals").api_calls, 0);
     }
 }

@@ -631,11 +631,9 @@ pub fn build_registry(
 ) -> (Arc<ProviderRegistry>, Option<Arc<ScriptedProvider>>) {
     let mut registry = ProviderRegistry::new();
     let api_key = crate::config::resolve_openrouter_key();
-    registry.register(
-        OPENROUTER_PROVIDER_ID,
-        "OpenRouter",
-        Arc::new(OpenRouterProvider::new(api_key)),
-    );
+    let openrouter = Arc::new(OpenRouterProvider::new(api_key));
+    registry.register_usage_sink(OPENROUTER_PROVIDER_ID, openrouter.usage_sink());
+    registry.register(OPENROUTER_PROVIDER_ID, "OpenRouter", openrouter);
     let mut scripted = None;
     if config.fake_model {
         let provider = Arc::new(ScriptedProvider::default());
