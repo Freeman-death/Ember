@@ -1088,3 +1088,176 @@ fn personal_version_smoke_unchanged() {
         "--version must not touch security state"
     );
 }
+
+/// Round-2 residual (canonicalizer re-entry): a missing component followed
+/// by `..` and a symlink back into the other mode's tree must still resolve
+/// physically and refuse, creating nothing — in both directions.
+#[cfg(unix)]
+#[test]
+fn missing_component_dotdot_reentry_refused_no_create() {
+    let td = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(td.path()).unwrap();
+    let home = base.join("home");
+    let personal = home.join(".ember");
+    std::fs::create_dir_all(&personal).unwrap();
+    let link_p = home.join("linkP");
+    std::os::unix::fs::symlink(&personal, &link_p).unwrap();
+    // Security side: $H/missing/../linkP/sec is physically $P/sec.
+    let sec_spelling = home.join("missing/../linkP/sec");
+    let (ok, _s, stderr) = run_binary_env(
+        &home,
+        &home,
+        &["security", "status"],
+        &[
+            ("EMBER_DATA_DIR", personal.to_str().unwrap()),
+            ("EMBER_SECURITY_DATA_DIR", sec_spelling.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "re-entry security root must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert!(!personal.join("sec").exists());
+    assert!(!home.join("missing").exists());
+    // Personal side: EMBER_DB=$H/missingW/../linkS/security.db is
+    // physically inside the security root (round-1 B2 repro, new spelling).
+    let sec = home.join(".ember-security");
+    std::fs::create_dir_all(&sec).unwrap();
+    let link_s = home.join("linkS");
+    std::os::unix::fs::symlink(&sec, &link_s).unwrap();
+    let db_spelling = home.join("missingW/../linkS/security.db");
+    let (ok, _s, stderr) = run_binary_env(
+        &home,
+        &home,
+        &["--doctor"],
+        &[
+            ("EMBER_DATA_DIR", personal.to_str().unwrap()),
+            ("EMBER_DB", db_spelling.to_str().unwrap()),
+            ("EMBER_SECURITY_DATA_DIR", sec.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "re-entry personal DB into security root must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert!(!sec.join("security.db").exists());
+    assert!(!home.join("missingW").exists());
+}
+
+#[test]
+fn job_worker_into_security_root_refused_no_create() {
+    let td = tempfile::tempdir().unwrap();
+    let home = td.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let personal = home.join(".ember");
+    std::fs::create_dir_all(&personal).unwrap();
+    let sec = home.join(".ember-security");
+    let sec_db = sec.join("security.db");
+    let (ok, _s, stderr) = run_binary_env(
+        &home,
+        &home,
+        &[
+            "__job-worker",
+            "--db",
+            sec_db.to_str().unwrap(),
+            "--thread-id",
+            "t1",
+            "--job-id",
+            "j1",
+        ],
+        &[
+            ("EMBER_DATA_DIR", personal.to_str().unwrap()),
+            ("EMBER_SECURITY_DATA_DIR", sec.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "job-worker into security DB must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert!(!sec.exists(), "__job-worker must not create security root");
+}
+
+fn run_ingress(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> (bool, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ember-ingress"));
+    cmd.args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env_remove("EMBER_DATA_DIR")
+        .env_remove("EMBER_DB")
+        .env_remove("EMBER_SECURITY_DATA_DIR")
+        .env_remove("EMBER_SECURITY_DB")
+        .env_remove("EMBER_INGRESS_DB")
+        .env_remove("EMBER_INGRESS_TOKEN");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn ingress_serve_and_backup_restore_refuse_security_paths() {
+    let td = tempfile::tempdir().unwrap();
+    let home = td.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let personal = home.join(".ember");
+    std::fs::create_dir_all(&personal).unwrap();
+    let sec = home.join(".ember-security");
+    // Serve path: ledger DB inside the security root refuses pre-open.
+    let (ok, _s, stderr) = run_ingress(
+        &home,
+        &[],
+        &[
+            ("EMBER_INGRESS_TOKEN", "0123456789abcdef"),
+            ("EMBER_INGRESS_DB", sec.join("ingress.db").to_str().unwrap()),
+            ("EMBER_DATA_DIR", personal.to_str().unwrap()),
+            ("EMBER_SECURITY_DATA_DIR", sec.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "ingress serve into security root must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert!(!sec.join("ingress.db").exists());
+    // Backup/restore operands inside the security root refuse pre-op.
+    let seed = personal.join("seed.db");
+    std::fs::write(&seed, b"PERSONAL-SEED").unwrap();
+    let dst = sec.join("security.db");
+    let (ok, _s, stderr) = run_ingress(
+        &home,
+        &["--restore", seed.to_str().unwrap(), dst.to_str().unwrap()],
+        &[
+            ("EMBER_DATA_DIR", personal.to_str().unwrap()),
+            ("EMBER_SECURITY_DATA_DIR", sec.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "ingress --restore into security root must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert!(!dst.exists());
+    let copy = personal.join("copy.db");
+    let (ok, _s, stderr) = run_ingress(
+        &home,
+        &["--backup", dst.to_str().unwrap(), copy.to_str().unwrap()],
+        &[
+            ("EMBER_DATA_DIR", personal.to_str().unwrap()),
+            ("EMBER_SECURITY_DATA_DIR", sec.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "ingress --backup from security root must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert!(!copy.exists());
+}

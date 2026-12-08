@@ -975,7 +975,12 @@ fn run_security_cli(args: &[String]) -> i32 {
             // test/diagnostic override only — never a silent production
             // clock — so it requires an explicit env opt-in, is labeled in
             // every output, and never pollutes the audit row timestamp.
-            if now_opt.is_some() && !env_flag("EMBER_SECURITY_ALLOW_FIXED_CLOCK") {
+            if now_opt.is_some()
+                && std::env::var("EMBER_SECURITY_ALLOW_FIXED_CLOCK")
+                    .ok()
+                    .as_deref()
+                    != Some("1")
+            {
                 eprintln!(
                     "security: --now is a test-only FixedClock override; set EMBER_SECURITY_ALLOW_FIXED_CLOCK=1 to enable it"
                 );
@@ -1005,12 +1010,14 @@ fn run_security_cli(args: &[String]) -> i32 {
                     );
                 } else {
                     eprintln!(
-                        "security: scope refused code={} error={} next: {} clock_source={} validation_now_unix={}",
+                        "security: scope refused code={} error={} next: {} clock_source={} validation_now_unix={}{}",
                         e.code(),
                         e,
                         e.next_action(),
                         clock_source,
-                        vnow
+                        vnow,
+                        hash.map(|h| format!(" manifest_hash={h}"))
+                            .unwrap_or_default()
                     );
                 }
             };

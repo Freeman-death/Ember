@@ -150,11 +150,13 @@ fn absolutize(path: &Path, cwd: &Path) -> PathBuf {
 /// then walk components left-to-right maintaining a symlink-free prefix.
 /// Existing components are canonicalized (so case-variant names on
 /// case-insensitive filesystems converge); symlinks (including dangling
-/// ones and the final component) are followed via `read_link`; the first
-/// missing component switches to appending the remainder lexically with
-/// `..` popping the already-resolved prefix. `..` after a symlink therefore
-/// pops the *target's* parent, matching filesystem semantics. Fails closed
-/// on symlink loops or unstatable existing prefixes.
+/// ones and the final component) are followed via `read_link`; a missing
+/// component is appended lexically but processing *continues*, so a later
+/// `..` pops it and subsequent components are stat'd again against the
+/// existing prefix they re-enter (e.g. `missing/../link` still follows the
+/// symlink — the tail is never purely lexical). `..` after a symlink
+/// therefore pops the *target's* parent, matching filesystem semantics.
+/// Fails closed on symlink loops or unstatable existing prefixes.
 fn canonicalize_existing_prefix(path: &Path, cwd: &Path) -> Result<PathBuf, ScopeError> {
     resolve_canonical(&absolutize(path, cwd), 0)
 }
@@ -193,18 +195,11 @@ fn resolve_canonical(abs: &Path, depth: usize) -> Result<PathBuf, ScopeError> {
                         cur = std::fs::canonicalize(&candidate).unwrap_or(candidate);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        for comp in &comps[i..] {
-                            match comp {
-                                Component::Normal(n) => cur.push(n),
-                                Component::ParentDir => {
-                                    cur.pop();
-                                }
-                                Component::CurDir => {}
-                                Component::RootDir => cur = PathBuf::from("/"),
-                                Component::Prefix(p) => cur.push(p.as_os_str()),
-                            }
-                        }
-                        return Ok(cur);
+                        // Append lexically and CONTINUE: a later `..`
+                        // may pop this component and re-enter an existing
+                        // prefix whose following components must still be
+                        // stat'd physically (symlink/case resolution).
+                        cur.push(name);
                     }
                     Err(e) => {
                         return Err(ScopeError::Separation(format!(
@@ -221,10 +216,12 @@ fn resolve_canonical(abs: &Path, depth: usize) -> Result<PathBuf, ScopeError> {
 }
 
 /// Fail closed if the security roots overlap the personal roots in either
-/// direction. All five configured paths (both modes' root/db/settings) are
+/// direction. All six configured paths (both modes' root/db/settings) are
 /// canonicalized physically first — relative, `../`, and symlink spellings
-/// of the same location compare equal — before overlap is decided. Opens
-/// nothing for writing and creates nothing.
+/// of the same location compare equal — before overlap is decided, and
+/// every personal×security pair is checked (a settings symlink pointing
+/// across modes is caught directly, not only transitively via its root).
+/// Opens nothing for writing and creates nothing.
 pub fn assert_mode_separation(
     personal_dir: &Path,
     personal_db: &Path,
@@ -243,6 +240,7 @@ fn assert_mode_separation_with_cwd(
 ) -> Result<(), ScopeError> {
     let pd = canonicalize_existing_prefix(personal_dir, cwd)?;
     let pdb = canonicalize_existing_prefix(personal_db, cwd)?;
+    let pset = canonicalize_existing_prefix(&personal_dir.join("settings.json"), cwd)?;
     let sd = canonicalize_existing_prefix(&security.data_dir, cwd)?;
     let sdb = canonicalize_existing_prefix(&security.db_path, cwd)?;
     let sset = canonicalize_existing_prefix(&security.settings_path, cwd)?;
@@ -260,6 +258,50 @@ fn assert_mode_separation_with_cwd(
         return Err(ScopeError::Separation(
             "security settings path overlaps personal state".into(),
         ));
+    }
+    // Remaining cross pairs, checked directly so an outgoing settings
+    // symlink cannot hide behind its (disjoint) lexical root.
+    if paths_overlap(&pdb, &sset)
+        || paths_overlap(&pset, &sd)
+        || paths_overlap(&pset, &sdb)
+        || paths_overlap(&pset, &sset)
+    {
+        return Err(ScopeError::Separation(
+            "personal and security state paths overlap".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Fail closed if `path` (an arbitrary caller-supplied file, e.g. a
+/// backup/restore operand) physically overlaps any security-mode root,
+/// database, or settings file. Creates nothing.
+pub fn assert_path_outside_security_roots(
+    path: &Path,
+    security: &SecurityConfig,
+) -> Result<(), ScopeError> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| ScopeError::Separation(format!("cannot resolve current directory: {e}")))?;
+    assert_path_outside_security_roots_with_cwd(path, security, &cwd)
+}
+
+fn assert_path_outside_security_roots_with_cwd(
+    path: &Path,
+    security: &SecurityConfig,
+    cwd: &Path,
+) -> Result<(), ScopeError> {
+    let target = canonicalize_existing_prefix(path, cwd)?;
+    for root in [
+        canonicalize_existing_prefix(&security.data_dir, cwd)?,
+        canonicalize_existing_prefix(&security.db_path, cwd)?,
+        canonicalize_existing_prefix(&security.settings_path, cwd)?,
+    ] {
+        if paths_overlap(&target, &root) {
+            return Err(ScopeError::Separation(format!(
+                "path {} overlaps security-mode state",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -1305,5 +1347,72 @@ mod tests {
         std::os::unix::fs::symlink(&deep, &link).unwrap();
         let resolved = canonicalize_existing_prefix(&link.join("../x"), &base).unwrap();
         assert_eq!(resolved, base.join("elsewhere/x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_missing_then_dotdot_reentry_resolves_physically() {
+        // Round-2 residual: `$H/missing/../linkP/sec` must still follow
+        // `linkP` when `missing` does not exist yet. The pre-fix lexical
+        // tail resolved this to `$H/linkP/sec` and missed the overlap.
+        let td = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(td.path()).unwrap();
+        let personal = base.join(".ember");
+        std::fs::create_dir_all(&personal).unwrap();
+        let link_p = base.join("linkP");
+        std::os::unix::fs::symlink(&personal, &link_p).unwrap();
+        let spellings = [
+            base.join("missing/../linkP/sec"),
+            base.join("a/b/../../linkP/sec"),
+            base.join("missing/sub/../../linkP/sec"),
+        ];
+        for spelling in spellings {
+            let resolved = canonicalize_existing_prefix(&spelling, &base).unwrap();
+            assert_eq!(resolved, personal.join("sec"), "{spelling:?}");
+            let cfg = SecurityConfig {
+                data_dir: spelling.clone(),
+                db_path: base.join(".ember-security/security.db"),
+                settings_path: base.join(".ember-security/settings.json"),
+            };
+            assert_eq!(
+                assert_mode_separation_with_cwd(&personal, &personal.join("ember.db"), &cfg, &base)
+                    .unwrap_err()
+                    .code(),
+                "MODE_SEPARATION_VIOLATED",
+                "{spelling:?}"
+            );
+        }
+        // Legitimate re-entry landing outside personal stays allowed.
+        let ok = canonicalize_existing_prefix(&base.join("missing/../other"), &base).unwrap();
+        assert_eq!(ok, base.join("other"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_settings_symlink_cross_pair_refused() {
+        // Personal settings.json symlink -> the personal DB file location
+        // spelled via the security settings path must refuse even when
+        // both roots are lexically disjoint.
+        let td = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(td.path()).unwrap();
+        let personal = base.join(".ember");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&personal).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let personal_db = outside.join("ember.db");
+        // Security settings path resolves (via symlink) onto personal DB.
+        let sec_settings_link = base.join("sec3-settings.json");
+        std::os::unix::fs::symlink(&personal_db, &sec_settings_link).unwrap();
+        let cfg = SecurityConfig {
+            data_dir: base.join("sec3"),
+            db_path: base.join("sec3/security.db"),
+            settings_path: sec_settings_link,
+        };
+        assert_eq!(
+            assert_mode_separation_with_cwd(&personal, &personal_db, &cfg, &base)
+                .unwrap_err()
+                .code(),
+            "MODE_SEPARATION_VIOLATED"
+        );
     }
 }
