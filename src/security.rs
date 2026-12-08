@@ -1131,6 +1131,36 @@ impl SecurityDb {
         }
         let conn = Connection::open(path)
             .map_err(|e| ScopeError::Database(format!("cannot open security db: {e}")))?;
+        // Schema-version pre-check BEFORE any pragma/DDL mutation: an
+        // unsupported (e.g. future) version refuses with the DB file
+        // untouched — no tables are created on a connection that refuses.
+        let meta_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sec_metadata'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        if meta_tables > 0 {
+            let existing = conn.query_row(
+                "SELECT value FROM sec_metadata WHERE key = 'schema_version'",
+                [],
+                |r| r.get::<_, String>(0),
+            );
+            match existing {
+                Ok(v) => {
+                    let supported = v == SECURITY_SCHEMA_VERSION.to_string()
+                        || (v == "1" && SECURITY_SCHEMA_VERSION == 2);
+                    if !supported {
+                        return Err(ScopeError::Database(
+                            "unsupported security schema version; refusing to open".into(),
+                        ));
+                    }
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => return Err(ScopeError::Database(e.to_string())),
+            }
+        }
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|e| ScopeError::Database(e.to_string()))?;
         conn.pragma_update(None, "busy_timeout", 5000)
@@ -1215,12 +1245,50 @@ impl SecurityDb {
     /// it used (pack version + per-skill name/version/hash, P6 §5.1).
     /// Transactional: a run row never exists without its provenance rows.
     /// No skill body or evidence content is stored — hashes only.
+    /// Provenance is validated against the pack pins before anything is
+    /// written: a wrong pack version, unknown skill, or version/hash
+    /// mismatch is refused and the DB is left unchanged. An empty
+    /// provenance list or a duplicated skill is likewise refused.
     pub fn record_run(
         &self,
         at_unix: i64,
         pack_version: &str,
         skills: &[crate::security_skills::SkillProvenance],
     ) -> Result<i64, ScopeError> {
+        if pack_version != crate::security_skills::PACK_VERSION {
+            return Err(ScopeError::Database(format!(
+                "unsupported skills pack version: {pack_version}"
+            )));
+        }
+        if skills.is_empty() {
+            return Err(ScopeError::Database(
+                "security run provenance must name at least one activated skill".into(),
+            ));
+        }
+        let mut seen_skills: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for s in skills {
+            if !seen_skills.insert(s.skill_name.as_str()) {
+                return Err(ScopeError::Database(format!(
+                    "duplicate security skill in provenance: {}",
+                    s.skill_name
+                )));
+            }
+            let pin = crate::security_skills::pinned_skill(&s.skill_name).ok_or_else(|| {
+                ScopeError::Database(format!(
+                    "unknown security skill in provenance: {}",
+                    s.skill_name
+                ))
+            })?;
+            if s.pack_version != pack_version
+                || s.skill_version != pin.version
+                || s.body_hash != pin.body_hash
+            {
+                return Err(ScopeError::Database(format!(
+                    "security skill provenance does not match pack pin for {}",
+                    s.skill_name
+                )));
+            }
+        }
         let tx = self
             .conn
             .unchecked_transaction()

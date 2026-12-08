@@ -7,11 +7,20 @@
 //! skill body degrades advice quality, never authority. Personal skill
 //! directories are never read here; no network fetch exists.
 //!
-//! Integrity: each skill body is SHA-256-pinned in this module (the pin is
-//! the reviewed release surface). A supplied body whose hash differs from
-//! the pin is refused, never silently used. Every run records the pack
-//! version and each activated skill's name/version/hash via
-//! [`crate::security::SecurityDb::record_run`].
+//! Integrity: each skill body is pinned to a golden SHA-256 constant in
+//! this module (the reviewed release surface, P6 §5.1/§11; cadence =
+//! reviewed release only, §13.2). `pinned_skill` returns that constant —
+//! never a hash recomputed from the body — so a body altered after review
+//! fails the golden-pin assertion and is refused by
+//! `resolve_supplied_body`.
+//!
+//! Provenance recording (M1 boundary): `SecurityDb::record_run` is the
+//! pin-validated writer (security DB schema v2), proven by the P6 test
+//! suite. No production run path consumes skills yet in M1 — security
+//! mode has no skill-activating run — so per-run activation wiring
+//! (`provenance_for` + `record_run`) lands with the first
+//! skill-consuming run path in M2 (docs/P6.md §7). Until then no shipped
+//! flow writes run provenance; nothing here claims otherwise.
 
 use crate::workflow::sha256_hex;
 
@@ -86,6 +95,14 @@ pub fn pack_skills() -> &'static [PackSkill] {
     &PACK_V1
 }
 
+/// Golden reviewed SHA-256 pins (P6 §5.1/§11) — the review surface.
+/// Changing a body without updating its pin fails the golden-pin test
+/// (`skill_bodies_match_golden_pins`) and breaks `resolve_supplied_body`.
+pub const SCOPE_INTAKE_BODY_SHA256: &str =
+    "0d09c64ba21344516379293146e28dbe17ff2c3552b72c9072310a80965266b5";
+pub const EVIDENCE_TRIAGE_BODY_SHA256: &str =
+    "478e5bf9571a394b9be0810491e82eb4eecc1450ecae72f4ff83c62dea9c7cbd";
+
 pub fn pack_skill(name: &str) -> Option<&'static PackSkill> {
     PACK_V1.iter().find(|s| s.name == name)
 }
@@ -105,22 +122,30 @@ pub struct PinnedSkill {
 }
 
 pub fn pinned_skill(name: &str) -> Option<PinnedSkill> {
-    pack_skill(name).map(|s| PinnedSkill {
+    let s = pack_skill(name)?;
+    let body_hash = match s.name {
+        "scope-intake" => SCOPE_INTAKE_BODY_SHA256,
+        "evidence-triage" => EVIDENCE_TRIAGE_BODY_SHA256,
+        _ => return None,
+    };
+    Some(PinnedSkill {
         name: s.name.to_string(),
         version: s.version.to_string(),
-        body_hash: skill_body_hash(s.body),
+        body_hash: body_hash.to_string(),
     })
 }
 
 pub fn pinned_skills() -> Vec<PinnedSkill> {
-    PACK_V1
-        .iter()
-        .map(|s| pinned_skill(s.name).expect("pack member"))
-        .collect()
+    // Members without a golden pin arm have no reviewed pin: they are
+    // excluded here and refused by `resolve_supplied_body`/`provenance_for`
+    // rather than panicking a release path.
+    PACK_V1.iter().filter_map(|s| pinned_skill(s.name)).collect()
 }
 
-/// Per-run provenance for one activated skill (§5.1: every run/audit record
-/// stores the pack version and each activated skill's hash).
+/// Provenance for one pack skill, in the §5.1 recorded shape (pack
+/// version + name/version/hash). See the module docs for the M1 wiring
+/// boundary: recording is wired up by the first skill-consuming run
+/// path (M2), not yet by any shipped M1 flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillProvenance {
     pub pack_version: String,
@@ -150,7 +175,9 @@ pub fn resolve_supplied_body(name: &str, supplied_body: &str) -> Result<String, 
     Ok(supplied_body.to_string())
 }
 
-/// The shipped (pinned-by-construction) body for a pack skill.
+/// The shipped body for a pack skill. Its integrity pin is the golden
+/// constant above (asserted against this body by test), not derived
+/// from the body at runtime.
 pub fn shipped_body(name: &str) -> Option<&'static str> {
     pack_skill(name).map(|s| s.body)
 }
