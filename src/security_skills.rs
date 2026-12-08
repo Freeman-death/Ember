@@ -139,7 +139,10 @@ pub fn pinned_skills() -> Vec<PinnedSkill> {
     // Members without a golden pin arm have no reviewed pin: they are
     // excluded here and refused by `resolve_supplied_body`/`provenance_for`
     // rather than panicking a release path.
-    PACK_V1.iter().filter_map(|s| pinned_skill(s.name)).collect()
+    PACK_V1
+        .iter()
+        .filter_map(|s| pinned_skill(s.name))
+        .collect()
 }
 
 /// Provenance for one pack skill, in the §5.1 recorded shape (pack
