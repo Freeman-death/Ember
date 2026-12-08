@@ -10,7 +10,8 @@ use ember::security_catalog::{
 };
 use ember::security_skills::{
     pack_skills, pinned_skill, pinned_skills, provenance_for, resolve_supplied_body, shipped_body,
-    SkillError, PACK_VERSION,
+    skill_body_hash, SkillError, EVIDENCE_TRIAGE_BODY_SHA256, PACK_VERSION,
+    SCOPE_INTAKE_BODY_SHA256,
 };
 use ember::workflow::sha256_hex;
 
@@ -255,6 +256,51 @@ fn catalog_broken_rollback_references_refused() {
     assert_eq!(parse_err(&bytes).code(), "CATALOG_ENTRY_INVALID");
 }
 
+#[test]
+fn catalog_transitive_dangling_rollback_refused_both_orders() {
+    let d1 = sha256_hex(ART_V1);
+    let d2 = sha256_hex(ART_V2);
+    let missing = sha256_hex(b"no such entry");
+    // A -> B -> missing: A is the later version, B's target does not exist.
+    // A-first ordering previously panicked in the chain walk
+    // (`no entry found for key`); both orders must refuse gracefully.
+    let a_first = catalog_bytes(vec![
+        entry(&d2, "2.0.0", "superseded", Some(&d1)),
+        entry(&d1, "1.0.0", "superseded", Some(&missing)),
+    ]);
+    assert_eq!(parse_err(&a_first).code(), "CATALOG_ENTRY_INVALID");
+    let b_first = catalog_bytes(vec![
+        entry(&d1, "1.0.0", "superseded", Some(&missing)),
+        entry(&d2, "2.0.0", "superseded", Some(&d1)),
+    ]);
+    assert_eq!(parse_err(&b_first).code(), "CATALOG_ENTRY_INVALID");
+}
+
+#[test]
+fn catalog_duplicate_digest_pin_refused() {
+    // Same tool_id+digest under two versions: two pins, one artifact.
+    let d1 = sha256_hex(ART_V1);
+    let bytes = catalog_bytes(vec![
+        entry(&d1, "1.0.0", "superseded", None),
+        entry(&d1, "1.1.0", "approved", None),
+    ]);
+    assert_eq!(parse_err(&bytes).code(), "CATALOG_ENTRY_INVALID");
+}
+
+#[test]
+fn catalog_omitted_rollback_to_parses_as_none() {
+    // rollback_to is optional: omitted parses exactly like explicit null.
+    let omitted = mutated_entry(|e| {
+        e.as_object_mut().unwrap().remove("rollback_to");
+    });
+    let cat = parse_catalog_bytes(&omitted).expect("omitted rollback_to parses");
+    let e = cat.current_entry("fixture-analyzer").expect("current");
+    assert_eq!(e.rollback_to, None);
+    let nulled = mutated_entry(|e| e["rollback_to"] = serde_json::Value::Null);
+    let cat = parse_catalog_bytes(&nulled).expect("null rollback_to parses");
+    assert_eq!(cat.current_entry("fixture-analyzer").unwrap().rollback_to, None);
+}
+
 // --- Pin verification ------------------------------------------------------
 
 fn two_pin_catalog() -> ember::security_catalog::ValidatedCatalog {
@@ -349,6 +395,29 @@ fn pin_revoked_and_unknown_tool_refused() {
 
     let v = verify_pin(&cat, "no-such-tool", ART_V2);
     assert_eq!(v.diagnostic_code(), Some("CATALOG_TOOL_NOT_FOUND"));
+
+    // Both refusals are recorded as DB diagnostics via verify_and_record.
+    let td = tempfile::tempdir().unwrap();
+    let db = SecurityDb::open(&td.path().join("security.db")).unwrap();
+    let v = verify_and_record(&db, &cat, "fixture-analyzer", ART_V1, NOW).unwrap();
+    assert!(v.is_refused());
+    assert_eq!(v.diagnostic_code(), Some("CATALOG_PIN_REVOKED"));
+    let v = verify_and_record(&db, &cat, "no-such-tool", ART_V2, NOW).unwrap();
+    assert!(v.is_refused());
+    assert_eq!(v.diagnostic_code(), Some("CATALOG_TOOL_NOT_FOUND"));
+    let diags = db.catalog_diagnostics().unwrap();
+    assert_eq!(diags.len(), 2);
+    assert_eq!(diags[0].check_code, "CATALOG_PIN_REVOKED");
+    assert_eq!(diags[0].tool_id, "fixture-analyzer");
+    assert_eq!(
+        diags[0].expected_digest.as_deref(),
+        Some(sha256_hex(ART_V1).as_str())
+    );
+    assert_eq!(diags[0].actual_digest, sha256_hex(ART_V1));
+    assert_eq!(diags[1].check_code, "CATALOG_TOOL_NOT_FOUND");
+    assert_eq!(diags[1].tool_id, "no-such-tool");
+    assert_eq!(diags[1].expected_digest, None);
+    assert_eq!(diags[1].actual_digest, sha256_hex(ART_V2));
 }
 
 #[test]
@@ -395,6 +464,23 @@ fn skills_pack_v1_contains_scope_intake_and_evidence_triage() {
         assert_eq!(prov.skill_version, "1.0.0");
     }
     assert_eq!(pinned_skills().len(), 2);
+}
+
+#[test]
+fn skill_bodies_match_golden_pins() {
+    // The pins are golden constants (reviewed release surface), not
+    // hashes recomputed from the bodies: a body edit that does not also
+    // update its constant fails here, and `resolve_supplied_body`
+    // refuses the altered body against the constant pin.
+    for s in pack_skills() {
+        let golden = match s.name {
+            "scope-intake" => SCOPE_INTAKE_BODY_SHA256,
+            "evidence-triage" => EVIDENCE_TRIAGE_BODY_SHA256,
+            other => panic!("unpinned pack skill {other}"),
+        };
+        assert_eq!(skill_body_hash(s.body), golden, "body drifted from pin");
+        assert_eq!(pinned_skill(s.name).unwrap().body_hash, golden);
+    }
 }
 
 #[test]
@@ -532,6 +618,44 @@ fn skill_provenance_recorded_per_run() {
     assert!(!format!("{:?}", recorded).contains("Confirm the manifest"));
 }
 
+#[test]
+fn security_db_record_run_rejects_forged_provenance() {
+    let td = tempfile::tempdir().unwrap();
+    let db = SecurityDb::open(&td.path().join("security.db")).unwrap();
+    let valid = provenance_for("scope-intake").unwrap();
+    // Forged body hash for a real skill.
+    let mut forged = valid.clone();
+    forged.body_hash = "0".repeat(64);
+    assert!(db.record_run(NOW, PACK_VERSION, &[forged]).is_err());
+    // Unknown skill name.
+    let mut unknown = valid.clone();
+    unknown.skill_name = "personal-skill-impostor".into();
+    assert!(db.record_run(NOW, PACK_VERSION, &[unknown]).is_err());
+    // Wrong skill version.
+    let mut wrong_version = valid.clone();
+    wrong_version.skill_version = "9.9.9".into();
+    assert!(db.record_run(NOW, PACK_VERSION, &[wrong_version]).is_err());
+    // Wrong top-level pack version.
+    assert!(db
+        .record_run(NOW, "9.9.9", std::slice::from_ref(&valid))
+        .is_err());
+    // Wrong per-skill pack version (top-level pack version correct).
+    let mut wrong_pack = valid.clone();
+    wrong_pack.pack_version = "9.9.9".into();
+    assert!(db.record_run(NOW, PACK_VERSION, &[wrong_pack]).is_err());
+    // Duplicated skill in one run.
+    assert!(db
+        .record_run(NOW, PACK_VERSION, &[valid.clone(), valid.clone()])
+        .is_err());
+    // Empty provenance list.
+    assert!(db.record_run(NOW, PACK_VERSION, &[]).is_err());
+    // Valid + forged in one call: refused as a whole, nothing recorded.
+    let mut forged2 = provenance_for("evidence-triage").unwrap();
+    forged2.body_hash = "f".repeat(64);
+    assert!(db.record_run(NOW, PACK_VERSION, &[valid, forged2]).is_err());
+    assert!(db.runs().unwrap().is_empty());
+}
+
 // --- Security DB schema v2 -------------------------------------------------
 
 #[test]
@@ -576,4 +700,47 @@ fn security_db_v1_upgrades_additively_future_version_refused() {
         SecurityDb::open(&path).err().unwrap().code(),
         "SECURITY_STORE_ERROR"
     );
+}
+
+#[test]
+fn security_db_future_version_refused_before_any_ddl() {
+    // The version check runs before schema DDL: a future-version DB that
+    // is missing a current table must refuse WITHOUT recreating it.
+    let td = tempfile::tempdir().unwrap();
+    let path = td.path().join("security.db");
+    {
+        let db = SecurityDb::open(&path).unwrap();
+        db.record_refusal("SCOPE_EXPIRED", None, NOW).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DROP TABLE catalog_diagnostics", []).unwrap();
+        conn.execute(
+            "UPDATE sec_metadata SET value = '99' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        SecurityDb::open(&path).err().unwrap().code(),
+        "SECURITY_STORE_ERROR"
+    );
+    // DDL never ran: the dropped table stays dropped, version untouched.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'catalog_diagnostics'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0, "refusing open must not execute schema DDL");
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM sec_metadata WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "99");
 }

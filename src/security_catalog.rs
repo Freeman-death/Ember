@@ -471,7 +471,14 @@ pub fn parse_catalog_bytes(bytes: &[u8]) -> Result<ValidatedCatalog, CatalogErro
             }
             match &cur.rollback_to {
                 Some(next) => {
-                    cur = by_key[&(cur.tool_id.as_str(), next.as_str())];
+                    cur = by_key
+                        .get(&(cur.tool_id.as_str(), next.as_str()))
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "rollback_to for {} {} does not resolve to an entry for the same tool_id",
+                                cur.tool_id, cur.version
+                            ))
+                        })?;
                 }
                 None => break,
             }
