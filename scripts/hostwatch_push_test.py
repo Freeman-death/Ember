@@ -64,7 +64,8 @@ def build_db(path, with_usage=True):
             'INSERT INTO message_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             [('t1', 1, 'model-a', 100, 40, 10, None, 7, 0.5, now - 100),
              ('t1', 3, 'model-a', 200, 60, 20, 5, None, None, now - 90),
-             ('t2', 1, 'model-b', 50, 25, 0, None, 3, 0.25, now - 86400)])
+             ('t2', 1, 'model-b', 50, 25, 0, None, 3, 0.25, now - 86400),
+             ('t1', 99, None, 1000, 10, 5, None, None, 1.5, now - 80)])
     con.commit()
     con.close()
     return now
@@ -84,27 +85,40 @@ class CollectTest(unittest.TestCase):
     def test_usage_rows_drive_tokens_models_and_api_calls(self):
         agent, _now = self.run_collect(with_usage=True)
         self.assertEqual(agent['tokens'], {
-            'input': 350, 'output': 125, 'cache_read': 30,
+            'input': 1350, 'output': 135, 'cache_read': 35,
             'cache_write': 5, 'reasoning': 10})
-        self.assertEqual(agent['cost'], 0.75)
+        self.assertEqual(agent['cost'], 2.25)
         # Message-kind proxy would be 4 (3 assistant + 1 tool_call); with
-        # usage rows present api_calls must be the exact row count (3).
-        self.assertEqual(agent['api_calls'], 3)
+        # usage rows present api_calls must be the exact row count (4).
+        self.assertEqual(agent['api_calls'], 4)
         models = {m['model']: m for m in agent['models']}
         self.assertEqual(models['model-a'], {
             'model': 'model-a', 'sessions': 1, 'api_calls': 2,
             'input': 300, 'output': 100, 'cache_read': 30, 'cost': 0.5})
         self.assertEqual(models['model-b']['api_calls'], 1)
         self.assertEqual(models['model-b']['cost'], 0.25)
+        self.assertEqual(models[''], {
+            'model': '', 'sessions': 1, 'api_calls': 1,
+            'input': 1000, 'output': 10, 'cache_read': 5, 'cost': 1.5})
+        # NULL-model rows form the '' group, so per-model sums reconcile
+        # with the global token / api_call totals.
+        self.assertEqual(sum(m['input'] for m in models.values()),
+                         agent['tokens']['input'])
+        self.assertEqual(sum(m['output'] for m in models.values()),
+                         agent['tokens']['output'])
+        self.assertEqual(sum(m['api_calls'] for m in models.values()),
+                         agent['api_calls'])
         non_zero = [d for d in agent['daily'] if d['input'] or d['output']]
-        self.assertEqual(sum(d['input'] for d in non_zero), 350)
-        self.assertEqual(sum(d['output'] for d in non_zero), 125)
-        self.assertTrue(any(d['models'] == {'model-a': {'input': 300, 'output': 100}}
-                            for d in agent['daily']))
+        self.assertEqual(sum(d['input'] for d in non_zero), 1350)
+        self.assertEqual(sum(d['output'] for d in non_zero), 135)
+        self.assertTrue(any(d['models'] == {
+            'model-a': {'input': 300, 'output': 100},
+            '': {'input': 1000, 'output': 10}}
+            for d in agent['daily']))
         self.assertEqual(agent['sessions'], 2)
         self.assertEqual(agent['messages'], 6)
         self.assertEqual(agent['tool_calls'], 2)
-        self.assertEqual(agent['profiles'][0]['tokens'], 475)
+        self.assertEqual(agent['profiles'][0]['tokens'], 1485)
 
     def test_absent_usage_table_keeps_proxy_and_zero_tokens(self):
         agent, _now = self.run_collect(with_usage=False)

@@ -98,13 +98,21 @@ pub struct DayUsage {
     pub cost_usd: Option<f64>,
 }
 
+/// Maximum queued (not yet flushed) usage entries per thread. Upstream
+/// flushes each completed turn immediately, so depth is normally 0-1; the
+/// bound only guards against pathological no-flush accumulation. On
+/// overflow the oldest entry is dropped (totals lose that call's usage,
+/// never a message).
+pub const MAX_PENDING_USAGE_PER_THREAD: usize = 64;
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     pub path: std::path::PathBuf,
     /// Provider usage captured at `StreamChunk::Final`, keyed by thread,
     /// waiting for the assistant message insert that owns its `ord`.
-    /// Drained FIFO by `append_messages` into the message transaction.
+    /// Peeked by `append_messages`, consumed from the head only after the
+    /// message transaction commits (see `peek_pending_usage`).
     pending_usage: Arc<Mutex<HashMap<String, VecDeque<NewMessageUsage>>>>,
 }
 
@@ -911,34 +919,63 @@ impl Db {
 
     /// Queue usage captured at `StreamChunk::Final` for `thread_id`. The
     /// assistant message (and its `ord`) does not exist yet at that point;
-    /// `append_messages` drains this FIFO inside the message transaction.
+    /// `append_messages` persists entries from the head of this FIFO inside
+    /// the message transaction and consumes them only after commit.
     /// Best-effort by construction (in-memory); a process exit before the
     /// flush loses the pending entry together with the unflushed message.
+    /// Bounded to `MAX_PENDING_USAGE_PER_THREAD` per thread: on overflow
+    /// the oldest entry is dropped with a warning.
     pub fn queue_pending_usage(&self, thread_id: &str, usage: NewMessageUsage) {
         if let Ok(mut guard) = self.pending_usage.lock() {
-            guard
-                .entry(thread_id.to_string())
-                .or_default()
-                .push_back(usage);
+            let queue = guard.entry(thread_id.to_string()).or_default();
+            if queue.len() >= MAX_PENDING_USAGE_PER_THREAD {
+                queue.pop_front();
+                eprintln!(
+                    "ember: pending usage queue full for thread {thread_id}; \
+                     dropping oldest entry (cap {MAX_PENDING_USAGE_PER_THREAD})"
+                );
+            }
+            queue.push_back(usage);
         }
     }
 
-    fn pop_pending_usage(&self, thread_id: &str, max: usize) -> VecDeque<NewMessageUsage> {
+    /// Snapshot (clone) up to `max` head entries for `thread_id` WITHOUT
+    /// removing them. `append_messages` uses these inside its transaction
+    /// and calls `consume_pending_usage` only after a successful commit,
+    /// so a failed append leaves the queue untouched and a retry pairs
+    /// the same entries with the same messages.
+    fn peek_pending_usage(&self, thread_id: &str, max: usize) -> VecDeque<NewMessageUsage> {
         let mut out = VecDeque::new();
         if max == 0 {
             return out;
         }
-        if let Ok(mut guard) = self.pending_usage.lock() {
-            if let Some(queue) = guard.get_mut(thread_id) {
-                for _ in 0..max {
-                    match queue.pop_front() {
-                        Some(u) => out.push_back(u),
-                        None => break,
-                    }
-                }
+        if let Ok(guard) = self.pending_usage.lock() {
+            if let Some(queue) = guard.get(thread_id) {
+                out = queue.iter().take(max).cloned().collect();
             }
         }
         out
+    }
+
+    /// Remove up to `count` head entries for `thread_id` after the
+    /// transaction that persisted them committed. Entries queued behind
+    /// them (concurrent completions) are untouched.
+    fn consume_pending_usage(&self, thread_id: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.pending_usage.lock() {
+            if let Some(queue) = guard.get_mut(thread_id) {
+                for _ in 0..count {
+                    if queue.pop_front().is_none() {
+                        break;
+                    }
+                }
+                if queue.is_empty() {
+                    guard.remove(thread_id);
+                }
+            }
+        }
     }
 
     fn usage_totals_where(
@@ -2016,9 +2053,10 @@ impl ConversationStore for SqliteConversationStore {
         session_id: &ThreadId<str>,
         messages: Vec<(InfinityMessage, String)>,
     ) -> Result<(), Self::Error> {
-        // Drain pending provider usage for this thread up to the number
-        // of assistant/tool-call rows in this batch (providers queue usage
-        // at Final-chunk time, before the message and its ord exist).
+        // Peek (do NOT pop) pending provider usage for this thread — up to
+        // the number of assistant/tool-call rows in this batch. Entries are
+        // consumed from the queue only after the transaction below commits,
+        // so any failure before commit leaves them queued for a retry.
         let assistant_count = messages
             .iter()
             .filter(|(m, _)| {
@@ -2028,12 +2066,13 @@ impl ConversationStore for SqliteConversationStore {
                 )
             })
             .count();
-        let mut pending = self
+        let pending = self
             .db
-            .pop_pending_usage(session_id.as_str(), assistant_count);
+            .peek_pending_usage(session_id.as_str(), assistant_count);
         fn tok(v: Option<u64>) -> Option<i64> {
             v.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
         }
+        let mut consumed = 0usize;
         let mut conn = self.db.lock()?;
         let tx = conn.transaction().map_err(err)?;
         let start: i64 = tx
@@ -2053,15 +2092,19 @@ impl ConversationStore for SqliteConversationStore {
             .map_err(err)?;
             // Persist queued provider usage for this assistant/tool-call
             // message in the SAME transaction. INSERT OR IGNORE: a usage
-            // conflict must never lose the message. User/tool-result rows
-            // never consume usage; unconsumed pending entries (completions
-            // that appended no message) stay queued for the next row.
+            // conflict must never lose the message. A non-conflict usage
+            // insert error is likewise logged and skipped — the message
+            // still commits (usage is best-effort accounting; messages are
+            // the record). The peeked entry counts as consumed either way
+            // so later pairings stay aligned. User/tool-result rows never
+            // consume usage; unconsumed pending entries (completions that
+            // appended no message) stay queued for the next row.
             if matches!(
                 msg,
                 InfinityMessage::Assistant { .. } | InfinityMessage::ToolCall { .. }
             ) {
-                if let Some(u) = pending.pop_front() {
-                    tx.execute(
+                if let Some(u) = pending.get(consumed) {
+                    let inserted = tx.execute(
                         "INSERT OR IGNORE INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                         params![
                             session_id.as_str(),
@@ -2075,12 +2118,21 @@ impl ConversationStore for SqliteConversationStore {
                             u.cost_usd,
                             u.created_at,
                         ],
-                    )
-                    .map_err(err)?;
+                    );
+                    if let Err(e) = inserted {
+                        eprintln!(
+                            "ember: usage insert failed for thread {} ord {} \
+                             (message kept): {e}",
+                            session_id.as_str(),
+                            next
+                        );
+                    }
+                    consumed += 1;
                 }
             }
         }
         tx.commit().map_err(err)?;
+        self.db.consume_pending_usage(session_id.as_str(), consumed);
         Ok(())
     }
 
@@ -2963,5 +3015,150 @@ mod tests {
 
         assert!(db.purge_thread_scope("thread-link").expect("purge"));
         assert_eq!(db.usage_totals().expect("totals").api_calls, 0);
+    }
+
+    fn pending_len(db: &Db, thread_id: &str) -> usize {
+        db.pending_usage
+            .lock()
+            .expect("pending lock")
+            .get(thread_id)
+            .map(|q| q.len())
+            .unwrap_or(0)
+    }
+
+    fn assistant_reply(text: &str) -> InfinityMessage {
+        use infinity_provider_protocol::message::{AssistantContent, Text};
+        InfinityMessage::Assistant {
+            content: AssistantContent::Text(Text { text: text.into() }),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_append_preserves_pending_usage_for_retry() {
+        let (_dir, db) = open_test_db();
+        let conv = SqliteConversationStore::new(db.clone());
+        let tid = ThreadId::from("thread-retry".to_string());
+        conv.ensure_root_thread(&tid).await.expect("ensure");
+        db.queue_pending_usage(
+            "thread-retry",
+            usage_row("m/1", 10, 5, 2, Some(1), None, now_unix() as f64),
+        );
+        // Injected failure: every messages insert aborts.
+        {
+            let conn = db.conn.lock().expect("lock");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_messages BEFORE INSERT ON messages \
+                 BEGIN SELECT RAISE(ABORT, 'injected append failure'); END;",
+            )
+            .expect("trigger");
+        }
+        let err = conv
+            .append_messages(&tid, vec![(assistant_reply("reply"), "d-asst".into())])
+            .await;
+        assert!(err.is_err(), "append must fail under injected trigger");
+        assert_eq!(
+            pending_len(&db, "thread-retry"),
+            1,
+            "failed append must not consume pending usage"
+        );
+        assert_eq!(db.usage_totals().expect("totals").api_calls, 0);
+        {
+            let conn = db.conn.lock().expect("lock");
+            conn.execute_batch("DROP TRIGGER fail_messages;")
+                .expect("drop trigger");
+        }
+        // Retry pairs the same queued entry with the retried message.
+        conv.append_messages(&tid, vec![(assistant_reply("reply"), "d-asst".into())])
+            .await
+            .expect("retry append");
+        assert_eq!(pending_len(&db, "thread-retry"), 0);
+        let totals = db.usage_totals().expect("totals");
+        assert_eq!(totals.api_calls, 1);
+        assert_eq!(totals.input_tokens, 10);
+    }
+
+    #[tokio::test]
+    async fn usage_insert_failure_does_not_lose_message() {
+        let (_dir, db) = open_test_db();
+        let conv = SqliteConversationStore::new(db.clone());
+        let tid = ThreadId::from("thread-usage-fail".to_string());
+        conv.ensure_root_thread(&tid).await.expect("ensure");
+        db.queue_pending_usage(
+            "thread-usage-fail",
+            usage_row("m/1", 10, 5, 2, Some(1), None, now_unix() as f64),
+        );
+        // Injected failure: every message_usage insert aborts (RAISE(ABORT)
+        // errors even under INSERT OR IGNORE).
+        {
+            let conn = db.conn.lock().expect("lock");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_usage BEFORE INSERT ON message_usage \
+                 BEGIN SELECT RAISE(ABORT, 'injected usage failure'); END;",
+            )
+            .expect("trigger");
+        }
+        conv.append_messages(&tid, vec![(assistant_reply("reply"), "d-asst".into())])
+            .await
+            .expect("message append must succeed despite usage failure");
+        {
+            let conn = db.conn.lock().expect("lock");
+            let messages: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE thread_id='thread-usage-fail'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count messages");
+            assert_eq!(messages, 1, "message must survive usage insert failure");
+        }
+        assert_eq!(db.usage_totals().expect("totals").api_calls, 0);
+        assert_eq!(
+            pending_len(&db, "thread-usage-fail"),
+            0,
+            "failed usage entry is dropped so later pairings stay aligned"
+        );
+    }
+
+    #[test]
+    fn pending_usage_queue_is_bounded() {
+        let (_dir, db) = open_test_db();
+        for _ in 0..(MAX_PENDING_USAGE_PER_THREAD + 5) {
+            db.queue_pending_usage(
+                "thread-cap",
+                usage_row("m/1", 1, 1, 0, None, None, now_unix() as f64),
+            );
+        }
+        assert_eq!(pending_len(&db, "thread-cap"), MAX_PENDING_USAGE_PER_THREAD);
+    }
+
+    #[test]
+    fn record_usage_partial_fields_stay_null() {
+        let (_dir, db) = open_test_db();
+        let mut u = usage_row("m/1", 10, 5, 2, Some(1), None, now_unix() as f64);
+        u.output_tokens = None;
+        u.cache_read_tokens = None;
+        u.reasoning_tokens = None;
+        db.record_usage("thread-nulls", 0, &u).expect("record");
+        type PartialRow = (
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<f64>,
+        );
+        let conn = db.conn.lock().expect("lock");
+        let row: PartialRow = conn
+            .query_row(
+                "SELECT input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, cost_usd \
+                 FROM message_usage WHERE thread_id='thread-nulls'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("row");
+        assert_eq!(row.0, Some(10));
+        assert_eq!(row.1, None, "unreported output must persist as NULL");
+        assert_eq!(row.2, None, "unreported cache_read must persist as NULL");
+        assert_eq!(row.3, None, "unreported reasoning must persist as NULL");
+        assert_eq!(row.4, None);
     }
 }

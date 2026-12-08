@@ -94,8 +94,9 @@ def collect(now):
             except sqlite3.Error:
                 api_calls = 0
         if table_exists(con, 'jobs'):
-            # api_calls stays the messages-derived count above; jobs only
-            # contribute tool_calls + activity timestamp here.
+            # jobs contribute tool_calls + activity timestamp here; api_calls
+            # starts as the message-kind proxy above and is overridden by
+            # the exact message_usage row count below once usage rows exist.
             tool_calls, _job_api_calls, seen = con.execute('''
                 select count(*),
                        coalesce(sum(provider_call_id is not null),0),
@@ -127,7 +128,7 @@ def collect(now):
                            coalesce(sum(output_tokens),0),
                            coalesce(sum(cache_read_tokens),0),
                            coalesce(sum(cost_usd),0)
-                    from message_usage where model is not null
+                    from message_usage
                     group by model order by sum(coalesce(input_tokens,0)+coalesce(output_tokens,0)) desc limit 12''').fetchall()
                 usage_day_rows = con.execute('''
                     select cast(created_at / 86400 as integer) as d,
@@ -136,11 +137,11 @@ def collect(now):
                     from message_usage where created_at > ? group by d order by d''',
                     (now - DAYS * 86400,)).fetchall()
                 model_day_rows = con.execute('''
-                    select cast(created_at / 86400 as integer) as d, model,
+                    select cast(created_at / 86400 as integer) as d, coalesce(model,''),
                            coalesce(sum(input_tokens),0),
                            coalesce(sum(output_tokens),0)
                     from message_usage
-                    where created_at > ? and model is not null group by 1, 2''',
+                    where created_at > ? group by 1, 2''',
                     (now - DAYS * 86400,)).fetchall()
             except sqlite3.Error:
                 usage_rows = 0
