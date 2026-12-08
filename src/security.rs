@@ -1068,10 +1068,11 @@ fn resolve_existing(root: &Path, rel: &str) -> Result<PathBuf, ScopeError> {
 }
 
 // ---------------------------------------------------------------------------
-// Standalone security store: refusal records only (no evidence content)
+// Standalone security store: refusal records, run/skill provenance, and
+// catalog diagnostics (no evidence content, no skill bodies)
 // ---------------------------------------------------------------------------
 
-pub const SECURITY_SCHEMA_VERSION: i64 = 1;
+pub const SECURITY_SCHEMA_VERSION: i64 = 2;
 
 const SECURITY_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sec_metadata (
@@ -1082,6 +1083,27 @@ CREATE TABLE IF NOT EXISTS scope_refusals (
     id INTEGER PRIMARY KEY,
     check_code TEXT NOT NULL,
     manifest_hash TEXT,
+    at_unix INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS security_runs (
+    id INTEGER PRIMARY KEY,
+    at_unix INTEGER NOT NULL,
+    pack_version TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_skill_provenance (
+    run_id INTEGER NOT NULL,
+    skill_name TEXT NOT NULL,
+    skill_version TEXT NOT NULL,
+    body_hash TEXT NOT NULL,
+    PRIMARY KEY (run_id, skill_name)
+);
+CREATE TABLE IF NOT EXISTS catalog_diagnostics (
+    id INTEGER PRIMARY KEY,
+    check_code TEXT NOT NULL,
+    tool_id TEXT NOT NULL,
+    expected_digest TEXT,
+    actual_digest TEXT NOT NULL,
+    catalog_version TEXT NOT NULL,
     at_unix INTEGER NOT NULL
 );
 ";
@@ -1131,6 +1153,15 @@ impl SecurityDb {
                 .map_err(|e| ScopeError::Database(e.to_string()))?;
             }
             Some(v) if v == SECURITY_SCHEMA_VERSION.to_string() => {}
+            Some(v) if v == "1" && SECURITY_SCHEMA_VERSION == 2 => {
+                // Additive v1 -> v2 (P6 M1): new tables were created by
+                // the execute_batch above; refusal history is preserved.
+                conn.execute(
+                    "UPDATE sec_metadata SET value = ?1 WHERE key = 'schema_version'",
+                    params![SECURITY_SCHEMA_VERSION.to_string()],
+                )
+                .map_err(|e| ScopeError::Database(e.to_string()))?;
+            }
             Some(_) => {
                 return Err(ScopeError::Database(
                     "unsupported security schema version; refusing to open".into(),
@@ -1179,6 +1210,183 @@ impl SecurityDb {
         }
         Ok(out)
     }
+
+    /// Record one security run and the exact first-party skill provenance
+    /// it used (pack version + per-skill name/version/hash, P6 §5.1).
+    /// Transactional: a run row never exists without its provenance rows.
+    /// No skill body or evidence content is stored — hashes only.
+    pub fn record_run(
+        &self,
+        at_unix: i64,
+        pack_version: &str,
+        skills: &[crate::security_skills::SkillProvenance],
+    ) -> Result<i64, ScopeError> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO security_runs(at_unix, pack_version) VALUES(?1, ?2)",
+            params![at_unix, pack_version],
+        )
+        .map_err(|e| ScopeError::Database(e.to_string()))?;
+        let run_id = tx.last_insert_rowid();
+        for s in skills {
+            tx.execute(
+                "INSERT INTO run_skill_provenance(run_id, skill_name, skill_version, body_hash) \
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![run_id, s.skill_name, s.skill_version, s.body_hash],
+            )
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        }
+        tx.commit()
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        Ok(run_id)
+    }
+
+    pub fn runs(&self) -> Result<Vec<SecurityRunRecord>, ScopeError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, at_unix, pack_version FROM security_runs ORDER BY id")
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SecurityRunRecord {
+                    id: r.get(0)?,
+                    at_unix: r.get(1)?,
+                    pack_version: r.get(2)?,
+                })
+            })
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| ScopeError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Exact activated-skill provenance recorded for one run.
+    pub fn run_provenance(
+        &self,
+        run_id: i64,
+    ) -> Result<Vec<crate::security_skills::SkillProvenance>, ScopeError> {
+        let pack_version: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT pack_version FROM security_runs WHERE id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(pack_version) = pack_version else {
+            return Err(ScopeError::Database(format!(
+                "unknown security run id: {run_id}"
+            )));
+        };
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT skill_name, skill_version, body_hash FROM run_skill_provenance \
+                 WHERE run_id = ?1 ORDER BY skill_name",
+            )
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (skill_name, skill_version, body_hash) =
+                row.map_err(|e| ScopeError::Database(e.to_string()))?;
+            out.push(crate::security_skills::SkillProvenance {
+                pack_version: pack_version.clone(),
+                skill_name,
+                skill_version,
+                body_hash,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Record a catalog pin diagnostic (mismatch/revoked/not-found refusal
+    /// or superseded-pin warning). Digests and ids only — never artifact
+    /// bytes or content.
+    pub fn record_catalog_diagnostic(
+        &self,
+        check_code: &str,
+        tool_id: &str,
+        expected_digest: Option<&str>,
+        actual_digest: &str,
+        catalog_version: &str,
+        at_unix: i64,
+    ) -> Result<i64, ScopeError> {
+        self.conn
+            .execute(
+                "INSERT INTO catalog_diagnostics(check_code, tool_id, expected_digest, \
+                 actual_digest, catalog_version, at_unix) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    check_code,
+                    tool_id,
+                    expected_digest,
+                    actual_digest,
+                    catalog_version,
+                    at_unix
+                ],
+            )
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn catalog_diagnostics(&self) -> Result<Vec<CatalogDiagnosticRecord>, ScopeError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, check_code, tool_id, expected_digest, actual_digest, \
+                 catalog_version, at_unix FROM catalog_diagnostics ORDER BY id",
+            )
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CatalogDiagnosticRecord {
+                    id: r.get(0)?,
+                    check_code: r.get(1)?,
+                    tool_id: r.get(2)?,
+                    expected_digest: r.get(3)?,
+                    actual_digest: r.get(4)?,
+                    catalog_version: r.get(5)?,
+                    at_unix: r.get(6)?,
+                })
+            })
+            .map_err(|e| ScopeError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| ScopeError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecurityRunRecord {
+    pub id: i64,
+    pub at_unix: i64,
+    pub pack_version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogDiagnosticRecord {
+    pub id: i64,
+    pub check_code: String,
+    pub tool_id: String,
+    pub expected_digest: Option<String>,
+    pub actual_digest: String,
+    pub catalog_version: String,
+    pub at_unix: i64,
 }
 
 #[cfg(test)]
