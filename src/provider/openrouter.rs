@@ -3,6 +3,7 @@
 //! usage reporting). This is Ember's provider seam — a future provider
 //! implements the same trait and registers alongside this one.
 
+use super::{ProviderUsageExtra, UsageExtraSink};
 use async_trait::async_trait;
 use infinity_provider_protocol::message::{AssistantContent, Message, UserContent};
 use infinity_provider_protocol::{
@@ -10,7 +11,7 @@ use infinity_provider_protocol::{
     ModelStream, StreamChunk, ToolCall, Usage,
 };
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const API_BASE: &str = "https://openrouter.ai/api/v1";
@@ -19,6 +20,7 @@ pub struct OpenRouterProvider {
     api_key: Option<String>,
     client: reqwest::Client,
     catalog_cache: Mutex<Option<Vec<ModelEntry>>>,
+    usage_sink: Arc<UsageExtraSink>,
 }
 
 impl OpenRouterProvider {
@@ -31,7 +33,16 @@ impl OpenRouterProvider {
             api_key,
             client,
             catalog_cache: Mutex::new(None),
+            usage_sink: Arc::new(UsageExtraSink::new()),
         }
+    }
+
+    /// Sink receiving per-call usage extras (cache-write/reasoning/cost)
+    /// parsed from streaming usage chunks. Register it with the
+    /// `ProviderRegistry` (`register_usage_sink`) so `CountingProvider`
+    /// can pair extras with the calls that produced them.
+    pub fn usage_sink(&self) -> Arc<UsageExtraSink> {
+        self.usage_sink.clone()
     }
 
     pub fn has_key(&self) -> bool {
@@ -157,6 +168,48 @@ pub fn parse_catalog(value: &serde_json::Value) -> Vec<ModelEntry> {
     } else {
         tool_capable
     }
+}
+
+/// Provider-reported usage parsed from one streamed chunk's `usage` object.
+/// Every field is `Option`: a field the provider did not report stays
+/// `None` (stored as SQL NULL downstream) — never estimated. Returns
+/// `None` when the chunk carries no (non-null) `usage` object.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost: Option<f64>,
+}
+
+pub fn parse_usage_chunk(value: &serde_json::Value) -> Option<ParsedUsage> {
+    let u = value.get("usage")?;
+    if u.is_null() {
+        return None;
+    }
+    let num = |v: &serde_json::Value| v.as_u64();
+    let details = u.get("prompt_tokens_details");
+    let cache_write = details
+        .and_then(|d| d.get("cache_write_tokens"))
+        .or_else(|| details.and_then(|d| d.get("cache_creation_tokens")));
+    Some(ParsedUsage {
+        input_tokens: u.get("prompt_tokens").and_then(num),
+        output_tokens: u.get("completion_tokens").and_then(num),
+        total_tokens: u.get("total_tokens").and_then(num),
+        cache_read_tokens: details.and_then(|d| d.get("cached_tokens")).and_then(num),
+        cache_write_tokens: cache_write.and_then(num),
+        reasoning_tokens: u
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(num),
+        cost: u
+            .get("cost")
+            .or_else(|| u.get("total_cost"))
+            .and_then(|v| v.as_f64()),
+    })
 }
 
 fn classify_status(status: reqwest::StatusCode, body: &str) -> CompletionError {
@@ -333,6 +386,7 @@ impl ModelProvider for OpenRouterProvider {
         let client = self.client.clone();
         let headers = self.headers();
         let model_id = model_id.to_string();
+        let usage_sink = self.usage_sink.clone();
         let body = request_to_openai_body(&model_id, &request);
         let stream = async_stream::stream! {
             let resp_result = client
@@ -361,6 +415,7 @@ impl ModelProvider for OpenRouterProvider {
             }
             let mut tools: BTreeMap<usize, ToolAccumulator> = BTreeMap::new();
             let mut usage: Option<Usage> = None;
+            let mut parsed_usage: Option<ParsedUsage> = None;
             let mut buffer = String::new();
             loop {
                 let chunk = match resp.chunk().await {
@@ -386,19 +441,14 @@ impl ModelProvider for OpenRouterProvider {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
-                    if let Some(u) = value.get("usage") {
-                        if !u.is_null() {
-                            usage = Some(Usage {
-                                input_tokens: u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                                output_tokens: u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                                total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                                cached_input_tokens: u
-                                    .get("prompt_tokens_details")
-                                    .and_then(|d| d.get("cached_tokens"))
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0),
-                            });
-                        }
+                    if let Some(p) = parse_usage_chunk(&value) {
+                        usage = Some(Usage {
+                            input_tokens: p.input_tokens.unwrap_or(0),
+                            output_tokens: p.output_tokens.unwrap_or(0),
+                            total_tokens: p.total_tokens.unwrap_or(0),
+                            cached_input_tokens: p.cache_read_tokens.unwrap_or(0),
+                        });
+                        parsed_usage = Some(p);
                     }
                     let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else { continue };
                     for choice in choices {
@@ -447,6 +497,16 @@ impl ModelProvider for OpenRouterProvider {
                     acc.name,
                     arguments,
                 )));
+            }
+            if let Some(p) = &parsed_usage {
+                usage_sink.push(
+                    &model_id,
+                    ProviderUsageExtra {
+                        cache_write_tokens: p.cache_write_tokens,
+                        reasoning_tokens: p.reasoning_tokens,
+                        cost: p.cost,
+                    },
+                );
             }
             yield Ok(StreamChunk::Final(FinalResponse { usage }));
         };
@@ -510,5 +570,49 @@ mod tests {
         assert_eq!(msgs[3]["role"], "tool");
         assert_eq!(msgs[3]["tool_call_id"], "c1");
         assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], "read");
+    }
+
+    #[test]
+    fn parse_usage_chunk_full_fixture() {
+        let v = serde_json::json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 45,
+                "total_tokens": 165,
+                "prompt_tokens_details": {"cached_tokens": 30, "cache_write_tokens": 11},
+                "completion_tokens_details": {"reasoning_tokens": 9},
+                "cost": 0.0123
+            }
+        });
+        let p = parse_usage_chunk(&v).expect("parsed");
+        assert_eq!(p.input_tokens, Some(120));
+        assert_eq!(p.output_tokens, Some(45));
+        assert_eq!(p.total_tokens, Some(165));
+        assert_eq!(p.cache_read_tokens, Some(30));
+        assert_eq!(p.cache_write_tokens, Some(11));
+        assert_eq!(p.reasoning_tokens, Some(9));
+        assert_eq!(p.cost, Some(0.0123));
+    }
+
+    #[test]
+    fn parse_usage_chunk_absent_and_null() {
+        let no_usage = serde_json::json!({"choices": [{"delta": {"content": "x"}}]});
+        assert_eq!(parse_usage_chunk(&no_usage), None);
+        let null_usage = serde_json::json!({"choices": [], "usage": null});
+        assert_eq!(parse_usage_chunk(&null_usage), None);
+    }
+
+    #[test]
+    fn parse_usage_chunk_partial_fields_stay_absent() {
+        let v = serde_json::json!({
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        });
+        let p = parse_usage_chunk(&v).expect("parsed");
+        assert_eq!(p.input_tokens, Some(10));
+        assert_eq!(p.cache_read_tokens, None);
+        assert_eq!(p.cache_write_tokens, None);
+        assert_eq!(p.reasoning_tokens, None);
+        assert_eq!(p.cost, None);
     }
 }

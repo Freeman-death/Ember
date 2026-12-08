@@ -236,6 +236,17 @@ Recorded as implemented and exercised during the P0 build (re-run
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.
 
+## Usage accounting
+
+Each completed model call persists one `message_usage` row (tokens by kind,
+model, provider-reported cost when present) keyed to the assistant message
+it produced. Token fields are exactly what the provider reports in its
+`usage` object — unreported fields stay NULL, historical messages recorded
+before this feature have no rows and are never backfilled or estimated.
+Aggregates (per-thread / global / per-model / per-day) live in `src/store.rs`;
+`scripts/hostwatch_push.py` surfaces them to Hostwatch. See
+[docs/USAGE.md](docs/USAGE.md).
+
 ## Development pipeline
 
 No GitHub Actions — the pipeline runs locally with Docker:
