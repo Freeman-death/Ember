@@ -298,7 +298,10 @@ fn catalog_omitted_rollback_to_parses_as_none() {
     assert_eq!(e.rollback_to, None);
     let nulled = mutated_entry(|e| e["rollback_to"] = serde_json::Value::Null);
     let cat = parse_catalog_bytes(&nulled).expect("null rollback_to parses");
-    assert_eq!(cat.current_entry("fixture-analyzer").unwrap().rollback_to, None);
+    assert_eq!(
+        cat.current_entry("fixture-analyzer").unwrap().rollback_to,
+        None
+    );
 }
 
 // --- Pin verification ------------------------------------------------------
