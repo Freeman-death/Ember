@@ -55,6 +55,7 @@ fn print_help() {
     println!("  ember --once \"<prompt>\"        send one prompt and exit");
     println!("  ember --resume                 deliver pending job results for the saved thread, then exit");
     println!("  ember workflow <cmd> ...       P2 app/service workflow (create|snapshot|test|review|approve|promote|preview|external|status|verify-staging)");
+    println!("  ember security <cmd> ...       P5 security mode (status|validate-scope); separate state, fail-closed scope gate");
     println!("  ember --doctor                 check workspace, database, credentials (redacted), provider");
     println!(
         "  ember --models [--limit N]     list tool-capable models from the selected provider"
@@ -837,11 +838,199 @@ fn run_workflow_cli(args: &[String]) -> i32 {
     }
 }
 
+/// P5 security CLI (M1 only): `status` + `validate-scope`. Intercepted in
+/// `main` before the agent runtime. Creates no personal state; on a scope
+/// refusal it writes only a refusal record (code + time, no evidence
+/// content) to the separate security database. In M1 it never opens
+/// evidence bytes: `validate-scope` proves the gate and the reference to
+/// the authorized path, and opens nothing.
+fn run_security_cli(args: &[String]) -> i32 {
+    use ember::security::{
+        assert_mode_separation, ExpectedScope, FixedClock, ScopeError, SecurityConfig, SecurityDb,
+        SystemClock,
+    };
+    let cmd = match args.first() {
+        Some(c) => c.as_str(),
+        None => {
+            eprintln!(
+                "usage: ember security <status|validate-scope> [--json] [--manifest PATH --root DIR --owner ID --workspace-id ID --input REL --revision REV [--activity import] [--now UNIX]]"
+            );
+            return 2;
+        }
+    };
+    let rest = &args[1..];
+    let json = rest.iter().any(|a| a == "--json");
+    let cfg = SecurityConfig::resolve();
+    let personal_dir = resolve_data_dir();
+    let personal_db = resolve_db_path(&personal_dir);
+    if let Err(e) = assert_mode_separation(&personal_dir, &personal_db, &cfg) {
+        eprintln!(
+            "security: {} code={} next: {}",
+            e,
+            e.code(),
+            e.next_action()
+        );
+        return 1;
+    }
+    let record_refusal = |err: &ScopeError, at: i64| match SecurityDb::open(&cfg.db_path) {
+        Ok(db) => {
+            if let Err(re) = db.record_refusal(err.code(), None, at) {
+                eprintln!("security: refusal record failed: {re}");
+            }
+        }
+        Err(re) => eprintln!("security: refusal record unavailable: {re}"),
+    };
+    match cmd {
+        "status" => {
+            let db_exists = cfg.db_path.exists();
+            let settings_exists = cfg.settings_path.exists();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "mode": "security",
+                        "security_data_root": cfg.data_dir.display().to_string(),
+                        "security_db": cfg.db_path.display().to_string(),
+                        "security_settings": cfg.settings_path.display().to_string(),
+                        "db_exists": db_exists,
+                        "settings_exists": settings_exists,
+                        "evidence_opened": false,
+                    })
+                );
+            } else {
+                println!("mode: security");
+                println!("security_data_root: {}", cfg.data_dir.display());
+                println!("security_db: {}", cfg.db_path.display());
+                println!("security_settings: {}", cfg.settings_path.display());
+                println!("db_exists: {db_exists}");
+                println!("settings_exists: {settings_exists}");
+            }
+            0
+        }
+        "validate-scope" => {
+            let usage = "validate-scope requires --manifest PATH --root DIR --owner ID --workspace-id ID --input REL --revision REV";
+            let (manifest, root, owner, workspace_id, input, revision) = {
+                let m = workflow_flag(rest, "manifest");
+                let r = workflow_flag(rest, "root");
+                let o = workflow_flag(rest, "owner");
+                let w = workflow_flag(rest, "workspace-id");
+                let i = workflow_flag(rest, "input");
+                let rev = workflow_flag(rest, "revision");
+                match (m, r, o, w, i, rev) {
+                    (Some(m), Some(r), Some(o), Some(w), Some(i), Some(rev)) => {
+                        (m, r, o, w, i, rev)
+                    }
+                    _ => {
+                        eprintln!("security: {usage}");
+                        return 2;
+                    }
+                }
+            };
+            let activity = workflow_flag(rest, "activity").unwrap_or_else(|| "import".into());
+            let now_opt = match workflow_flag(rest, "now") {
+                Some(v) => match v.parse::<i64>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        eprintln!("security: --now must be unix seconds");
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+            let root_path = PathBuf::from(&root);
+            let expected = ExpectedScope {
+                owner: &owner,
+                workspace_id: &workspace_id,
+                authorized_root: &root_path,
+            };
+            // Validate once (manifest read only), then gate activity/input
+            // with a no-read opener. Evidence bytes are never opened in M1.
+            let (validated, at) = {
+                let clock_box: Box<dyn ember::security::Clock> = match now_opt {
+                    Some(n) => Box::new(FixedClock(n)),
+                    None => Box::new(SystemClock),
+                };
+                let a = clock_box.now_unix();
+                match ember::security::load_and_validate(
+                    &PathBuf::from(&manifest),
+                    &expected,
+                    &*clock_box,
+                ) {
+                    Ok(v) => {
+                        // Full gate re-check (activity/input) with no-read opener.
+                        match v.with_evidence(&activity, &input, &revision, |p| p) {
+                            Ok(_) => (Ok(v), a),
+                            Err(e) => (Err(e), a),
+                        }
+                    }
+                    Err(e) => (Err(e), a),
+                }
+            };
+            match validated {
+                Ok(v) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "mode": "security",
+                                "result": "valid",
+                                "manifest_hash": v.manifest_hash(),
+                                "owner": v.owner(),
+                                "workspace_id": v.workspace_id(),
+                                "evidence_opened": false,
+                            })
+                        );
+                    } else {
+                        println!("mode: security");
+                        println!("result: valid");
+                        println!("manifest_hash: {}", v.manifest_hash());
+                        println!("evidence_opened: false");
+                    }
+                    0
+                }
+                Err(e) => {
+                    record_refusal(&e, at);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "mode": "security",
+                                "result": "refused",
+                                "code": e.code(),
+                                "error": e.to_string(),
+                                "next_action": e.next_action(),
+                                "evidence_opened": false,
+                            })
+                        );
+                    } else {
+                        eprintln!(
+                            "security: scope refused code={} error={} next: {}",
+                            e.code(),
+                            e,
+                            e.next_action()
+                        );
+                    }
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("security: unknown command '{other}' (expected status|validate-scope)");
+            2
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     // Internal worker mode: must not start the agent runtime.
     if args.get(1).map(|s| s.as_str()) == Some("__job-worker") {
         std::process::exit(run_job_worker(&args[2..]));
+    }
+    // P5 security mode (M1): intercepted before parse_cli/agent runtime,
+    // like `workflow`. Never resolves personal credentials or personal Db.
+    if args.get(1).map(|s| s.as_str()) == Some("security") {
+        std::process::exit(run_security_cli(&args[2..]));
     }
     // P2 workflow mode: must not start the agent runtime.
     if args.get(1).map(|s| s.as_str()) == Some("workflow") {
