@@ -12,7 +12,7 @@ use infinity_provider_protocol::{
     CompletionError, CompletionModel, CompletionRequest, FinalResponse, ModelEntry, ModelProvider,
     ModelStream, StreamChunk, ToolCall, Usage,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub const FAKE_PROVIDER_ID: &str = "scripted";
@@ -27,6 +27,7 @@ pub struct ProviderInfo {
 pub struct ProviderRegistry {
     order: Vec<ProviderInfo>,
     providers: HashMap<String, Arc<dyn ModelProvider>>,
+    usage_sinks: HashMap<String, Arc<UsageExtraSink>>,
 }
 
 impl ProviderRegistry {
@@ -34,8 +35,10 @@ impl ProviderRegistry {
         Self {
             order: Vec::new(),
             providers: HashMap::new(),
+            usage_sinks: HashMap::new(),
         }
     }
+
     pub fn register(&mut self, id: &str, display: &str, provider: Arc<dyn ModelProvider>) {
         if !self.providers.contains_key(id) {
             self.order.push(ProviderInfo {
@@ -44,6 +47,15 @@ impl ProviderRegistry {
             });
         }
         self.providers.insert(id.into(), provider);
+    }
+    /// Attach the usage-extra sink a provider pushes provider-side usage
+    /// fields (reasoning tokens, cost) into during its stream. `CountingProvider`
+    /// drains the matching entry on `StreamChunk::Final`.
+    pub fn register_usage_sink(&mut self, id: &str, sink: Arc<UsageExtraSink>) {
+        self.usage_sinks.insert(id.into(), sink);
+    }
+    pub fn usage_sink(&self, id: &str) -> Option<Arc<UsageExtraSink>> {
+        self.usage_sinks.get(id).cloned()
     }
     pub fn infos(&self) -> &[ProviderInfo] {
         &self.order
@@ -72,18 +84,120 @@ pub struct ModelSelection {
     pub model_id: Option<String>,
 }
 
+/// Provider-side usage fields that cannot ride the upstream `Usage` struct
+/// (which has only non-optional input/output/total/cached). A provider that
+/// parses richer usage (e.g. reasoning tokens, cost) pushes one entry per
+/// call into its `UsageExtraSink` just before yielding `StreamChunk::Final`;
+/// `CountingProvider` drains the matching entry on `Final`.
+///
+/// Every field is `Option` with full fidelity: when an entry is present it
+/// is authoritative for ALL token fields, so a field the provider did not
+/// report stays `None` (persisted as SQL NULL) instead of being fabricated
+/// from the upstream `Usage`'s zero defaults. Only when NO entry matches
+/// the call (provider reported usage solely via upstream `Usage`) does
+/// `CountingProvider` fall back to those reported values.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProviderUsageExtra {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost: Option<f64>,
+}
+
+/// Maximum undrained entries held by a `UsageExtraSink` (all models
+/// combined). Normal pairing drains each entry at `Final`; the bound only
+/// guards against abandoned/undrained streams accumulating forever. On
+/// overflow the oldest entry is evicted.
+pub const MAX_USAGE_EXTRA_ENTRIES: usize = 64;
+
+#[derive(Debug, Default)]
+pub struct UsageExtraSink {
+    state: Mutex<SinkState>,
+}
+
+#[derive(Debug, Default)]
+struct SinkState {
+    /// `(push sequence, model_id, extra)`, oldest first.
+    queue: VecDeque<(u64, String, ProviderUsageExtra)>,
+    next_seq: u64,
+}
+
+impl UsageExtraSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current push sequence. `CountingProvider` captures this when a call
+    /// starts; only entries pushed after it may pair with that call, so an
+    /// undrained leftover from an earlier call can never be stolen by a
+    /// later same-model call (it is purged on sight instead).
+    pub fn checkpoint(&self) -> u64 {
+        self.state.lock().map(|g| g.next_seq).unwrap_or(0)
+    }
+
+    pub fn push(&self, model_id: &str, extra: ProviderUsageExtra) {
+        if let Ok(mut guard) = self.state.lock() {
+            let seq = guard.next_seq;
+            guard.next_seq += 1;
+            guard.queue.push_back((seq, model_id.to_string(), extra));
+            while guard.queue.len() > MAX_USAGE_EXTRA_ENTRIES {
+                guard.queue.pop_front();
+            }
+        }
+    }
+
+    /// Remove and return the oldest queued extra for `model_id` pushed
+    /// at or after `after_seq` (a `checkpoint()` taken before the call
+    /// started). Same-model entries pushed before `after_seq` are stale
+    /// (left undrained by an earlier call) and are purged rather than
+    /// paired. Returns `None` when no fresh entry exists.
+    /// Limitation: concurrent calls to the same model may still cross-pair
+    /// fresh extras (reasoning/cost only in effect, since main token
+    /// fields are authoritative from the paired entry); global sums remain
+    /// exact. Sequential stale pairing is prevented by the checkpoint.
+    pub fn take_since(&self, model_id: &str, after_seq: u64) -> Option<ProviderUsageExtra> {
+        let mut guard = self.state.lock().ok()?;
+        let mut fresh_at = None;
+        for (i, (seq, m, _)) in guard.queue.iter().enumerate() {
+            if m == model_id && *seq >= after_seq {
+                fresh_at = Some(i);
+                break;
+            }
+        }
+        // Purge stale same-model entries (before the checkpoint).
+        let fresh = fresh_at.and_then(|idx| guard.queue.remove(idx).map(|(_, _, e)| e));
+        guard
+            .queue
+            .retain(|(seq, m, _)| !(m == model_id && *seq < after_seq));
+        fresh
+    }
+}
+
 /// Per-thread accounting wrapper: `invoke_model` is called once per
 /// completion round for the thread captured at resolve time, which makes
 /// it the reliable seam for counting worker rounds and tokens into
-/// `thread_scopes`. (Counting in `resolve` itself would undercount: the
-/// resolved model is cached per driver residency. Counting from handle
-/// events undercounts too: late-attached handles do not reliably receive
-/// CompletionStarted/CompletionFinished.) Root threads delegate
-/// unchanged with no DB writes.
+/// `thread_scopes` AND for persisting per-call provider usage into
+/// `message_usage` (all threads). (Counting in `resolve` itself would
+/// undercount: the resolved model is cached per driver residency.
+/// Counting from handle events undercounts too: late-attached handles do
+/// not reliably receive CompletionStarted/CompletionFinished.)
+///
+/// Usage is queued at `StreamChunk::Final` — before upstream flushes
+/// the assistant turn into `append_messages` — and persisted by
+/// `append_messages` in the same transaction as that message insert
+/// (see `Db::queue_pending_usage`). Queueing is in-memory and cannot
+/// fail the stream, so a usage problem can never lose or delay the
+/// assistant message. Calls whose final chunk carries no usage queue
+/// nothing (never estimated).
+/// Worker `thread_scopes` rounds/total accounting stays worker-only.
 struct CountingProvider {
     inner: Arc<dyn ModelProvider>,
     db: crate::store::Db,
     thread_id: String,
+    usage_sink: Option<Arc<UsageExtraSink>>,
     is_worker: bool,
 }
 
@@ -100,19 +214,68 @@ impl ModelProvider for CountingProvider {
         model_id: &str,
         request: CompletionRequest,
     ) -> Result<ModelStream, CompletionError> {
-        if !self.is_worker {
-            return self.inner.invoke_model(model_id, request).await;
+        if self.is_worker {
+            let _ = self.db.add_child_usage(&self.thread_id, 1, 0);
         }
-        let _ = self.db.add_child_usage(&self.thread_id, 1, 0);
+        // Checkpoint BEFORE the inner call starts polling: only sink
+        // entries pushed during this call may pair with it. An undrained
+        // entry from an earlier call (stale sequence) is purged by
+        // `take_since`, never stolen by this same-model call.
+        let checkpoint = self.usage_sink.as_ref().map(|s| s.checkpoint());
         let inner_stream = self.inner.invoke_model(model_id, request).await?;
         let db = self.db.clone();
         let tid = self.thread_id.clone();
+        let model_id_owned = model_id.to_string();
+        let sink = self.usage_sink.clone();
+        let is_worker = self.is_worker;
         let stream = async_stream::stream! {
             let mut inner = inner_stream;
             while let Some(item) = futures_util::StreamExt::next(&mut inner).await {
                 if let Ok(StreamChunk::Final(fin)) = &item {
                     if let Some(u) = fin.usage {
-                        let _ = db.add_child_usage(&tid, 0, u.total_tokens);
+                        let extra = sink
+                            .as_ref()
+                            .and_then(|s| s.take_since(&model_id_owned, checkpoint.unwrap_or(0)));
+                        if is_worker {
+                            let worker_total = extra
+                                .as_ref()
+                                .and_then(|e| e.total_tokens)
+                                .unwrap_or(u.total_tokens);
+                            let _ = db.add_child_usage(&tid, 0, worker_total);
+                        }
+                        // Queue for the assistant message insert that owns
+                        // the ord (same transaction as the message). The
+                        // flush happens upstream after this Final chunk;
+                        // queueing is in-memory and cannot fail the stream.
+                        // Option fidelity: a matched sink entry is
+                        // authoritative for every field — unreported fields
+                        // stay None (SQL NULL), never the upstream Usage's
+                        // zero defaults. With no entry (provider reported
+                        // only via upstream Usage) those reported values
+                        // are used as-is.
+                        let rec = match &extra {
+                            Some(e) => crate::store::NewMessageUsage {
+                                model: model_id_owned.clone(),
+                                input_tokens: e.input_tokens,
+                                output_tokens: e.output_tokens,
+                                cache_read_tokens: e.cache_read_tokens,
+                                cache_write_tokens: e.cache_write_tokens,
+                                reasoning_tokens: e.reasoning_tokens,
+                                cost_usd: e.cost,
+                                created_at: crate::store::now_unix() as f64,
+                            },
+                            None => crate::store::NewMessageUsage {
+                                model: model_id_owned.clone(),
+                                input_tokens: Some(u.input_tokens),
+                                output_tokens: Some(u.output_tokens),
+                                cache_read_tokens: Some(u.cached_input_tokens),
+                                cache_write_tokens: None,
+                                reasoning_tokens: None,
+                                cost_usd: None,
+                                created_at: crate::store::now_unix() as f64,
+                            },
+                        };
+                        db.queue_pending_usage(&tid, rec);
                     }
                 }
                 yield item;
@@ -161,6 +324,7 @@ impl ModelSource for DynamicModelSource {
                 inner: provider,
                 db: self.db.clone(),
                 thread_id: thread_id.as_str().to_owned(),
+                usage_sink: self.registry.usage_sink(&provider_id),
                 is_worker,
             }),
             model_id: entry.model_id,
@@ -895,5 +1059,324 @@ mod tests {
             Some("/tmp/x.txt")
         );
         assert_eq!(parse_path_after("no path here", "read file"), None);
+    }
+
+    struct UsageFakeProvider {
+        usage: Option<Usage>,
+        extra: Option<ProviderUsageExtra>,
+        sink: Option<Arc<UsageExtraSink>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for UsageFakeProvider {
+        async fn list_models(
+            &self,
+        ) -> Result<Vec<ModelEntry>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(vec![ModelEntry {
+                model_id: "model-x".into(),
+                display_name: "Model X".into(),
+                context_window: 1000,
+                max_output_tokens: None,
+                supports_image_input: false,
+            }])
+        }
+
+        async fn invoke_model(
+            &self,
+            _model_id: &str,
+            _request: CompletionRequest,
+        ) -> Result<ModelStream, CompletionError> {
+            let usage = self.usage;
+            let extra = self.extra.clone();
+            let sink = self.sink.clone();
+            let stream = async_stream::stream! {
+                yield Ok(StreamChunk::Text("hello".into()));
+                if usage.is_some() {
+                    if let (Some(sink), Some(extra)) = (&sink, &extra) {
+                        sink.push("model-x", extra.clone());
+                    }
+                }
+                yield Ok(StreamChunk::Final(FinalResponse { usage }));
+            };
+            Ok(Box::pin(stream))
+        }
+    }
+
+    fn counting(fake: UsageFakeProvider, db: crate::store::Db) -> CountingProvider {
+        let sink = fake.sink.clone();
+        CountingProvider {
+            inner: Arc::new(fake),
+            db,
+            thread_id: "thread-u".into(),
+            usage_sink: sink,
+            is_worker: false,
+        }
+    }
+
+    /// Simulate upstream flushing the completed turn: appends the assistant
+    /// message, which persists any queued usage in the same transaction.
+    async fn flush_assistant(db: &crate::store::Db) {
+        use infinity_agent_core::message::InfinityMessage;
+        use infinity_agent_core::traits::ConversationStore;
+        use infinity_provider_protocol::message::{AssistantContent, Text};
+        let conv = crate::store::SqliteConversationStore::new(db.clone());
+        let tid = infinity_agent_core::ThreadId::from("thread-u".to_string());
+        let _ = conv.ensure_root_thread(&tid).await;
+        let assistant = InfinityMessage::Assistant {
+            content: AssistantContent::Text(Text {
+                text: "hello".into(),
+            }),
+        };
+        conv.append_messages(&tid, vec![(assistant, "d-flush".into())])
+            .await
+            .expect("flush append");
+    }
+
+    fn empty_request() -> CompletionRequest {
+        CompletionRequest {
+            preamble: None,
+            chat_history: vec![Message::user("hi")],
+            tools: vec![],
+            max_tokens: None,
+            additional_params: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn counting_provider_persists_final_usage_exactly() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::store::Db::open(&dir.path().join("t.db")).expect("open");
+        let sink = Arc::new(UsageExtraSink::new());
+        let fake = UsageFakeProvider {
+            usage: Some(Usage {
+                input_tokens: 120,
+                output_tokens: 45,
+                total_tokens: 165,
+                cached_input_tokens: 30,
+            }),
+            extra: Some(ProviderUsageExtra {
+                input_tokens: Some(120),
+                output_tokens: Some(45),
+                total_tokens: Some(165),
+                cache_read_tokens: Some(30),
+                cache_write_tokens: Some(11),
+                reasoning_tokens: Some(9),
+                cost: Some(0.0123),
+            }),
+            sink: Some(sink),
+        };
+        let provider = counting(fake, db.clone());
+        let mut stream = provider
+            .invoke_model("model-x", empty_request())
+            .await
+            .expect("invoke");
+        while stream.next().await.is_some() {}
+        flush_assistant(&db).await;
+
+        let totals = db.usage_totals().expect("totals");
+        assert_eq!(totals.api_calls, 1);
+        assert_eq!(totals.input_tokens, 120);
+        assert_eq!(totals.output_tokens, 45);
+        assert_eq!(totals.cache_read_tokens, 30);
+        assert_eq!(totals.cache_write_tokens, 11);
+        assert_eq!(totals.reasoning_tokens, 9);
+        assert_eq!(totals.cost_usd, Some(0.0123));
+
+        let by_model = db.usage_by_model().expect("by model");
+        assert_eq!(by_model.len(), 1);
+        assert_eq!(by_model[0].model, "model-x");
+        assert_eq!(by_model[0].sessions, 1);
+        assert_eq!(
+            db.usage_for_thread("thread-u").expect("thread").api_calls,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn counting_provider_without_usage_records_nothing() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::store::Db::open(&dir.path().join("t.db")).expect("open");
+        let fake = UsageFakeProvider {
+            usage: None,
+            extra: None,
+            sink: None,
+        };
+        let provider = counting(fake, db.clone());
+        let mut stream = provider
+            .invoke_model("model-x", empty_request())
+            .await
+            .expect("invoke");
+        let mut saw_text = false;
+        while let Some(item) = stream.next().await {
+            if matches!(item.expect("chunk"), StreamChunk::Text(_)) {
+                saw_text = true;
+            }
+        }
+        assert!(saw_text, "message stream unaffected");
+        flush_assistant(&db).await;
+        let totals = db.usage_totals().expect("totals");
+        assert_eq!(totals.api_calls, 0);
+        assert_eq!(totals.input_tokens, 0);
+        assert_eq!(totals.cost_usd, None);
+    }
+
+    type RawUsageRow = (
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<f64>,
+    );
+
+    /// Row-level read of the single persisted usage row for `thread_id`
+    /// (input, output, cache_read, cache_write, reasoning, cost), via a
+    /// second connection so NULL fidelity is asserted exactly as stored.
+    fn usage_row_raw(db: &crate::store::Db, thread_id: &str) -> RawUsageRow {
+        let conn = rusqlite::Connection::open(&db.path).expect("second conn");
+        conn.query_row(
+            "SELECT input_tokens, output_tokens, cache_read_tokens, \
+             cache_write_tokens, reasoning_tokens, cost_usd \
+             FROM message_usage WHERE thread_id=?1",
+            rusqlite::params![thread_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .expect("usage row")
+    }
+
+    #[tokio::test]
+    async fn counting_provider_partial_usage_persists_nulls() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::store::Db::open(&dir.path().join("t.db")).expect("open");
+        let sink = Arc::new(UsageExtraSink::new());
+        // Upstream Usage carries junk zeros/wrong values for unreported
+        // fields; the sink entry (partial: no output, no cache_read) is
+        // authoritative, so those fields must persist as NULL.
+        let fake = UsageFakeProvider {
+            usage: Some(Usage {
+                input_tokens: 999,
+                output_tokens: 888,
+                total_tokens: 1887,
+                cached_input_tokens: 777,
+            }),
+            extra: Some(ProviderUsageExtra {
+                input_tokens: Some(120),
+                output_tokens: None,
+                total_tokens: Some(165),
+                cache_read_tokens: None,
+                cache_write_tokens: Some(11),
+                reasoning_tokens: Some(9),
+                cost: Some(0.0123),
+            }),
+            sink: Some(sink),
+        };
+        let provider = counting(fake, db.clone());
+        let mut stream = provider
+            .invoke_model("model-x", empty_request())
+            .await
+            .expect("invoke");
+        while stream.next().await.is_some() {}
+        flush_assistant(&db).await;
+
+        let row = usage_row_raw(&db, "thread-u");
+        assert_eq!(row.0, Some(120), "input from sink entry");
+        assert_eq!(row.1, None, "unreported output must be NULL, not 888/0");
+        assert_eq!(row.2, None, "unreported cache_read must be NULL, not 777/0");
+        assert_eq!(row.3, Some(11));
+        assert_eq!(row.4, Some(9));
+        assert_eq!(row.5, Some(0.0123));
+    }
+
+    #[tokio::test]
+    async fn stale_sink_entry_cannot_pair_into_later_call() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::store::Db::open(&dir.path().join("t.db")).expect("open");
+        let sink = Arc::new(UsageExtraSink::new());
+        // Undrained leftover from an earlier (abandoned) same-model call.
+        sink.push(
+            "model-x",
+            ProviderUsageExtra {
+                reasoning_tokens: Some(999),
+                cost: Some(9.99),
+                ..Default::default()
+            },
+        );
+        // Later same-model call reports usage only via upstream Usage and
+        // pushes no sink entry of its own.
+        let fake = UsageFakeProvider {
+            usage: Some(Usage {
+                input_tokens: 120,
+                output_tokens: 45,
+                total_tokens: 165,
+                cached_input_tokens: 30,
+            }),
+            extra: None,
+            sink: Some(sink.clone()),
+        };
+        let provider = counting(fake, db.clone());
+        let mut stream = provider
+            .invoke_model("model-x", empty_request())
+            .await
+            .expect("invoke");
+        while stream.next().await.is_some() {}
+        flush_assistant(&db).await;
+
+        let row = usage_row_raw(&db, "thread-u");
+        assert_eq!(row.0, Some(120), "input falls back to upstream Usage");
+        assert_eq!(
+            row.4, None,
+            "stale reasoning=999 must not pair into this call"
+        );
+        assert_eq!(row.5, None, "stale cost=9.99 must not pair into this call");
+        assert_eq!(
+            sink.take_since("model-x", 0),
+            None,
+            "stale entry must be purged, not left queued"
+        );
+    }
+
+    #[test]
+    fn usage_extra_sink_is_bounded_and_checkpointed() {
+        let sink = UsageExtraSink::new();
+        for _ in 0..(MAX_USAGE_EXTRA_ENTRIES + 5) {
+            sink.push("model-x", ProviderUsageExtra::default());
+        }
+        let len = sink.state.lock().expect("lock").queue.len();
+        assert_eq!(len, MAX_USAGE_EXTRA_ENTRIES, "sink must be bounded");
+
+        // Checkpoint taken before a fresh push pairs with that push.
+        let cp = sink.checkpoint();
+        sink.push(
+            "model-y",
+            ProviderUsageExtra {
+                reasoning_tokens: Some(7),
+                ..Default::default()
+            },
+        );
+        let got = sink.take_since("model-y", cp).expect("fresh entry");
+        assert_eq!(got.reasoning_tokens, Some(7));
+        // A checkpoint taken after an entry was pushed makes it stale.
+        sink.push(
+            "model-y",
+            ProviderUsageExtra {
+                reasoning_tokens: Some(8),
+                ..Default::default()
+            },
+        );
+        let cp2 = sink.checkpoint();
+        assert_eq!(sink.take_since("model-y", cp2), None);
     }
 }

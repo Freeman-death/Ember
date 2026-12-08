@@ -313,11 +313,9 @@ async fn run_doctor(
 
     // Provider catalog (live; /models is public but we send the key if present).
     let mut registry = ProviderRegistry::new();
-    registry.register(
-        OPENROUTER_PROVIDER_ID,
-        "OpenRouter",
-        Arc::new(OpenRouterProvider::new(key.clone())),
-    );
+    let openrouter = Arc::new(OpenRouterProvider::new(key.clone()));
+    registry.register_usage_sink(OPENROUTER_PROVIDER_ID, openrouter.usage_sink());
+    registry.register(OPENROUTER_PROVIDER_ID, "OpenRouter", openrouter);
     if config.fake_model {
         registry.register(
             FAKE_PROVIDER_ID,
@@ -377,11 +375,9 @@ async fn run_list_models(config: &AppConfig, limit: usize, cli_provider: Option<
             Arc::new(ember::provider::ScriptedProvider::default()),
         );
     } else {
-        registry.register(
-            OPENROUTER_PROVIDER_ID,
-            "OpenRouter",
-            Arc::new(OpenRouterProvider::new(resolve_openrouter_key())),
-        );
+        let openrouter = Arc::new(OpenRouterProvider::new(resolve_openrouter_key()));
+        registry.register_usage_sink(OPENROUTER_PROVIDER_ID, openrouter.usage_sink());
+        registry.register(OPENROUTER_PROVIDER_ID, "OpenRouter", openrouter);
     }
     let provider_id = cli_provider
         .or_else(|| config.current_settings().provider_id)
