@@ -12,7 +12,10 @@
 //!   EMBER_SECURITY_SERVICE_TOKEN        required, >= 16 chars (Bearer token)
 //!   EMBER_SECURITY_SERVICE_TENANT       default "operator"
 //!   EMBER_SECURITY_SERVICE_DB           default <security data dir>/security-service.db
-//!   EMBER_SECURITY_SERVICE_ADDR         default 127.0.0.1:8090 (loopback)
+//!   EMBER_SECURITY_SERVICE_ADDR         default 127.0.0.1:8090 (loopback;
+//!                                       loopback/private/link-local IP
+//!                                       literals only — wildcard/public
+//!                                       binds are refused fail-closed)
 //!   EMBER_SECURITY_SERVICE_MAX_ATTEMPTS default 3 (1..=5)
 //!   EMBER_SECURITY_SERVICE_MAX_QUEUED   default 100
 //!   EMBER_SECURITY_SERVICE_MAX_RUNNING  default 4
@@ -28,7 +31,7 @@ use std::time::Duration;
 
 use ember::config::resolve_data_dir;
 use ember::security::resolve_security_data_dir;
-use ember::security_service::{serve_security, JobStore, ServiceConfig};
+use ember::security_service::{serve_security, validate_bind_addr, JobStore, ServiceConfig};
 
 fn service_db_path() -> PathBuf {
     if let Ok(v) = std::env::var("EMBER_SECURITY_SERVICE_DB") {
@@ -56,14 +59,10 @@ fn absolutize(p: &Path) -> PathBuf {
 }
 
 fn healthcheck(addr: &str) -> ExitCode {
-    let connect_addr = if let Some(rest) = addr.strip_prefix("0.0.0.0:") {
-        format!("127.0.0.1:{rest}")
-    } else if let Some(rest) = addr.strip_prefix("[::]:") {
-        format!("127.0.0.1:{rest}")
-    } else {
-        addr.to_string()
-    };
-    let Ok(mut stream) = TcpStream::connect(&connect_addr) else {
+    // `addr` has already passed validate_bind_addr (loopback/private
+    // literal only), so connect to it as-is; wildcard forms never reach
+    // here.
+    let Ok(mut stream) = TcpStream::connect(addr) else {
         return ExitCode::from(1);
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -84,10 +83,11 @@ fn healthcheck(addr: &str) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut addr = service_addr();
+    let mut healthcheck_flag = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--healthcheck" => return healthcheck(&addr),
+            "--healthcheck" => healthcheck_flag = true,
             "--addr" => {
                 let Some(v) = args.get(i + 1) else {
                     eprintln!("usage: ember-security-service --addr <addr>");
@@ -102,6 +102,19 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
+    }
+    // Fail closed on the bind address (both serve and healthcheck modes):
+    // loopback / RFC1918 private / link-local IP literal only — wildcard
+    // and public binds are refused before any socket or DB is touched.
+    let bind_addr = match validate_bind_addr(&addr) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("ember-security-service: refusing to start: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if healthcheck_flag {
+        return healthcheck(&addr);
     }
 
     let config = match ServiceConfig::from_env() {
@@ -132,7 +145,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let listener = match TcpListener::bind(&addr) {
+    let listener = match TcpListener::bind(bind_addr) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("ember-security-service: cannot bind {addr}: {e}");

@@ -40,8 +40,12 @@
 //!   burn the idempotency key.
 //! * Recovery: on open, `accepted` jobs promote to `queued` and `running`
 //!   jobs return to `queued` with class `worker_interrupted` (the
-//!   interrupted attempt was already counted at claim). Lease/checkpoint
-//!   fencing is M2 worker composition, out of scope here.
+//!   interrupted attempt was already counted at claim) — EXCEPT a job
+//!   interrupted at `attempts >= max_attempts`, which dead-letters visibly
+//!   on recovery instead of being requeued. The retry cap is a hard
+//!   ceiling in every layer (recovery, claim, fail): no path may run a job
+//!   past its snapshotted `max_attempts`. Lease/checkpoint fencing is M2
+//!   worker composition, out of scope here.
 //!
 //! Non-goals (later milestones): driving the real security loop (M2),
 //! isolation/deploy spec (M3), connectors (M4), ops/backup hardening (M5),
@@ -172,11 +176,23 @@ impl ServiceConfig {
         })
     }
 
-    /// Test/fixture convenience (never used for service startup).
+    /// Test/fixture convenience (never used for service startup). Fails
+    /// closed like startup: a short token or empty tenant panics here
+    /// rather than silently building a config `from_env` would refuse.
     pub fn new(token: impl Into<String>, tenant: impl Into<String>) -> Self {
+        let token = token.into();
+        let tenant = tenant.into();
+        assert!(
+            token.len() >= MIN_SECRET_LEN,
+            "ServiceConfig::new token must be at least {MIN_SECRET_LEN} chars"
+        );
+        assert!(
+            !tenant.trim().is_empty(),
+            "ServiceConfig::new tenant must be non-empty"
+        );
         Self {
-            token: token.into(),
-            tenant: tenant.into(),
+            token,
+            tenant,
             revision: "test".to_string(),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             max_queued: DEFAULT_MAX_QUEUED,
@@ -201,6 +217,35 @@ pub fn backoff_secs(attempts: i64) -> i64 {
         2 => 30,
         _ => 120,
     }
+}
+
+/// Validate a service bind address fail-closed (P7 section 5.x: loopback
+/// or private networks only in M1; deployment is a later approval).
+/// Accepts only an `IP:port` literal whose address is loopback, RFC1918
+/// private, or link-local. Wildcard (`0.0.0.0`/`[::]`), public, and
+/// hostname forms are refused — never resolved, so there is no
+/// DNS-rebinding gap between validation and bind.
+pub fn validate_bind_addr(addr: &str) -> Result<std::net::SocketAddr, ServiceError> {
+    use std::net::{IpAddr, SocketAddr};
+    let parsed: SocketAddr = addr.parse().map_err(|_| {
+        ServiceError::BadConfig(format!(
+            "bind address `{addr}` must be an IP:port literal (loopback/private only)"
+        ))
+    })?;
+    let allowed = match parsed.ip() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            // Loopback, unique-local fc00::/7, unicast link-local fe80::/10.
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    };
+    if !allowed {
+        return Err(ServiceError::BadConfig(format!(
+            "bind address `{addr}` refused: must be loopback, RFC1918 private, or link-local (wildcard/public bind is not permitted in M1)"
+        )));
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,6 +448,7 @@ impl JobStore {
                 expires_at INTEGER,
                 CHECK (attempts >= 0),
                 CHECK (max_attempts >= 1),
+                CHECK (attempts <= max_attempts),
                 CHECK (CASE WHEN state IN ('accepted', 'queued', 'running')
                             THEN finished_at IS NULL
                             ELSE finished_at IS NOT NULL END),
@@ -430,7 +476,12 @@ impl JobStore {
     }
 
     /// Restart recovery: accepted jobs promote to queued; jobs interrupted
-    /// mid-run return to queued with their attempt already counted.
+    /// mid-run return to queued with their attempt already counted —
+    /// EXCEPT jobs interrupted at `attempts >= max_attempts`, which
+    /// dead-letter visibly here (error class `worker_interrupted`) instead
+    /// of being requeued to run past their snapshot cap. Without this a
+    /// crash-looping worker would execute a job unboundedly on the final
+    /// attempt and never dead-letter (review round 1, BLOCKING-1).
     fn recover_on_open(&self, now: i64) -> Result<(), ServiceError> {
         let mut conn = self.lock()?;
         let tx = conn
@@ -442,6 +493,16 @@ impl JobStore {
             params![now],
         )
         .map_err(|e| ServiceError::Db(e.to_string()))?;
+        // Exhausted first: interrupted at the cap dead-letters, visibly.
+        tx.execute(
+            "UPDATE security_jobs \
+             SET state = 'dead_lettered', updated_at = ?1, finished_at = ?1, \
+                 last_error_class = 'worker_interrupted' \
+             WHERE state = 'running' AND attempts >= max_attempts",
+            params![now],
+        )
+        .map_err(|e| ServiceError::Db(e.to_string()))?;
+        // Remaining interrupted jobs (attempts remain) requeue as before.
         tx.execute(
             "UPDATE security_jobs \
              SET state = 'queued', updated_at = ?1, \
@@ -580,8 +641,11 @@ impl JobStore {
     }
 
     /// Atomically claim the oldest due queued job for the tenant:
-    /// expired jobs are dropped first, per-tenant running cap applies,
-    /// and claiming increments the attempt counter.
+    /// expired jobs are dropped first, exhausted jobs (attempts at cap,
+    /// e.g. legacy rows requeued before the recovery fix) dead-letter
+    /// visibly and are never claimed, the per-tenant running cap applies,
+    /// and claiming increments the attempt counter — never past the
+    /// job's snapshotted `max_attempts`.
     pub fn claim_next(
         &self,
         tenant: &str,
@@ -601,6 +665,18 @@ impl JobStore {
             params![now, tenant],
         )
         .map_err(|e| ServiceError::Db(e.to_string()))?;
+        // Defense in depth for BLOCKING-1: any queued/accepted row already
+        // at its cap (however it got there) dead-letters instead of running
+        // again; the prior error class is preserved when one is recorded.
+        tx.execute(
+            "UPDATE security_jobs \
+             SET state = 'dead_lettered', updated_at = ?1, finished_at = ?1, \
+                 last_error_class = COALESCE(last_error_class, 'retry_exhausted') \
+             WHERE tenant = ?2 AND state IN ('accepted', 'queued') \
+               AND attempts >= max_attempts",
+            params![now, tenant],
+        )
+        .map_err(|e| ServiceError::Db(e.to_string()))?;
         let running: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM security_jobs WHERE tenant = ?1 AND state = 'running'",
@@ -616,8 +692,9 @@ impl JobStore {
             .query_row(
                 "SELECT job_id FROM security_jobs \
                  WHERE tenant = ?1 AND state = 'queued' \
+                   AND attempts < max_attempts \
                    AND (next_attempt_at IS NULL OR next_attempt_at <= ?2) \
-                 ORDER BY created_at, job_id LIMIT 1",
+                 ORDER BY created_at, rowid LIMIT 1",
                 params![tenant, now],
                 |r| r.get(0),
             )
@@ -632,7 +709,8 @@ impl JobStore {
                 "UPDATE security_jobs \
                  SET state = 'running', attempts = attempts + 1, updated_at = ?1, \
                      started_at = COALESCE(started_at, ?1), next_attempt_at = NULL \
-                 WHERE tenant = ?2 AND job_id = ?3 AND state = 'queued'",
+                 WHERE tenant = ?2 AND job_id = ?3 AND state = 'queued' \
+                   AND attempts < max_attempts",
                 params![now, tenant, job_id],
             )
             .map_err(|e| ServiceError::Db(e.to_string()))?;
@@ -691,24 +769,42 @@ impl JobStore {
             )));
         }
         if current.attempts >= current.max_attempts {
-            conn.execute(
-                "UPDATE security_jobs \
-                 SET state = 'dead_lettered', updated_at = ?1, finished_at = ?1, \
-                     last_error_class = ?2 \
-                 WHERE tenant = ?3 AND job_id = ?4 AND state = 'running'",
-                params![now, error_class, tenant, job_id],
-            )
-            .map_err(|e| ServiceError::Db(e.to_string()))?;
+            let changed = conn
+                .execute(
+                    "UPDATE security_jobs \
+                     SET state = 'dead_lettered', updated_at = ?1, finished_at = ?1, \
+                         last_error_class = ?2 \
+                     WHERE tenant = ?3 AND job_id = ?4 AND state = 'running'",
+                    params![now, error_class, tenant, job_id],
+                )
+                .map_err(|e| ServiceError::Db(e.to_string()))?;
+            if changed != 1 {
+                return Err(Self::transition_refusal(
+                    &conn,
+                    tenant,
+                    job_id,
+                    "fail_transient",
+                )?);
+            }
         } else {
             let due = now + backoff_secs(current.attempts);
-            conn.execute(
-                "UPDATE security_jobs \
-                 SET state = 'queued', updated_at = ?1, next_attempt_at = ?2, \
-                     last_error_class = ?3 \
-                 WHERE tenant = ?4 AND job_id = ?5 AND state = 'running'",
-                params![now, due, error_class, tenant, job_id],
-            )
-            .map_err(|e| ServiceError::Db(e.to_string()))?;
+            let changed = conn
+                .execute(
+                    "UPDATE security_jobs \
+                     SET state = 'queued', updated_at = ?1, next_attempt_at = ?2, \
+                         last_error_class = ?3 \
+                     WHERE tenant = ?4 AND job_id = ?5 AND state = 'running'",
+                    params![now, due, error_class, tenant, job_id],
+                )
+                .map_err(|e| ServiceError::Db(e.to_string()))?;
+            if changed != 1 {
+                return Err(Self::transition_refusal(
+                    &conn,
+                    tenant,
+                    job_id,
+                    "fail_transient",
+                )?);
+            }
         }
         Self::fetch(&conn, tenant, job_id)?
             .ok_or(ServiceError::Db("job vanished after failure".into()))
@@ -800,7 +896,7 @@ impl JobStore {
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT {COLUMNS} FROM security_jobs \
-                     WHERE tenant = ?1 AND state = ?2 ORDER BY created_at, job_id LIMIT ?3"
+                     WHERE tenant = ?1 AND state = ?2 ORDER BY created_at, rowid LIMIT ?3"
                 ))
                 .map_err(|e| ServiceError::Db(e.to_string()))?;
             let rows = stmt
@@ -813,7 +909,7 @@ impl JobStore {
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT {COLUMNS} FROM security_jobs \
-                     WHERE tenant = ?1 ORDER BY created_at, job_id LIMIT ?2"
+                     WHERE tenant = ?1 ORDER BY created_at, rowid LIMIT ?2"
                 ))
                 .map_err(|e| ServiceError::Db(e.to_string()))?;
             let rows = stmt
