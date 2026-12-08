@@ -7,8 +7,12 @@
 //!     from `running` with a stored result reference;
 //! (4) cancel-before-start, retry-cap -> visible dead-letter, expired-scope
 //!     drop at pickup, overload backpressure (key not burned);
-//! (5) restart persistence of queue states incl. mid-run recovery;
-//! (6) one real loopback TCP pass through the serve loop.
+//! (5) restart persistence of queue states incl. mid-run recovery, and a
+//! crash at exactly `max_attempts` dead-letters on reopen (never runs
+//! attempt max+1);
+//! (6) one real loopback TCP pass through the serve loop;
+//! (7) bind-address validation: loopback/private literals only, wildcard/
+//! public refused fail-closed at the library and in the binary.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,7 +23,8 @@ use std::time::Duration;
 
 use ember::ingress::{HttpRequest, HttpResponse};
 use ember::security_service::{
-    handle_service, serve_security, JobState, JobStore, ServiceConfig, ServiceError, SubmitJob,
+    handle_service, serve_security, validate_bind_addr, JobState, JobStore, ServiceConfig,
+    ServiceError, SubmitJob,
 };
 
 const TOKEN: &str = "test-security-service-token-01";
@@ -679,4 +684,208 @@ fn p7_real_loopback_tcp_submit_and_status_round_trip() {
     stop.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(addr);
     handle.join().expect("serve thread");
+}
+
+/// Regression (review round 1, BLOCKING-1): a worker that crashes mid-run
+/// on the FINAL attempt must dead-letter on restart — the old recovery
+/// requeued it to attempts==max, and the next claim ran attempt max+1,
+/// so a crash-looping worker executed the job unboundedly and never
+/// dead-lettered. Now recovery dead-letters attempts>=max visibly and no
+/// layer ever increments past the snapshot cap.
+#[test]
+fn p7_crash_at_exactly_max_attempts_dead_letters_on_restart_never_runs_max_plus_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("security-service.db");
+
+    let job_id;
+    {
+        let s = JobStore::open(&db).expect("open");
+        job_id = s
+            .submit(
+                TENANT,
+                "k-crash-max",
+                &submit_req("k-crash-max"),
+                3,
+                100,
+                100,
+            )
+            .expect("submit")
+            .job
+            .job_id;
+        // Attempts 1 and 2 fail transiently (backoff 5s, then 30s).
+        let c1 = s.claim_next(TENANT, 4, 100).expect("claim").expect("job");
+        assert_eq!(c1.attempts, 1);
+        s.fail_transient(TENANT, &job_id, "store_busy", 100)
+            .expect("fail 1");
+        let c2 = s.claim_next(TENANT, 4, 105).expect("claim").expect("job");
+        assert_eq!(c2.attempts, 2);
+        s.fail_transient(TENANT, &job_id, "store_busy", 105)
+            .expect("fail 2");
+        // Attempt 3 (the cap) starts, then the worker "crashes": the store
+        // is dropped with the job still `running` at attempts==max.
+        let c3 = s.claim_next(TENANT, 4, 135).expect("claim").expect("job");
+        assert_eq!(c3.attempts, 3);
+        assert_eq!(c3.state, JobState::Running);
+    }
+
+    // Restart: recovery must dead-letter it, not requeue it.
+    let s = JobStore::open(&db).expect("reopen");
+    let crashed = s.get(TENANT, &job_id).expect("get").expect("job");
+    assert_eq!(
+        crashed.state,
+        JobState::DeadLettered,
+        "crash at attempts==max must dead-letter on reopen (was: requeued, then ran attempt 4)"
+    );
+    assert_eq!(
+        crashed.attempts, 3,
+        "attempts never exceed the snapshot cap"
+    );
+    assert_eq!(
+        crashed.last_error_class.as_deref(),
+        Some("worker_interrupted")
+    );
+    assert!(crashed.finished_at.is_some());
+    assert_eq!(crashed.result_ref, None);
+    assert!(!crashed.is_completed());
+
+    // Visible in dead letters, and no fourth attempt ever happens.
+    let dead = s.dead_letters(TENANT).expect("dead letters");
+    assert_eq!(dead.len(), 1);
+    assert_eq!(dead[0].job_id, job_id);
+    assert!(s.claim_next(TENANT, 4, 1_000_000).expect("claim").is_none());
+    let after = s.get(TENANT, &job_id).expect("get").expect("job");
+    assert_eq!(after.state, JobState::DeadLettered);
+    assert_eq!(after.attempts, 3);
+
+    // A second restart keeps it dead-lettered at exactly the cap.
+    drop(s);
+    let s = JobStore::open(&db).expect("reopen twice");
+    let again = s.get(TENANT, &job_id).expect("get").expect("job");
+    assert_eq!(again.state, JobState::DeadLettered);
+    assert_eq!(again.attempts, 3);
+    assert!(s.claim_next(TENANT, 4, 2_000_000).expect("claim").is_none());
+}
+
+/// Review round 1, REQUIRED-2: the bind address is validated fail-closed
+/// (loopback / RFC1918 private / link-local literals only, per P7 section
+/// 5.x loopback-or-private); wildcard and public binds are refused at the
+/// library layer and by the binary before any socket is bound.
+#[test]
+fn p7_bind_address_validation_refuses_wildcard_and_public() {
+    for ok in [
+        "127.0.0.1:8090",
+        "[::1]:8090",
+        "192.168.1.10:8090",
+        "10.0.0.5:8090",
+        "172.16.0.2:8090",
+        "172.31.255.254:8090",
+        "169.254.1.1:8090",
+        "[fd00::1]:8090",
+        "[fe80::1]:8090",
+    ] {
+        assert!(
+            validate_bind_addr(ok).is_ok(),
+            "loopback/private/link-local must be accepted: {ok}"
+        );
+    }
+    for bad in [
+        "0.0.0.0:8090",
+        "[::]:8090",
+        "8.8.8.8:8090",
+        "203.0.113.5:8090",
+        "172.32.0.1:8090", // just outside RFC1918 172.16/12
+        "localhost:8090",  // hostname: refused, never resolved
+        "127.0.0.1",       // no port
+        "",
+    ] {
+        assert!(
+            matches!(validate_bind_addr(bad), Err(ServiceError::BadConfig(_))),
+            "wildcard/public/malformed must be refused: {bad:?} -> {:?}",
+            validate_bind_addr(bad)
+        );
+    }
+
+    // The binary itself refuses a wildcard bind fail-closed (exit 2)
+    // instead of listening on all interfaces.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ember-security-service"))
+        .args(["--addr", "0.0.0.0:18099"])
+        .env("EMBER_SECURITY_SERVICE_TOKEN", TOKEN)
+        .env("EMBER_SECURITY_SERVICE_DB", dir.path().join("svc.db"))
+        .env_remove("EMBER_SECURITY_SERVICE_ADDR")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn binary");
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait().expect("try_wait") {
+            Some(_) => break,
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            None => {
+                let _ = child.kill();
+                panic!("binary did not exit promptly on wildcard bind refusal");
+            }
+        }
+    }
+    let out = child.wait_with_output().expect("wait output");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "wildcard bind must exit 2: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to start"),
+        "binary must refuse fail-closed: {stderr}"
+    );
+}
+
+/// Boundary semantics (review suggestion): the per-tenant running cap
+/// blocks a claim while another job runs, and a job expiring at exactly
+/// `expires_at == now` is dropped at pickup (expiry is inclusive).
+#[test]
+fn p7_running_cap_and_expiry_equality_boundaries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s = store(dir.path());
+
+    // Running cap = 1: first claim runs, second claim is refused (None)
+    // while the first is running; the queued job is untouched.
+    let a = s
+        .submit(TENANT, "k-cap-a", &submit_req("k-cap-a"), 3, 100, 100)
+        .expect("submit a")
+        .job;
+    let b = s
+        .submit(TENANT, "k-cap-b", &submit_req("k-cap-b"), 3, 100, 101)
+        .expect("submit b")
+        .job;
+    let first = s.claim_next(TENANT, 1, 200).expect("claim").expect("job");
+    assert_eq!(first.job_id, a.job_id);
+    assert!(
+        s.claim_next(TENANT, 1, 201).expect("claim").is_none(),
+        "running cap reached: no second claim"
+    );
+    let b_now = s.get(TENANT, &b.job_id).expect("get").expect("job b");
+    assert_eq!(b_now.state, JobState::Queued);
+    assert_eq!(b_now.attempts, 0);
+    // Freeing the running slot (completion) lets the next claim proceed.
+    s.complete(TENANT, &a.job_id, "result-ref-cap", 202)
+        .expect("complete a");
+    let second = s.claim_next(TENANT, 1, 203).expect("claim").expect("job");
+    assert_eq!(second.job_id, b.job_id);
+
+    // Expiry equality: expires_at == pickup time drops the job.
+    let mut req = submit_req("k-exp-eq");
+    req.expires_at = Some(1_000);
+    let exp = s
+        .submit(TENANT, "k-exp-eq", &req, 3, 100, 900)
+        .expect("submit exp")
+        .job;
+    assert!(s.claim_next(TENANT, 4, 1_000).expect("claim").is_none());
+    let dropped = s.get(TENANT, &exp.job_id).expect("get").expect("job");
+    assert_eq!(dropped.state, JobState::ExpiredDropped);
+    assert_eq!(dropped.attempts, 0);
 }
