@@ -115,6 +115,25 @@ pub fn run_job_worker(args: &[String]) -> i32 {
         eprintln!("job-worker: missing required --db/--thread-id/--job-id");
         return 2;
     }
+    // Reciprocal mode-separation guard: a directly invoked worker must
+    // not open a security-mode database as personal state.
+    {
+        let db_path_buf = std::path::PathBuf::from(&db_path);
+        let personal_dir = crate::config::resolve_data_dir();
+        if let Err(e) = crate::security::assert_mode_separation(
+            &personal_dir,
+            &db_path_buf,
+            &crate::security::SecurityConfig::resolve(),
+        ) {
+            eprintln!(
+                "job-worker: {} code={} next: {}",
+                e,
+                e.code(),
+                e.next_action()
+            );
+            return 1;
+        }
+    }
     let db = match Db::open(std::path::Path::new(&db_path)) {
         Ok(d) => d,
         Err(e) => {

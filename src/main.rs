@@ -196,9 +196,18 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     Ok(cli)
 }
 
-fn build_config(cli: &Cli) -> AppConfig {
+fn build_config(cli: &Cli) -> Result<AppConfig, ember::security::ScopeError> {
     let data_dir = resolve_data_dir();
     let db_path = resolve_db_path(&data_dir);
+    // Reciprocal mode-separation guard (P5 M1 B2): personal entrypoints
+    // refuse before reading personal settings or creating the data dir
+    // when the configured personal roots overlap the security roots.
+    // A no-op when security mode is unused (disjoint sibling defaults).
+    ember::security::assert_mode_separation(
+        &data_dir,
+        &db_path,
+        &ember::security::SecurityConfig::resolve(),
+    )?;
     let workspace = cli
         .workspace
         .clone()
@@ -227,7 +236,7 @@ fn build_config(cli: &Cli) -> AppConfig {
         }
     };
     let _ = std::fs::create_dir_all(&data_dir);
-    AppConfig {
+    Ok(AppConfig {
         data_dir,
         db_path,
         workspace,
@@ -236,7 +245,7 @@ fn build_config(cli: &Cli) -> AppConfig {
         permission_mode,
         settings: Arc::new(Mutex::new(settings)),
         budget: BudgetConfig::from_env(),
-    }
+    })
 }
 
 fn print_stats(label: &str, stats: &TurnStats) {
@@ -618,7 +627,18 @@ async fn run_repl(session: &mut Session) -> i32 {
 }
 
 async fn run_async(cli: Cli) -> i32 {
-    let config = build_config(&cli);
+    let config = match build_config(&cli) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "personal: {} code={} next: {}",
+                e,
+                e.code(),
+                e.next_action()
+            );
+            return 1;
+        }
+    };
     if cli.doctor {
         return run_doctor(&config, cli.provider.clone(), cli.model.clone()).await;
     }
@@ -716,6 +736,21 @@ fn run_workflow_cli(args: &[String]) -> i32 {
     let rest = &args[1..];
     let data_dir = resolve_data_dir();
     let db_path = resolve_db_path(&data_dir);
+    // Reciprocal mode-separation guard (P5 M1 B2): workflow bypasses
+    // build_config, so refuse here before Db::open creates anything.
+    if let Err(e) = ember::security::assert_mode_separation(
+        &data_dir,
+        &db_path,
+        &ember::security::SecurityConfig::resolve(),
+    ) {
+        eprintln!(
+            "workflow: {} code={} next: {}",
+            e,
+            e.code(),
+            e.next_action()
+        );
+        return 1;
+    }
     let db = match Db::open(&db_path) {
         Ok(db) => db,
         Err(e) => {
@@ -846,14 +881,14 @@ fn run_workflow_cli(args: &[String]) -> i32 {
 /// the authorized path, and opens nothing.
 fn run_security_cli(args: &[String]) -> i32 {
     use ember::security::{
-        assert_mode_separation, ExpectedScope, FixedClock, ScopeError, SecurityConfig, SecurityDb,
-        SystemClock,
+        assert_mode_separation, load_security_settings, Clock, ExpectedScope, FixedClock,
+        ScopeError, SecurityConfig, SecurityDb, SystemClock,
     };
     let cmd = match args.first() {
         Some(c) => c.as_str(),
         None => {
             eprintln!(
-                "usage: ember security <status|validate-scope> [--json] [--manifest PATH --root DIR --owner ID --workspace-id ID --input REL --revision REV [--activity import] [--now UNIX]]"
+                "usage: ember security <status|validate-scope> [--json] [--manifest PATH --root DIR --input REL --revision REV [--owner ID --workspace-id ID] [--activity import] [--now UNIX (test-only FixedClock; requires EMBER_SECURITY_ALLOW_FIXED_CLOCK=1)]]"
             );
             return 2;
         }
@@ -872,14 +907,15 @@ fn run_security_cli(args: &[String]) -> i32 {
         );
         return 1;
     }
-    let record_refusal = |err: &ScopeError, at: i64| match SecurityDb::open(&cfg.db_path) {
-        Ok(db) => {
-            if let Err(re) = db.record_refusal(err.code(), None, at) {
-                eprintln!("security: refusal record failed: {re}");
+    let record_refusal =
+        |err: &ScopeError, hash: Option<&str>, at: i64| match SecurityDb::open(&cfg.db_path) {
+            Ok(db) => {
+                if let Err(re) = db.record_refusal(err.code(), hash, at) {
+                    eprintln!("security: refusal record failed: {re}");
+                }
             }
-        }
-        Err(re) => eprintln!("security: refusal record unavailable: {re}"),
-    };
+            Err(re) => eprintln!("security: refusal record unavailable: {re}"),
+        };
     match cmd {
         "status" => {
             let db_exists = cfg.db_path.exists();
@@ -908,24 +944,22 @@ fn run_security_cli(args: &[String]) -> i32 {
             0
         }
         "validate-scope" => {
-            let usage = "validate-scope requires --manifest PATH --root DIR --owner ID --workspace-id ID --input REL --revision REV";
-            let (manifest, root, owner, workspace_id, input, revision) = {
+            let usage = "validate-scope requires --manifest PATH --root DIR --input REL --revision REV [--owner ID --workspace-id ID] [--now UNIX (test-only; requires EMBER_SECURITY_ALLOW_FIXED_CLOCK=1)]";
+            let (manifest, root, input, revision) = {
                 let m = workflow_flag(rest, "manifest");
                 let r = workflow_flag(rest, "root");
-                let o = workflow_flag(rest, "owner");
-                let w = workflow_flag(rest, "workspace-id");
                 let i = workflow_flag(rest, "input");
                 let rev = workflow_flag(rest, "revision");
-                match (m, r, o, w, i, rev) {
-                    (Some(m), Some(r), Some(o), Some(w), Some(i), Some(rev)) => {
-                        (m, r, o, w, i, rev)
-                    }
+                match (m, r, i, rev) {
+                    (Some(m), Some(r), Some(i), Some(rev)) => (m, r, i, rev),
                     _ => {
                         eprintln!("security: {usage}");
                         return 2;
                     }
                 }
             };
+            let owner_flag = workflow_flag(rest, "owner");
+            let workspace_flag = workflow_flag(rest, "workspace-id");
             let activity = workflow_flag(rest, "activity").unwrap_or_else(|| "import".into());
             let now_opt = match workflow_flag(rest, "now") {
                 Some(v) => match v.parse::<i64>() {
@@ -937,10 +971,83 @@ fn run_security_cli(args: &[String]) -> i32 {
                 },
                 None => None,
             };
+            // `--now` selects the injectable FixedClock. In the CLI it is a
+            // test/diagnostic override only — never a silent production
+            // clock — so it requires an explicit env opt-in, is labeled in
+            // every output, and never pollutes the audit row timestamp.
+            if now_opt.is_some() && !env_flag("EMBER_SECURITY_ALLOW_FIXED_CLOCK") {
+                eprintln!(
+                    "security: --now is a test-only FixedClock override; set EMBER_SECURITY_ALLOW_FIXED_CLOCK=1 to enable it"
+                );
+                return 2;
+            }
+            let clock_source = if now_opt.is_some() {
+                "fixed_test_override"
+            } else {
+                "system"
+            };
+            let audit_at = SystemClock.now_unix();
+            let emit_refused = |e: &ScopeError, hash: Option<&str>, vnow: i64| {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "mode": "security",
+                            "result": "refused",
+                            "code": e.code(),
+                            "error": e.to_string(),
+                            "next_action": e.next_action(),
+                            "manifest_hash": hash,
+                            "clock_source": clock_source,
+                            "validation_now_unix": vnow,
+                            "evidence_opened": false,
+                        })
+                    );
+                } else {
+                    eprintln!(
+                        "security: scope refused code={} error={} next: {} clock_source={} validation_now_unix={}",
+                        e.code(),
+                        e,
+                        e.next_action(),
+                        clock_source,
+                        vnow
+                    );
+                }
+            };
+            // Authoritative expected owner/workspace come from the
+            // security-root settings file (fail closed if missing or
+            // malformed). `--owner`/`--workspace-id` are optional
+            // assertions only: a flag conflicting with settings refuses
+            // before the manifest is read, and never overrides settings.
+            let settings = match load_security_settings(&cfg.settings_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    let vnow = now_opt.unwrap_or(audit_at);
+                    record_refusal(&e, None, audit_at);
+                    emit_refused(&e, None, vnow);
+                    return 1;
+                }
+            };
+            for (flag_val, configured, label) in [
+                (&owner_flag, &settings.owner, "owner"),
+                (&workspace_flag, &settings.workspace_id, "workspace-id"),
+            ] {
+                if let Some(fv) = flag_val {
+                    if fv != configured {
+                        let e = ScopeError::Settings(format!(
+                            "--{label} conflicts with configured security settings {label}"
+                        ));
+                        let vnow = now_opt.unwrap_or(audit_at);
+                        record_refusal(&e, None, audit_at);
+                        emit_refused(&e, None, vnow);
+                        return 1;
+                    }
+                }
+            }
             let root_path = PathBuf::from(&root);
             let expected = ExpectedScope {
-                owner: &owner,
-                workspace_id: &workspace_id,
+                owner: &settings.owner,
+                workspace_id: &settings.workspace_id,
                 authorized_root: &root_path,
             };
             // Validate once (manifest read only), then gate activity/input
@@ -951,19 +1058,26 @@ fn run_security_cli(args: &[String]) -> i32 {
                     None => Box::new(SystemClock),
                 };
                 let a = clock_box.now_unix();
-                match ember::security::load_and_validate(
+                match ember::security::load_and_validate_detailed(
                     &PathBuf::from(&manifest),
                     &expected,
                     &*clock_box,
                 ) {
                     Ok(v) => {
+                        let hash = v.manifest_hash().to_owned();
                         // Full gate re-check (activity/input) with no-read opener.
                         match v.with_evidence(&activity, &input, &revision, |p| p) {
                             Ok(_) => (Ok(v), a),
-                            Err(e) => (Err(e), a),
+                            Err(e) => (
+                                Err(ember::security::ScopeFailure {
+                                    error: e,
+                                    manifest_hash: Some(hash),
+                                }),
+                                a,
+                            ),
                         }
                     }
-                    Err(e) => (Err(e), a),
+                    Err(f) => (Err(f), a),
                 }
             };
             match validated {
@@ -977,6 +1091,8 @@ fn run_security_cli(args: &[String]) -> i32 {
                                 "manifest_hash": v.manifest_hash(),
                                 "owner": v.owner(),
                                 "workspace_id": v.workspace_id(),
+                                "clock_source": clock_source,
+                                "validation_now_unix": at,
                                 "evidence_opened": false,
                             })
                         );
@@ -984,32 +1100,15 @@ fn run_security_cli(args: &[String]) -> i32 {
                         println!("mode: security");
                         println!("result: valid");
                         println!("manifest_hash: {}", v.manifest_hash());
+                        println!("clock_source: {clock_source}");
+                        println!("validation_now_unix: {at}");
                         println!("evidence_opened: false");
                     }
                     0
                 }
-                Err(e) => {
-                    record_refusal(&e, at);
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::json!({
-                                "mode": "security",
-                                "result": "refused",
-                                "code": e.code(),
-                                "error": e.to_string(),
-                                "next_action": e.next_action(),
-                                "evidence_opened": false,
-                            })
-                        );
-                    } else {
-                        eprintln!(
-                            "security: scope refused code={} error={} next: {}",
-                            e.code(),
-                            e,
-                            e.next_action()
-                        );
-                    }
+                Err(f) => {
+                    record_refusal(&f.error, f.manifest_hash.as_deref(), audit_at);
+                    emit_refused(&f.error, f.manifest_hash.as_deref(), at);
                     1
                 }
             }

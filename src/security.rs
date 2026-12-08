@@ -114,7 +114,7 @@ impl SecurityConfig {
 }
 
 /// Lexically normalized absolute path (`.`/`..` resolved without touching
-/// the filesystem). Used only for overlap comparison of configured roots.
+/// the filesystem). Used as a final idempotent pass over canonical forms.
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -138,27 +138,125 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(&b) || b.starts_with(&a)
 }
 
+fn absolutize(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+/// Physical resolution without creating anything: absolutize against `cwd`,
+/// then walk components left-to-right maintaining a symlink-free prefix.
+/// Existing components are canonicalized (so case-variant names on
+/// case-insensitive filesystems converge); symlinks (including dangling
+/// ones and the final component) are followed via `read_link`; the first
+/// missing component switches to appending the remainder lexically with
+/// `..` popping the already-resolved prefix. `..` after a symlink therefore
+/// pops the *target's* parent, matching filesystem semantics. Fails closed
+/// on symlink loops or unstatable existing prefixes.
+fn canonicalize_existing_prefix(path: &Path, cwd: &Path) -> Result<PathBuf, ScopeError> {
+    resolve_canonical(&absolutize(path, cwd), 0)
+}
+
+fn resolve_canonical(abs: &Path, depth: usize) -> Result<PathBuf, ScopeError> {
+    if depth > 40 {
+        return Err(ScopeError::Separation(
+            "symlink loop in configured path".into(),
+        ));
+    }
+    let comps: Vec<Component<'_>> = abs.components().collect();
+    let mut cur = PathBuf::from("/");
+    let mut i = 0;
+    while i < comps.len() {
+        match &comps[i] {
+            Component::RootDir => cur = PathBuf::from("/"),
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(name) => {
+                let candidate = cur.join(name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = std::fs::read_link(&candidate).map_err(|e| {
+                            ScopeError::Separation(format!(
+                                "cannot read link {}: {e}",
+                                candidate.display()
+                            ))
+                        })?;
+                        let target_abs = absolutize(&target, &cur);
+                        cur = resolve_canonical(&target_abs, depth + 1)?;
+                    }
+                    Ok(_) => {
+                        cur = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        for comp in &comps[i..] {
+                            match comp {
+                                Component::Normal(n) => cur.push(n),
+                                Component::ParentDir => {
+                                    cur.pop();
+                                }
+                                Component::CurDir => {}
+                                Component::RootDir => cur = PathBuf::from("/"),
+                                Component::Prefix(p) => cur.push(p.as_os_str()),
+                            }
+                        }
+                        return Ok(cur);
+                    }
+                    Err(e) => {
+                        return Err(ScopeError::Separation(format!(
+                            "cannot stat configured path {}: {e}",
+                            candidate.display()
+                        )))
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(cur)
+}
+
 /// Fail closed if the security roots overlap the personal roots in either
-/// direction. Pure path comparison: opens nothing, creates nothing.
+/// direction. All five configured paths (both modes' root/db/settings) are
+/// canonicalized physically first — relative, `../`, and symlink spellings
+/// of the same location compare equal — before overlap is decided. Opens
+/// nothing for writing and creates nothing.
 pub fn assert_mode_separation(
     personal_dir: &Path,
     personal_db: &Path,
     security: &SecurityConfig,
 ) -> Result<(), ScopeError> {
-    if paths_overlap(personal_dir, &security.data_dir) {
+    let cwd = std::env::current_dir()
+        .map_err(|e| ScopeError::Separation(format!("cannot resolve current directory: {e}")))?;
+    assert_mode_separation_with_cwd(personal_dir, personal_db, security, &cwd)
+}
+
+fn assert_mode_separation_with_cwd(
+    personal_dir: &Path,
+    personal_db: &Path,
+    security: &SecurityConfig,
+    cwd: &Path,
+) -> Result<(), ScopeError> {
+    let pd = canonicalize_existing_prefix(personal_dir, cwd)?;
+    let pdb = canonicalize_existing_prefix(personal_db, cwd)?;
+    let sd = canonicalize_existing_prefix(&security.data_dir, cwd)?;
+    let sdb = canonicalize_existing_prefix(&security.db_path, cwd)?;
+    let sset = canonicalize_existing_prefix(&security.settings_path, cwd)?;
+    if paths_overlap(&pd, &sd) {
         return Err(ScopeError::Separation(
             "security data root overlaps personal data root".into(),
         ));
     }
-    if paths_overlap(personal_dir, &security.db_path)
-        || paths_overlap(personal_db, &security.data_dir)
-        || security.db_path == personal_db
-    {
+    if paths_overlap(&pd, &sdb) || paths_overlap(&pdb, &sd) || sdb == pdb {
         return Err(ScopeError::Separation(
             "security database path overlaps personal state".into(),
         ));
     }
-    if paths_overlap(personal_dir, &security.settings_path) {
+    if paths_overlap(&pd, &sset) {
         return Err(ScopeError::Separation(
             "security settings path overlaps personal state".into(),
         ));
@@ -178,6 +276,18 @@ pub struct SecuritySettings {
 }
 
 pub fn load_security_settings(path: &Path) -> Result<SecuritySettings, ScopeError> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| ScopeError::Settings(format!("cannot read security settings: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ScopeError::Settings(
+            "security settings must be a regular file (symlinks refused)".into(),
+        ));
+    }
+    if meta.len() > 64 * 1024 {
+        return Err(ScopeError::Settings(
+            "security settings exceed 64 KiB".into(),
+        ));
+    }
     let text = std::fs::read_to_string(path)
         .map_err(|e| ScopeError::Settings(format!("cannot read security settings: {e}")))?;
     let settings: SecuritySettings = serde_json::from_str(&text)
@@ -328,12 +438,42 @@ impl ScopeError {
                 "bind the input to the exact authorized revision, or revise the manifest"
             }
             ScopeError::Separation(_) => {
-                "point EMBER_SECURITY_DATA_DIR / EMBER_SECURITY_DB outside personal state"
+                "point EMBER_DATA_DIR/EMBER_DB and EMBER_SECURITY_DATA_DIR/EMBER_SECURITY_DB to disjoint roots"
             }
             _ => "fix the scope manifest / selection and retry; no evidence was opened",
         }
     }
 }
+
+/// A failed validation carrying the locally computed manifest fingerprint
+/// when the manifest parsed far enough to hash (never the declared hash).
+/// `None` only when no manifest contents could be parsed (missing,
+/// symlink, oversize, malformed JSON, missing/unknown field). Presence of
+/// a hash is forensic audit binding under `P5.md` §5.2, not trust: the
+/// `check_code` on the refusal row remains authoritative.
+#[derive(Debug)]
+pub struct ScopeFailure {
+    pub error: ScopeError,
+    pub manifest_hash: Option<String>,
+}
+
+impl ScopeFailure {
+    pub fn code(&self) -> &'static str {
+        self.error.code()
+    }
+
+    pub fn next_action(&self) -> &'static str {
+        self.error.next_action()
+    }
+}
+
+impl std::fmt::Display for ScopeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for ScopeFailure {}
 
 // ---------------------------------------------------------------------------
 // Scope manifest schema v1 + validation (before any evidence access)
@@ -366,8 +506,9 @@ struct RawManifest {
     exclusions: Vec<String>,
     issued_at: i64,
     expires_at: i64,
-    #[serde(default)]
-    manifest_hash: Option<String>,
+    /// Required (P5.md §5.2): a hashless manifest is refused as a missing
+    /// field before any other semantic check can pass.
+    manifest_hash: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,7 +583,22 @@ impl ValidatedScope {
         {
             return Err(ScopeError::ExcludedPath(rel_path.to_string()));
         }
-        resolve_existing(&self.authorized_root, rel_path)
+        let canonical_input = resolve_existing(&self.authorized_root, rel_path)?;
+        // Canonical exclusion recheck (M1): lexical spelling misses the
+        // same file reached under a case-variant name on case-insensitive
+        // filesystems, or through a symlink alias. The filesystem itself
+        // decides — no string case-folding (which would false-positive on
+        // case-sensitive filesystems where both names are distinct files).
+        // Authorization stays lexical/exact above; only exclusions widen.
+        for ex in &self.exclusions {
+            let ex_abs = absolutize(Path::new(ex), &self.authorized_root);
+            let ex_canon = canonicalize_existing_prefix(&ex_abs, &self.authorized_root)
+                .map_err(|_| ScopeError::ExcludedPath(rel_path.to_string()))?;
+            if canonical_input == ex_canon || canonical_input.starts_with(&ex_canon) {
+                return Err(ScopeError::ExcludedPath(rel_path.to_string()));
+            }
+        }
+        Ok(canonical_input)
     }
 
     /// The gate: activity + input are fully checked *before* `opener` runs.
@@ -472,8 +628,37 @@ pub fn gate_evidence_access<T>(
     revision: &str,
     opener: impl FnOnce(PathBuf) -> T,
 ) -> Result<T, ScopeError> {
-    let validated = load_and_validate(manifest_path, expected, clock)?;
-    validated.with_evidence(activity, rel_path, revision, opener)
+    gate_evidence_access_detailed(
+        manifest_path,
+        expected,
+        clock,
+        activity,
+        rel_path,
+        revision,
+        opener,
+    )
+    .map_err(|f| f.error)
+}
+
+/// Like [`gate_evidence_access`], but a refusal also carries the locally
+/// computed manifest hash (when the manifest parsed) for audit recording.
+pub fn gate_evidence_access_detailed<T>(
+    manifest_path: &Path,
+    expected: &ExpectedScope<'_>,
+    clock: &dyn Clock,
+    activity: &str,
+    rel_path: &str,
+    revision: &str,
+    opener: impl FnOnce(PathBuf) -> T,
+) -> Result<T, ScopeFailure> {
+    let validated = load_and_validate_detailed(manifest_path, expected, clock)?;
+    let hash = validated.manifest_hash().to_owned();
+    validated
+        .with_evidence(activity, rel_path, revision, opener)
+        .map_err(|e| ScopeFailure {
+            error: e,
+            manifest_hash: Some(hash),
+        })
 }
 
 pub fn load_and_validate(
@@ -481,26 +666,43 @@ pub fn load_and_validate(
     expected: &ExpectedScope<'_>,
     clock: &dyn Clock,
 ) -> Result<ValidatedScope, ScopeError> {
+    load_and_validate_detailed(manifest_path, expected, clock).map_err(|f| f.error)
+}
+
+/// Like [`load_and_validate`], but failures carry the computed manifest
+/// hash when the manifest parsed (see [`ScopeFailure`]).
+pub fn load_and_validate_detailed(
+    manifest_path: &Path,
+    expected: &ExpectedScope<'_>,
+    clock: &dyn Clock,
+) -> Result<ValidatedScope, ScopeFailure> {
+    let fail = |error: ScopeError| ScopeFailure {
+        error,
+        manifest_hash: None,
+    };
     let meta = std::fs::symlink_metadata(manifest_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
+        fail(if e.kind() == std::io::ErrorKind::NotFound {
             ScopeError::MissingManifest
         } else {
             ScopeError::Malformed(format!("cannot stat scope manifest: {e}"))
-        }
+        })
     })?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(ScopeError::Malformed(
+        return Err(fail(ScopeError::Malformed(
             "scope manifest must be a regular file (symlinks refused)".into(),
-        ));
+        )));
     }
     if meta.len() > MAX_MANIFEST_BYTES {
-        return Err(ScopeError::OutOfBounds(
+        return Err(fail(ScopeError::OutOfBounds(
             "scope manifest exceeds 1 MiB".into(),
-        ));
+        )));
     }
-    let bytes = std::fs::read(manifest_path)
-        .map_err(|e| ScopeError::Malformed(format!("cannot read scope manifest: {e}")))?;
-    validate_manifest_bytes(&bytes, expected, clock)
+    let bytes = std::fs::read(manifest_path).map_err(|e| {
+        fail(ScopeError::Malformed(format!(
+            "cannot read scope manifest: {e}"
+        )))
+    })?;
+    validate_manifest_bytes_detailed(&bytes, expected, clock)
 }
 
 pub fn validate_manifest_bytes(
@@ -508,17 +710,46 @@ pub fn validate_manifest_bytes(
     expected: &ExpectedScope<'_>,
     clock: &dyn Clock,
 ) -> Result<ValidatedScope, ScopeError> {
+    validate_manifest_bytes_detailed(bytes, expected, clock).map_err(|f| f.error)
+}
+
+/// Like [`validate_manifest_bytes`], but failures carry the computed
+/// manifest hash when the manifest parsed (see [`ScopeFailure`]).
+pub fn validate_manifest_bytes_detailed(
+    bytes: &[u8],
+    expected: &ExpectedScope<'_>,
+    clock: &dyn Clock,
+) -> Result<ValidatedScope, ScopeFailure> {
     let raw: RawManifest = serde_json::from_slice(bytes).map_err(|e| {
         let msg = e.to_string();
-        if msg.contains("unknown field") {
+        let error = if msg.contains("unknown field") {
             ScopeError::UnsupportedField(msg)
         } else if msg.contains("missing field") {
             ScopeError::MissingField(msg)
         } else {
             ScopeError::Malformed(msg)
+        };
+        ScopeFailure {
+            error,
+            manifest_hash: None,
         }
     })?;
+    // Fingerprint first: every post-parse refusal (schema, bounds,
+    // duplicates, hash mismatch itself, owner/expiry, ...) is auditable
+    // against the locally computed hash, never the declared one.
+    let computed_hash = canonical_hash(&raw);
+    validate_parsed_manifest(raw, &computed_hash, expected, clock).map_err(|e| ScopeFailure {
+        error: e,
+        manifest_hash: Some(computed_hash),
+    })
+}
 
+fn validate_parsed_manifest(
+    raw: RawManifest,
+    computed_hash: &str,
+    expected: &ExpectedScope<'_>,
+    clock: &dyn Clock,
+) -> Result<ValidatedScope, ScopeError> {
     if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
         return Err(ScopeError::UnsupportedSchema(raw.schema_version));
     }
@@ -608,22 +839,20 @@ pub fn validate_manifest_bytes(
     }
 
     // Hash over canonical contents (sorted keys via BTreeMap-backed Value,
-    // sorted arrays). A present hash must verify; an absent one is computed
-    // and returned to the caller for audit binding.
-    let computed_hash = canonical_hash(&raw);
-    if let Some(declared) = &raw.manifest_hash {
-        if declared.len() != 64
-            || !declared
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        {
-            return Err(ScopeError::Malformed(
-                "manifest_hash must be 64 lowercase hex characters".into(),
-            ));
-        }
-        if declared != &computed_hash {
-            return Err(ScopeError::HashMismatch);
-        }
+    // sorted arrays). `manifest_hash` is required: missing fails at parse
+    // as SCOPE_MISSING_FIELD; present-but-malformed or mismatched refuses.
+    if raw.manifest_hash.len() != 64
+        || !raw
+            .manifest_hash
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err(ScopeError::Malformed(
+            "manifest_hash must be 64 lowercase hex characters".into(),
+        ));
+    }
+    if raw.manifest_hash != computed_hash {
+        return Err(ScopeError::HashMismatch);
     }
 
     if raw.owner != expected.owner {
@@ -658,7 +887,7 @@ pub fn validate_manifest_bytes(
     Ok(ValidatedScope {
         owner: raw.owner,
         workspace_id: raw.workspace_id,
-        manifest_hash: computed_hash,
+        manifest_hash: computed_hash.to_string(),
         permitted_activities: raw.permitted_activities,
         authorized_inputs: raw
             .authorized_inputs
@@ -1000,5 +1229,81 @@ mod tests {
         assert!(rel_under("snap/dir/file.txt", "snap"));
         assert!(!rel_under("snap", "snap"));
         assert!(!rel_under("snap-evil/file", "snap"));
+    }
+
+    #[test]
+    fn canonical_relative_and_parent_forms_overlap() {
+        let td = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(td.path()).unwrap();
+        let personal = base.join(".ember");
+        std::fs::create_dir_all(&personal).unwrap();
+        let personal_db = personal.join("ember.db");
+        // Relative "sub" with cwd = personal resolves inside personal.
+        let rel = SecurityConfig {
+            data_dir: PathBuf::from("sub"),
+            db_path: PathBuf::from("sub/security.db"),
+            settings_path: PathBuf::from("sub/settings.json"),
+        };
+        assert_eq!(
+            assert_mode_separation_with_cwd(&personal, &personal_db, &rel, &personal)
+                .unwrap_err()
+                .code(),
+            "MODE_SEPARATION_VIOLATED"
+        );
+        // "../.ember" with cwd = personal parent's sibling dir resolves to personal.
+        let parent_form = SecurityConfig {
+            data_dir: base.join("elsewhere/../.ember"),
+            db_path: base.join(".ember-security/security.db"),
+            settings_path: base.join(".ember-security/settings.json"),
+        };
+        assert!(
+            assert_mode_separation_with_cwd(&personal, &personal_db, &parent_form, &base).is_err()
+        );
+        // Legit relative security root under a non-personal cwd is fine.
+        let ok_cfg = SecurityConfig {
+            data_dir: PathBuf::from(".ember-security"),
+            db_path: PathBuf::from(".ember-security/security.db"),
+            settings_path: PathBuf::from(".ember-security/settings.json"),
+        };
+        std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+        assert!(assert_mode_separation_with_cwd(
+            &personal,
+            &personal_db,
+            &ok_cfg,
+            &base.join("elsewhere")
+        )
+        .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_symlink_db_and_dotdot_after_link() {
+        let td = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(td.path()).unwrap();
+        let personal = base.join(".ember");
+        std::fs::create_dir_all(&personal).unwrap();
+        let personal_db = personal.join("ember.db");
+        // Dangling symlink DB -> personal db (target does not exist yet).
+        let link_db = base.join("link.db");
+        std::os::unix::fs::symlink(&personal_db, &link_db).unwrap();
+        let cfg = SecurityConfig {
+            data_dir: base.join(".ember-security"),
+            db_path: link_db,
+            settings_path: base.join(".ember-security/settings.json"),
+        };
+        assert_eq!(
+            assert_mode_separation_with_cwd(&personal, &personal_db, &cfg, &base)
+                .unwrap_err()
+                .code(),
+            "MODE_SEPARATION_VIOLATED"
+        );
+        // `link/../x`: `..` pops the symlink target's parent, not the
+        // lexical parent — physical resolution.
+        let deep = base.join("elsewhere/deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&deep, &link).unwrap();
+        let resolved = canonicalize_existing_prefix(&link.join("../x"), &base).unwrap();
+        assert_eq!(resolved, base.join("elsewhere/x"));
     }
 }
