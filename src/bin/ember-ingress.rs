@@ -112,6 +112,21 @@ fn main() -> ExitCode {
         }
     };
     let db_path = ingress_db_path();
+    // Reciprocal mode-separation guard: never open a ledger inside the
+    // security-mode roots as personal state.
+    if let Err(e) = ember::security::assert_mode_separation(
+        &resolve_data_dir(),
+        &db_path,
+        &ember::security::SecurityConfig::resolve(),
+    ) {
+        eprintln!(
+            "ember-ingress: {} code={} next: {}",
+            e,
+            e.code(),
+            e.next_action()
+        );
+        return ExitCode::from(1);
+    }
     let store = match CallbackStore::open(&db_path) {
         Ok(s) => s,
         Err(e) => {

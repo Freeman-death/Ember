@@ -7,9 +7,9 @@
 //! leaves the tempdir.
 
 use ember::security::{
-    assert_mode_separation, gate_evidence_access, load_and_validate, load_security_settings,
-    save_security_settings, ExpectedScope, FixedClock, SecurityConfig, SecurityDb,
-    SecuritySettings,
+    assert_mode_separation, gate_evidence_access, load_and_validate, load_and_validate_detailed,
+    load_security_settings, save_security_settings, ExpectedScope, FixedClock, SecurityConfig,
+    SecurityDb, SecuritySettings,
 };
 use ember::store::Db;
 use std::cell::Cell;
@@ -81,6 +81,16 @@ fn fixture(mutate: impl Fn(&mut serde_json::Value)) -> Fx {
     std::fs::write(td.path().join("outside.txt"), SENTINEL).unwrap();
     let mut manifest = base_manifest();
     mutate(&mut manifest);
+    // Stamp a correct required `manifest_hash` unless the mutation set one
+    // explicitly (wrong-hash test). Hash is over canonical sorted contents.
+    if manifest
+        .as_object()
+        .map(|o| !o.contains_key("manifest_hash"))
+        .unwrap_or(false)
+    {
+        let hash = canonical_hash(&manifest);
+        manifest["manifest_hash"] = serde_json::json!(hash);
+    }
     let manifest_path = td.path().join("scope.json");
     std::fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
     Fx {
@@ -479,16 +489,23 @@ fn cross_mode_isolation_databases_and_settings() {
 #[test]
 fn refusal_record_contains_no_evidence_content() {
     let fx = fixture(|_| {});
-    let err = load_and_validate(&fx.manifest, &expected(&fx), &FixedClock(EXPIRES)).unwrap_err();
-    assert_eq!(err.code(), "SCOPE_EXPIRED");
+    let failure =
+        load_and_validate_detailed(&fx.manifest, &expected(&fx), &FixedClock(EXPIRES)).unwrap_err();
+    assert_eq!(failure.code(), "SCOPE_EXPIRED");
     let td = fx.root.parent().unwrap().to_path_buf();
     let sec_db_path = td.join(".ember-security/security.db");
     let db = SecurityDb::open(&sec_db_path).unwrap();
-    let id = db.record_refusal(err.code(), None, EXPIRES).unwrap();
+    let id = db
+        .record_refusal(failure.code(), failure.manifest_hash.as_deref(), EXPIRES)
+        .unwrap();
     let refusals = db.refusals().unwrap();
     assert_eq!(refusals.len(), 1);
     assert_eq!(refusals[0].id, id);
     assert_eq!(refusals[0].check_code, "SCOPE_EXPIRED");
+    assert_eq!(
+        refusals[0].manifest_hash.as_deref(),
+        Some(canonical_hash(&base_manifest()).as_str())
+    );
     drop(db);
     // Neither the DB file nor its WAL may contain the evidence sentinel.
     for suffix in ["", "-wal"] {
@@ -506,24 +523,99 @@ fn refusal_record_contains_no_evidence_content() {
 }
 
 fn run_binary(home: &Path, security_dir: &Path, args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_ember"))
-        .args(args)
-        .current_dir(home)
+    run_binary_env(
+        home,
+        home,
+        args,
+        &[(
+            "EMBER_SECURITY_DATA_DIR",
+            security_dir.to_str().expect("utf8 path"),
+        )],
+    )
+}
+
+/// Binary runner with explicit cwd + env overrides (relative-path and
+/// personal-mode separation repros need both). All inherited Ember env is
+/// scrubbed first, then `envs` applied.
+fn run_binary_env(
+    cwd: &Path,
+    home: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (bool, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ember"));
+    cmd.args(args)
+        .current_dir(cwd)
         .env("HOME", home)
-        .env("EMBER_SECURITY_DATA_DIR", security_dir)
         .env_remove("EMBER_DATA_DIR")
         .env_remove("EMBER_DB")
+        .env_remove("EMBER_SECURITY_DATA_DIR")
         .env_remove("EMBER_SECURITY_DB")
+        .env_remove("EMBER_SECURITY_ALLOW_FIXED_CLOCK")
         .env_remove("XDG_DATA_HOME")
         .env_remove("OPENROUTER_API_KEY")
-        .env_remove("EMBER_ENV_FILE")
-        .output()
-        .unwrap();
+        .env_remove("EMBER_ENV_FILE");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+fn seed_security_settings(security_dir: &Path, owner: &str, workspace_id: &str) {
+    std::fs::create_dir_all(security_dir).unwrap();
+    save_security_settings(
+        &security_dir.join("settings.json"),
+        &SecuritySettings {
+            owner: owner.into(),
+            workspace_id: workspace_id.into(),
+        },
+    )
+    .unwrap();
+}
+
+/// `validate-scope` argv for a fixture (owner/workspace come from the
+/// seeded security settings; flags are optional assertions).
+fn validate_args(fx: &Fx) -> Vec<String> {
+    vec![
+        "security".into(),
+        "validate-scope".into(),
+        "--manifest".into(),
+        fx.manifest.display().to_string(),
+        "--root".into(),
+        fx.root.display().to_string(),
+        "--input".into(),
+        "snap/evidence.txt".into(),
+        "--revision".into(),
+        REVISION.into(),
+    ]
+}
+
+fn run_validate(
+    home: &Path,
+    security_dir: &Path,
+    args: &[String],
+    allow_fixed_clock: bool,
+) -> (bool, String, String) {
+    let sec = security_dir.to_str().expect("utf8 path");
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    if allow_fixed_clock {
+        run_binary_env(
+            home,
+            home,
+            &refs,
+            &[
+                ("EMBER_SECURITY_DATA_DIR", sec),
+                ("EMBER_SECURITY_ALLOW_FIXED_CLOCK", "1"),
+            ],
+        )
+    } else {
+        run_binary_env(home, home, &refs, &[("EMBER_SECURITY_DATA_DIR", sec)])
+    }
 }
 
 #[test]
@@ -553,6 +645,8 @@ fn security_cli_validate_scope_gates_and_records_refusal_only() {
     let home = td.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let security_dir = td.join(".ember-security");
+    seed_security_settings(&security_dir, OWNER, WORKSPACE);
+    let expected_hash = canonical_hash(&base_manifest());
     let base_args: Vec<String> = vec![
         "security".into(),
         "validate-scope".into(),
@@ -574,13 +668,33 @@ fn security_cli_validate_scope_gates_and_records_refusal_only() {
     expired_args.push("--now".into());
     expired_args.push(EXPIRES.to_string());
     let refs: Vec<&str> = expired_args.iter().map(|s| s.as_str()).collect();
-    let (ok, _stdout, stderr) = run_binary(&home, &security_dir, &refs);
+    let (ok, _stdout, stderr) = run_binary_env(
+        &home,
+        &home,
+        &refs,
+        &[
+            (
+                "EMBER_SECURITY_DATA_DIR",
+                security_dir.to_str().expect("utf8 path"),
+            ),
+            ("EMBER_SECURITY_ALLOW_FIXED_CLOCK", "1"),
+        ],
+    );
     assert!(!ok, "expired scope must exit nonzero");
     assert!(stderr.contains("SCOPE_EXPIRED"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("clock_source=fixed_test_override"),
+        "stderr: {stderr}"
+    );
     let db = SecurityDb::open(&security_dir.join("security.db")).unwrap();
     let refusals = db.refusals().unwrap();
     assert_eq!(refusals.len(), 1);
     assert_eq!(refusals[0].check_code, "SCOPE_EXPIRED");
+    // M2: the refusal audit row carries the computed manifest hash.
+    assert_eq!(
+        refusals[0].manifest_hash.as_deref(),
+        Some(expected_hash.as_str())
+    );
     drop(db);
     assert!(!home.join(".ember").exists());
 
@@ -589,11 +703,375 @@ fn security_cli_validate_scope_gates_and_records_refusal_only() {
     valid_args.push("--now".into());
     valid_args.push(NOW.to_string());
     let refs: Vec<&str> = valid_args.iter().map(|s| s.as_str()).collect();
-    let (ok, stdout, stderr) = run_binary(&home, &security_dir, &refs);
+    let (ok, stdout, stderr) = run_binary_env(
+        &home,
+        &home,
+        &refs,
+        &[
+            (
+                "EMBER_SECURITY_DATA_DIR",
+                security_dir.to_str().expect("utf8 path"),
+            ),
+            ("EMBER_SECURITY_ALLOW_FIXED_CLOCK", "1"),
+        ],
+    );
     assert!(ok, "stderr: {stderr}");
     assert!(stdout.contains("result: valid"), "stdout: {stdout}");
+    assert!(stdout.contains(&expected_hash), "stdout: {stdout}");
+    assert!(stdout.contains("clock_source: fixed_test_override"));
     assert!(stdout.contains("evidence_opened: false"));
     assert!(!home.join(".ember").exists());
+}
+
+#[test]
+fn missing_manifest_hash_refuses_without_opening_evidence() {
+    let fx = fixture(|_| {});
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fx.manifest).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("manifest_hash");
+    std::fs::write(&fx.manifest, serde_json::to_string(&v).unwrap()).unwrap();
+    assert_refused_no_open(
+        &fx,
+        "import",
+        "snap/evidence.txt",
+        REVISION,
+        NOW,
+        "SCOPE_MISSING_FIELD",
+    );
+}
+
+#[test]
+fn unsupported_field_and_duplicate_inputs_refuse_without_opening() {
+    let fx = fixture(|m| m["bogus_field"] = serde_json::json!(1));
+    assert_refused_no_open(
+        &fx,
+        "import",
+        "snap/evidence.txt",
+        REVISION,
+        NOW,
+        "SCOPE_UNSUPPORTED_FIELD",
+    );
+    let fx = fixture(|m| {
+        m["authorized_inputs"] = serde_json::json!([
+            {"path": "snap", "revision": REVISION},
+            {"path": "snap", "revision": REVISION},
+        ]);
+    });
+    assert_refused_no_open(
+        &fx,
+        "import",
+        "snap/evidence.txt",
+        REVISION,
+        NOW,
+        "SCOPE_MALFORMED",
+    );
+}
+
+#[test]
+fn oversize_manifest_and_excessive_ttl_refuse_without_opening() {
+    let fx = fixture(|_| {});
+    std::fs::write(&fx.manifest, " ".repeat(1024 * 1024 + 1)).unwrap();
+    assert_refused_no_open(
+        &fx,
+        "import",
+        "snap/evidence.txt",
+        REVISION,
+        NOW,
+        "SCOPE_OUT_OF_BOUNDS",
+    );
+    let fx = fixture(|m| m["expires_at"] = serde_json::json!(ISSUED + 367 * 24 * 3600));
+    assert_refused_no_open(
+        &fx,
+        "import",
+        "snap/evidence.txt",
+        REVISION,
+        NOW,
+        "SCOPE_OUT_OF_BOUNDS",
+    );
+    let fx = fixture(|m| m["authorized_inputs"] = serde_json::json!([]));
+    assert_refused_no_open(
+        &fx,
+        "import",
+        "snap/evidence.txt",
+        REVISION,
+        NOW,
+        "SCOPE_OUT_OF_BOUNDS",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exclusion_case_matches_filesystem_semantics() {
+    // Exclusion spelled with different case than the authorized input.
+    // On a case-insensitive filesystem both names are the same file and
+    // the exclusion must win; on a case-sensitive one they are distinct
+    // files and the canonical recheck must NOT exclude. The filesystem
+    // itself decides via canonicalization — no string folding.
+    let fx = fixture(|m| m["exclusions"] = serde_json::json!(["snap/Excluded.txt"]));
+    std::fs::write(fx.root.join("snap/Excluded.txt"), SENTINEL).unwrap();
+    let same_file = std::fs::canonicalize(fx.root.join("snap/excluded.txt")).unwrap()
+        == std::fs::canonicalize(fx.root.join("snap/Excluded.txt")).unwrap();
+    if same_file {
+        assert_refused_no_open(
+            &fx,
+            "import",
+            "snap/excluded.txt",
+            REVISION,
+            NOW,
+            "SCOPE_EXCLUDED_PATH",
+        );
+    } else {
+        let (result, opens) = gated(&fx, "import", "snap/excluded.txt", REVISION, NOW);
+        assert!(result.is_ok());
+        assert_eq!(opens, 1);
+    }
+}
+
+#[test]
+fn security_relative_root_inside_personal_refused_no_create() {
+    let td = tempfile::tempdir().unwrap();
+    let home = td.path().join("home");
+    let personal = home.join(".ember");
+    std::fs::create_dir_all(&personal).unwrap();
+    // cwd = personal root; EMBER_SECURITY_DATA_DIR=sub resolves inside it.
+    let (ok, _stdout, stderr) = run_binary_env(
+        &personal,
+        &home,
+        &["security", "status"],
+        &[("EMBER_SECURITY_DATA_DIR", "sub")],
+    );
+    assert!(!ok, "relative overlap must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert!(!personal.join("sub").exists(), "nothing may be created");
+    assert!(!personal.join("security.db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn security_symlink_db_into_personal_refused_no_create() {
+    let fx = fixture(|_| {});
+    let td = fx.root.parent().unwrap().to_path_buf();
+    let home = td.join("home");
+    let personal = home.join(".ember");
+    std::fs::create_dir_all(&personal).unwrap();
+    let personal_db = personal.join("ember.db");
+    std::fs::write(&personal_db, b"PERSONAL-DB-SENTINEL").unwrap();
+    let link_db = home.join("sec-link.db");
+    std::os::unix::fs::symlink(&personal_db, &link_db).unwrap();
+    let security_dir = home.join(".ember-security");
+    seed_security_settings(&security_dir, OWNER, WORKSPACE);
+    let mut args = validate_args(&fx);
+    args.push("--now".into());
+    args.push(NOW.to_string());
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let (ok, _stdout, stderr) = run_binary_env(
+        &home,
+        &home,
+        &refs,
+        &[
+            ("EMBER_SECURITY_DATA_DIR", security_dir.to_str().unwrap()),
+            ("EMBER_SECURITY_DB", link_db.to_str().unwrap()),
+            ("EMBER_SECURITY_ALLOW_FIXED_CLOCK", "1"),
+        ],
+    );
+    assert!(!ok, "symlinked DB into personal must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&personal_db).unwrap(),
+        b"PERSONAL-DB-SENTINEL"
+    );
+    assert!(!security_dir.join("security.db").exists());
+}
+
+#[test]
+fn personal_entrypoints_into_security_root_refused_no_create() {
+    let td = tempfile::tempdir().unwrap();
+    let home = td.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let sec = home.join(".ember-security");
+    let (ok, _stdout, stderr) = run_binary_env(
+        &home,
+        &home,
+        &["--doctor"],
+        &[
+            ("EMBER_DATA_DIR", sec.to_str().unwrap()),
+            ("EMBER_DB", sec.join("security.db").to_str().unwrap()),
+            ("EMBER_SECURITY_DATA_DIR", sec.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "personal doctor into security root must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert!(!sec.exists(), "--doctor must not create security root");
+    // Relative personal spelling resolves to the same refusal.
+    let (ok, _stdout, stderr) = run_binary_env(
+        &home,
+        &home,
+        &["--doctor"],
+        &[
+            ("EMBER_DATA_DIR", ".ember-security"),
+            ("EMBER_SECURITY_DATA_DIR", sec.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok);
+    assert!(stderr.contains("MODE_SEPARATION_VIOLATED"));
+    assert!(!sec.exists());
+    // Workflow entrypoint is guarded too (it bypasses build_config).
+    let (ok, _stdout, stderr) = run_binary_env(
+        &home,
+        &home,
+        &["workflow", "status"],
+        &[
+            ("EMBER_DATA_DIR", sec.to_str().unwrap()),
+            ("EMBER_DB", sec.join("security.db").to_str().unwrap()),
+            ("EMBER_SECURITY_DATA_DIR", sec.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "workflow into security root must refuse");
+    assert!(
+        stderr.contains("MODE_SEPARATION_VIOLATED"),
+        "stderr: {stderr}"
+    );
+    assert!(!sec.exists(), "workflow must create nothing");
+}
+
+#[test]
+fn security_cli_missing_settings_refuses_closed() {
+    let fx = fixture(|_| {});
+    let td = fx.root.parent().unwrap().to_path_buf();
+    let home = td.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let security_dir = td.join(".ember-security");
+    // No settings.json seeded: fail closed before manifest validation.
+    let mut args = validate_args(&fx);
+    args.push("--now".into());
+    args.push(NOW.to_string());
+    let (ok, _stdout, stderr) = run_validate(&home, &security_dir, &args, true);
+    assert!(!ok);
+    assert!(
+        stderr.contains("SECURITY_SETTINGS_ERROR"),
+        "stderr: {stderr}"
+    );
+    let db = SecurityDb::open(&security_dir.join("security.db")).unwrap();
+    let refusals = db.refusals().unwrap();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].check_code, "SECURITY_SETTINGS_ERROR");
+    assert_eq!(refusals[0].manifest_hash, None);
+    assert!(!home.join(".ember").exists());
+}
+
+#[test]
+fn security_cli_settings_owner_is_authoritative() {
+    // Settings say alice; manifest says freeman; no owner flags.
+    // Manifest must mismatch against settings (not the other way round).
+    let fx = fixture(|_| {});
+    let td = fx.root.parent().unwrap().to_path_buf();
+    let home = td.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let security_dir = td.join(".ember-security");
+    seed_security_settings(&security_dir, "alice", WORKSPACE);
+    let mut args = validate_args(&fx);
+    args.push("--now".into());
+    args.push(NOW.to_string());
+    let (ok, _s, stderr) = run_validate(&home, &security_dir, &args, true);
+    assert!(!ok);
+    assert!(stderr.contains("SCOPE_OWNER_MISMATCH"), "stderr: {stderr}");
+    let db = SecurityDb::open(&security_dir.join("security.db")).unwrap();
+    let refusals = db.refusals().unwrap();
+    assert_eq!(refusals[0].check_code, "SCOPE_OWNER_MISMATCH");
+    assert_eq!(
+        refusals[0].manifest_hash.as_deref(),
+        Some(canonical_hash(&base_manifest()).as_str())
+    );
+    drop(db);
+
+    // Manifest says alice, but --owner mallory conflicts with settings:
+    // refused as a settings conflict before the manifest can pass.
+    let fx = fixture(|m| m["owner"] = serde_json::json!("alice"));
+    let td = fx.root.parent().unwrap().to_path_buf();
+    let home = td.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let security_dir = td.join(".ember-security");
+    seed_security_settings(&security_dir, "alice", WORKSPACE);
+    let mut args = validate_args(&fx);
+    args.push("--owner".into());
+    args.push("mallory".into());
+    args.push("--now".into());
+    args.push(NOW.to_string());
+    let (ok, _s, stderr) = run_validate(&home, &security_dir, &args, true);
+    assert!(!ok);
+    assert!(
+        stderr.contains("SECURITY_SETTINGS_ERROR"),
+        "stderr: {stderr}"
+    );
+
+    // Manifest alice + no flags: settings alone authorize -> valid.
+    let mut args = validate_args(&fx);
+    args.push("--now".into());
+    args.push(NOW.to_string());
+    let (ok, stdout, stderr) = run_validate(&home, &security_dir, &args, true);
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("result: valid"), "stdout: {stdout}");
+}
+
+#[test]
+fn security_cli_now_requires_opt_in_and_json_shapes() {
+    let fx = fixture(|_| {});
+    let td = fx.root.parent().unwrap().to_path_buf();
+    let home = td.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let security_dir = td.join(".ember-security");
+    seed_security_settings(&security_dir, OWNER, WORKSPACE);
+    let expected_hash = canonical_hash(&base_manifest());
+
+    // --now without the opt-in env is a usage refusal.
+    let mut args = validate_args(&fx);
+    args.push("--now".into());
+    args.push(NOW.to_string());
+    let (ok, _s, stderr) = run_validate(&home, &security_dir, &args, false);
+    assert!(!ok);
+    assert!(
+        stderr.contains("EMBER_SECURITY_ALLOW_FIXED_CLOCK"),
+        "stderr: {stderr}"
+    );
+
+    // JSON valid at NOW with the opt-in.
+    let mut args = validate_args(&fx);
+    args.push("--json".into());
+    args.push("--now".into());
+    args.push(NOW.to_string());
+    let (ok, stdout, stderr) = run_validate(&home, &security_dir, &args, true);
+    assert!(ok, "stderr: {stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(v["result"], "valid");
+    assert_eq!(v["manifest_hash"], expected_hash);
+    assert_eq!(v["clock_source"], "fixed_test_override");
+    assert_eq!(v["evidence_opened"], false);
+
+    // JSON refused when expired carries code + computed hash.
+    let mut args = validate_args(&fx);
+    args.push("--json".into());
+    args.push("--now".into());
+    args.push(EXPIRES.to_string());
+    let (ok, stdout, stderr) = run_validate(&home, &security_dir, &args, true);
+    assert!(!ok, "stderr: {stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(v["result"], "refused");
+    assert_eq!(v["code"], "SCOPE_EXPIRED");
+    assert_eq!(v["manifest_hash"], expected_hash);
+
+    // Unknown security command is a usage error.
+    let (ok, _s, stderr) = run_binary(&home, &security_dir, &["security", "bogus"]);
+    assert!(!ok);
+    assert!(stderr.contains("unknown command"), "stderr: {stderr}");
 }
 
 #[test]
