@@ -5,6 +5,7 @@ pub mod config;
 pub mod ingress;
 pub mod picker;
 pub mod provider;
+pub mod security;
 pub mod skills;
 pub mod store;
 pub mod tools;
