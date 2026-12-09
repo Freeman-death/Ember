@@ -9,3 +9,4 @@ jobs/
 dist/
 .DS_Store
 download/
+/shots/
