@@ -62,7 +62,7 @@ impl<WOut, WErr> PlainSink<WOut, WErr> {
     }
 }
 
-impl<WOut: Write, WErr: Write> UiSink for PlainSink<WOut, WErr> {
+impl<WOut: Write + Send, WErr: Write + Send> UiSink for PlainSink<WOut, WErr> {
     fn emit(&mut self, event: UiEvent) {
         match event {
             UiEvent::TextDelta(text) => {

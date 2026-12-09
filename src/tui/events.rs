@@ -96,6 +96,6 @@ pub enum UiEvent {
 /// Consumer of [`UiEvent`]s. Object-safe by design: the driver holds one
 /// `Box<dyn UiSink>` for the session (plain sink by default, TUI sink
 /// from M2). Implementations must not panic on any event.
-pub trait UiSink {
+pub trait UiSink: Send {
     fn emit(&mut self, event: UiEvent);
 }

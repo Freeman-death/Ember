@@ -42,6 +42,7 @@ struct Cli {
     model: Option<String>,
     permission_mode: Option<String>,
     fake: bool,
+    classic: bool,
     update: bool,
     update_check: bool,
     update_force: bool,
@@ -81,6 +82,7 @@ fn print_help() {
         "  --permission-mode <mode>       ask | allow | deny for mutating tools (default: ask)"
     );
     println!("  --fake                         use the deterministic offline scripted model");
+    println!("  --classic                      use the legacy rustyline REPL instead of the TUI");
     println!("  -h, --help                     this help");
     println!();
     println!("REPL commands: /model  /status  /tools  /stop <thread_id>  /new  /help  /exit");
@@ -117,6 +119,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--doctor" => cli.doctor = true,
             "--models" => cli.list_models = true,
             "--fake" => cli.fake = true,
+            "--classic" => cli.classic = true,
             "--update" => cli.update = true,
             "--check" => cli.update_check = true,
             "--force" => cli.update_force = true,
@@ -424,6 +427,178 @@ async fn run_list_models(config: &AppConfig, limit: usize, cli_provider: Option<
     }
 }
 
+/// UiSink bridging the agent driver to the TUI loop over a channel.
+struct ChannelSink(std::sync::mpsc::Sender<ember::tui::UiEvent>);
+
+impl ember::tui::UiSink for ChannelSink {
+    fn emit(&mut self, event: ember::tui::UiEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
+fn tui_tty_available() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// P4 M2 ratatui host loop. Owns the terminal; the pure `App` state
+/// machine owns all state. Turn events stream back over a channel
+/// from the session sink and are applied between draws (see the
+/// synchronous-drive note in the loop body). Returns the session
+/// for shutdown.
+async fn run_tui(mut session: Session) -> (Option<Session>, i32) {
+    use crossterm::event::{self, Event, KeyEvent};
+    use crossterm::terminal::{
+        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    };
+    use crossterm::ExecutableCommand;
+    use ember::tui::{format_context_len, App, AppConfig, AppInput, Effect, ModelItem};
+
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<ember::tui::UiEvent>();
+    session.set_ui_sink(Box::new(ChannelSink(ui_tx)));
+
+    // Resume pending jobs first (events queue into the channel).
+    let _ = session.resume_pending_jobs().await;
+
+    let selection = session.current_selection();
+    let model_label = selection
+        .model_id
+        .clone()
+        .unwrap_or_else(|| selection.provider_id.clone());
+
+    // Model catalogue for /model (+ current context limit for D2).
+    // Live fetch only here (TTY path); failure ⇒ honest "unknown".
+    let mut model_items: Vec<ModelItem> = Vec::new();
+    let mut context_limit: Option<usize> = None;
+    for info in session.registry.infos().iter().cloned().collect::<Vec<_>>() {
+        let Some(provider) = session.registry.get(&info.id) else {
+            continue;
+        };
+        let Ok(models) =
+            tokio::time::timeout(std::time::Duration::from_secs(15), provider.list_models())
+                .await
+                .unwrap_or_else(|_| Err("list_models timed out".into()))
+        else {
+            continue;
+        };
+        for m in models {
+            let is_current = info.id == selection.provider_id
+                && selection.model_id.as_deref() == Some(m.model_id.as_str());
+            if is_current {
+                context_limit = Some(m.context_window);
+            }
+            let mut meta = format!("{} ctx", format_context_len(m.context_window));
+            if is_current {
+                meta.push_str(" · recent");
+            }
+            model_items.push(ModelItem::new(
+                info.id.clone(),
+                m.model_id,
+                meta,
+                Some(m.context_window),
+            ));
+        }
+    }
+
+    let no_color = std::env::var_os("NO_COLOR").is_some();
+    let mut app = App::with_real_clock(
+        AppConfig {
+            model_label,
+            context_limit,
+        },
+        no_color,
+    );
+    app.set_model_items(model_items);
+
+    // Key reader thread (crossterm read is blocking).
+    let (key_tx, key_rx) = std::sync::mpsc::channel::<KeyEvent>();
+    std::thread::spawn(move || loop {
+        match event::read() {
+            Ok(Event::Key(k)) => {
+                if key_tx.send(k).is_err() {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    });
+
+    let mut stdout = std::io::stdout();
+    let _ = enable_raw_mode();
+    let _ = stdout.execute(EnterAlternateScreen);
+    let backend = ratatui::backend::CrosstermBackend::new(stdout);
+    let mut terminal = match ratatui::Terminal::new(backend) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = disable_raw_mode();
+            return (Some(session), 2);
+        }
+    };
+    let _ = terminal.clear();
+
+    // M2 drives turns synchronously on this task: `Session` is
+    // !Send upstream (launch registry holds Rc), so it cannot move
+    // to a spawned task/thread. UiEvents queue in the channel and
+    // are applied between frames; live streaming/interrupt is M3
+    // (P4 §10 approver-threading risk). The last frame stays up
+    // during a turn.
+    let mut quit = false;
+    while !quit {
+        while let Ok(ev) = ui_rx.try_recv() {
+            app.update(AppInput::Ui(ev));
+        }
+        let _ = terminal.draw(|f| {
+            let area = f.area();
+            *f.buffer_mut() = ember::tui::render::render(&app, area);
+            if let Some(pos) = ember::tui::render::cursor_position(&app, area) {
+                f.set_cursor_position(pos);
+            }
+        });
+        let key = match key_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(k) => k,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        for effect in app.update(AppInput::Key(key)) {
+            match effect {
+                Effect::Quit => quit = true,
+                Effect::SendPrompt(prompt) => match session.send_and_drive(&prompt).await {
+                    Ok(_stats) => {}
+                    Err(e) => {
+                        while let Ok(ev) = ui_rx.try_recv() {
+                            app.update(AppInput::Ui(ev));
+                        }
+                        app.update(AppInput::Ui(ember::tui::UiEvent::Notice(format!(
+                            "turn failed: {e}"
+                        ))));
+                        app.update(AppInput::Ui(ember::tui::UiEvent::TurnFinished));
+                    }
+                },
+                Effect::PersistModel {
+                    provider_id,
+                    model_id,
+                    ..
+                } => {
+                    if let Ok(mut guard) = session.selection.lock() {
+                        guard.provider_id = provider_id.clone();
+                        guard.model_id = Some(model_id.clone());
+                    }
+                    session.config.update_settings(|settings| {
+                        settings.provider_id = Some(provider_id.clone());
+                        settings.model_id = Some(model_id.clone());
+                    });
+                }
+            }
+        }
+    }
+
+    let _ = terminal.show_cursor();
+    let _ = terminal.backend_mut().execute(LeaveAlternateScreen);
+    let _ = disable_raw_mode();
+    (Some(session), 0)
+}
+
 async fn run_repl(session: &mut Session) -> i32 {
     use rustyline::error::ReadlineError;
     use rustyline::DefaultEditor;
@@ -693,8 +868,18 @@ async fn run_async(cli: Cli) -> i32 {
                 1
             }
         }
-    } else {
+    } else if cli.classic || !tui_tty_available() {
+        // --classic (transitional, removed in M4) or any non-TTY
+        // stdin/stdout: legacy rustyline REPL, bytes unchanged (T7).
         run_repl(&mut session).await
+    } else {
+        match run_tui(session).await {
+            (Some(returned), code) => {
+                session = returned;
+                code
+            }
+            (None, code) => return code,
+        }
     };
 
     session.shutdown().await;
