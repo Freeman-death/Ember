@@ -380,6 +380,10 @@ pub struct RecordedRequest {
 ///   what a resumed turn sees after a delayed job delivers its result)
 /// * contains "delayed job"             -> call `run_delayed_job`
 /// * contains "read file <path>"        -> call `read`
+/// * contains "edit file <path>"        -> call `edit` (F3: diff-producing
+///   approval for the p4-shots S3 capture; old/new are the fixture's
+///   known contents, denied in the harness so it normally never lands)
+/// * contains "write file <path>"       -> call `write` (F3, same)
 /// * otherwise                          -> echo a scripted text reply
 ///
 /// Subagent sequence (docs/P1.md section 6.2), evaluated statelessly from
@@ -914,7 +918,34 @@ impl CompletionModel for ScriptedProvider {
         } else {
             let user = last_user_text(&history).to_lowercase();
             let call_no = tool_call_count(&history) + 1;
-            if user.contains("delayed job") || user.contains("async job") {
+            if user.contains("edit file ") {
+                // F3: diff-producing tool for approval-over-diff captures.
+                let path = user[user.find("edit file ").unwrap() + "edit file ".len()..]
+                    .trim()
+                    .trim_matches('"')
+                    .to_string();
+                vec![
+                    Ok(StreamChunk::ToolCall(ToolCall::new(
+                        format!("scripted-call-{call_no}"),
+                        "edit",
+                        serde_json::json!({"path": path, "old_string": "fixture content for p4 shots", "new_string": "updated fixture content for p4 shots"}),
+                    ))),
+                    final_chunk(),
+                ]
+            } else if user.contains("write file ") {
+                let path = user[user.find("write file ").unwrap() + "write file ".len()..]
+                    .trim()
+                    .trim_matches('"')
+                    .to_string();
+                vec![
+                    Ok(StreamChunk::ToolCall(ToolCall::new(
+                        format!("scripted-call-{call_no}"),
+                        "write",
+                        serde_json::json!({"path": path, "content": "updated fixture content for p4 shots\n"}),
+                    ))),
+                    final_chunk(),
+                ]
+            } else if user.contains("delayed job") || user.contains("async job") {
                 vec![
                     Ok(StreamChunk::ToolCall(ToolCall::new(
                         format!("scripted-call-{call_no}"),
