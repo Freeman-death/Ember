@@ -57,6 +57,11 @@ done
 require_full_sha "$SHA"
 case "$CHANNEL" in preview|stable) ;; *) die "channel must be preview or stable: '$CHANNEL'" ;; esac
 : "${OUT_DIR:=$EMBER_DIST_DIR}"
+# Canonicalise relative paths up front: this script does not cd, but it is
+# sourced/run from several places and a relative --src-dir/--out-dir must not
+# break when the calling directory differs.
+OUT_DIR="$(abs_dir "$OUT_DIR")"
+[ -z "$SRC_DIR" ] || SRC_DIR="$(abs_dir "$SRC_DIR")"
 mkdir -p "$OUT_DIR" "$EMBER_WORK_DIR"
 
 # --- Fail closed: no publish credential in the builder ----------------------
@@ -108,6 +113,32 @@ fi
 TAG="v${VERSION}"
 log "Version: ${VERSION} (tag ${TAG}, channel ${CHANNEL})"
 
+# --- Inject the version into the isolated build checkout --------------------
+# The version must be *in the binary* (main.rs reports env!("CARGO_PKG_VERSION")),
+# not only in the tag and archive names. Preview versions differ from the
+# committed Cargo version, so rewrite the checkout's Cargo.toml and keep
+# Cargo.lock in lockstep (otherwise `cargo build --locked` refuses the manifest).
+# The files are restored on exit, so the checkout is left pristine; nothing here
+# is ever committed or pushed ("never write back to main").
+VERSION_INJECTED=0
+if [ "$VERSION" != "$CARGO_V" ]; then
+  CARGO_TOML="${BUILD_SRC}/Cargo.toml"
+  CARGO_LOCK="${BUILD_SRC}/Cargo.lock"
+  TOML_BAK="${EMBER_WORK_DIR}/.manifest-Cargo.toml.$$.bak"
+  LOCK_BAK="${EMBER_WORK_DIR}/.manifest-Cargo.lock.$$.bak"
+  cp -p "$CARGO_TOML" "$TOML_BAK"
+  if [ -f "$CARGO_LOCK" ]; then cp -p "$CARGO_LOCK" "$LOCK_BAK"; fi
+  restore_manifest() {
+    cp -p "$TOML_BAK" "$CARGO_TOML" 2>/dev/null || true
+    if [ -f "$LOCK_BAK" ]; then cp -p "$LOCK_BAK" "$CARGO_LOCK" 2>/dev/null || true; fi
+    rm -f "$TOML_BAK" "$LOCK_BAK"
+  }
+  trap restore_manifest EXIT
+  inject_version "$BUILD_SRC" "$VERSION"
+  VERSION_INJECTED=1
+  log "Injected version ${VERSION} into ${BUILD_SRC}/Cargo.toml (+ Cargo.lock); restored on exit"
+fi
+
 # --- CI gate ----------------------------------------------------------------
 log "Running CI gate"
 EMBER_CI_SRC="$BUILD_SRC" "${HERE}/../ci.sh" || die "CI gate failed"
@@ -118,6 +149,11 @@ log "Building Linux ${EMBER_LINUX_TARGET}"
 ( cd "$BUILD_SRC" && cargo build --release --locked --target "$EMBER_LINUX_TARGET" )
 LINUX_BIN="${BUILD_SRC}/target/${EMBER_LINUX_TARGET}/release/ember"
 [ -x "$LINUX_BIN" ] || die "Linux binary not produced at $LINUX_BIN"
+# The version must be in the binary, not just in the name. Run it and check.
+LINUX_VER_OUT="$("$LINUX_BIN" --version 2>/dev/null || true)"
+printf '%s' "$LINUX_VER_OUT" | grep -qF -- "$VERSION" \
+  || die "Linux binary --version '${LINUX_VER_OUT}' does not contain ${VERSION}; version was not injected into the build"
+log "Linux binary reports: ${LINUX_VER_OUT}"
 
 # --- Build: macOS arm64 (cross, osxcross + open SDK) ------------------------
 log "Building macOS ${EMBER_MACOS_TARGET} (cross)"
@@ -178,6 +214,11 @@ if command -v od >/dev/null 2>&1; then
   esac
 fi
 log "macOS Mach-O OK: arm64, minos ${GOT_MINOS}"
+# The macOS binary cannot be executed here, but the injected version is a
+# compile-time string literal; assert it is embedded in the Mach-O image.
+grep -aqF -- "$VERSION" "$MACOS_BIN" \
+  || die "macOS binary does not embed version ${VERSION}; version was not injected into the cross build"
+log "macOS binary embeds version ${VERSION}"
 
 # --- Package ----------------------------------------------------------------
 STAGE_LINUX="${EMBER_WORK_DIR}/stage/linux-x86_64"
@@ -211,6 +252,7 @@ cat > "$MANIFEST" <<EOF
   "version": "${VERSION}",
   "channel": "${CHANNEL}",
   "cargo_version": "${CARGO_V}",
+  "version_injected": ${VERSION_INJECTED},
   "rustc_version": "${RUSTC_VERSION}",
   "cargo_toolchain_version": "${CARGO_VERSION_STR}",
   "macos_floor": "${EMBER_MACOS_FLOOR}",

@@ -57,6 +57,48 @@ cargo_version() {
     "${dir}/Cargo.toml" | head -n 1
 }
 
+# Canonicalise a directory argument to an absolute path. Prints the absolute
+# path, or the argument unchanged when it cannot be resolved (so the caller's
+# existing error checks still fire). Empty input prints nothing.
+abs_dir() {
+  local p="$1"
+  [ -n "$p" ] || return 0
+  ( cd "$p" 2>/dev/null && pwd ) || printf '%s' "$p"
+}
+
+# Rewrite the [package] version of $dir/Cargo.toml AND the matching
+# `[[package]] name = "ember"` entry in $dir/Cargo.lock so a `--locked` build
+# sees a coherent manifest. This is how a preview version (e.g.
+# 0.1.0-preview.abc1234) is made to appear *in the binary* (main.rs reads
+# env!("CARGO_PKG_VERSION")), not just in the tag and archive names.
+#
+# It edits only the local build checkout; the caller restores both files when
+# done and nothing is ever committed or pushed. Cargo.lock must be updated in
+# lockstep or `cargo build --locked` rejects the manifest ("lock file needs to
+# be updated").
+inject_version() {
+  local dir="$1" new="$2" cur
+  cur="$(cargo_version "$dir")"
+  [ -n "$cur" ] || die "inject_version: no [package] version in ${dir}/Cargo.toml"
+  [ "$cur" = "$new" ] && return 0
+  # Cargo.toml: replace only the first top-level `version = "..."` (the
+  # [package] one; dependency versions are inline `{ version = "..." }`).
+  sed -i "0,/^version[[:space:]]*=[[:space:]]*\"[^\"]*\"/s//version = \"${new}\"/" \
+    "${dir}/Cargo.toml"
+  # Cargo.lock: replace the version inside the ember package block only.
+  if [ -f "${dir}/Cargo.lock" ]; then
+    awk -v new="$new" '
+      /^\[\[package\]\]/ { in_pkg=0 }
+      /^name = "ember"$/ { in_pkg=1 }
+      in_pkg && /^version = / { sub(/version = ".*"/, "version = \"" new "\""); in_pkg=0 }
+      { print }
+    ' "${dir}/Cargo.lock" > "${dir}/Cargo.lock.inj.$$"
+    mv -f "${dir}/Cargo.lock.inj.$$" "${dir}/Cargo.lock"
+  fi
+  [ "$(cargo_version "$dir")" = "$new" ] \
+    || die "inject_version: failed to set version ${new} in ${dir}/Cargo.toml"
+}
+
 # Read a value from the persisted state file, or print nothing.
 state_get() {
   local key="$1"
