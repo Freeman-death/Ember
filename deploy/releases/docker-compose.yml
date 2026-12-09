@@ -1,0 +1,107 @@
+# Ember Releases — Dokploy release-automation services.
+#
+# Register as its OWN Dokploy project ("Ember Releases"), separate from the
+# Ember Staging project. See docs/RELEASES.md for the full procedure.
+#
+# Two least-privilege services share one state volume:
+#   * builder  — runs watch.sh --loop. Fetches main, builds both platforms,
+#                packages, and writes a *pending* record. It holds NO publish
+#                credential (the token is not mounted here).
+#   * publisher — runs publish-pending.sh --loop. Mounts the scoped token
+#                read-only and is the only thing that talks to the GitHub
+#                release API. It never builds.
+#
+# Hardening (both services):
+#   * no published ports, no domain, no Docker socket, no host/production
+#     mounts — only a named data volume and, for the publisher, the 0600 token
+#     file read-only;
+#   * runs as a non-root user, read-only root filesystem, all capabilities
+#     dropped, no-new-privileges;
+#   * image pinned by full revision via EMBER_RELEASE_IMAGE (pull_policy: never
+#     because the image is built locally from the reviewed commit).
+#
+# The image is built from deploy/releases/Dockerfile and tagged with the full
+# git SHA (see docs/RELEASES.md). Pushes alone never change these services.
+#
+# Required operator-set environment (Dokploy project env, never in git):
+#   EMBER_RELEASE_IMAGE      e.g. ember-release:<full-40-char-git-sha>
+#   EMBER_RELEASE_REVISION   the same full SHA (readback)
+#   EMBER_PUBLISH_ENABLED    0 (default) or 1. Keep 0 until a scoped token exists.
+#   EMBER_PUBLISH_TOKEN_FILE host path to the root-only 0600 token file
+
+services:
+  ember-release-builder:
+    image: ${EMBER_RELEASE_IMAGE:?EMBER_RELEASE_IMAGE must be pinned to ember-release:<full-git-sha>}
+    pull_policy: never
+    restart: unless-stopped
+    command: ["/usr/local/bin/watch.sh", "--loop"]
+    environment:
+      EMBER_REVISION: ${EMBER_RELEASE_REVISION:-unknown}
+      EMBER_STATE_DIR: /state
+      EMBER_WORK_DIR: /work
+      EMBER_DIST_DIR: /state/dist
+      EMBER_RUST_TOOLCHAIN: ${EMBER_RUST_TOOLCHAIN:-1.100.1}
+      EMBER_BUILD_JOBS: ${EMBER_BUILD_JOBS:-3}
+      EMBER_POLL_INTERVAL: ${EMBER_POLL_INTERVAL:-300}
+      EMBER_COALESCE_SECONDS: ${EMBER_COALESCE_SECONDS:-0}
+      EMBER_OSXCROSS_DIR: /opt/osxcross
+      EMBER_MACOS_FLOOR: "11.0"
+      # The builder never publishes and must not be handed a credential:
+      EMBER_PUBLISH_ENABLED: "0"
+      EMBER_PUBLISH_TOKEN_FILE: ""
+    volumes:
+      - ember-release-state:/state
+      - ember-release-work:/work
+    # No host ports published. Nothing routes to this service.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          # The VPS has ~2.5 GiB headroom; leave room for Dokploy/Traefik.
+          memory: 2048M
+
+  ember-release-publisher:
+    image: ${EMBER_RELEASE_IMAGE:?EMBER_RELEASE_IMAGE must be pinned to ember-release:<full-git-sha>}
+    pull_policy: never
+    restart: unless-stopped
+    command: ["/usr/local/bin/publish-pending.sh", "--loop"]
+    environment:
+      EMBER_REVISION: ${EMBER_RELEASE_REVISION:-unknown}
+      EMBER_STATE_DIR: /state
+      EMBER_DIST_DIR: /state/dist
+      EMBER_PUBLISH_ENABLED: ${EMBER_PUBLISH_ENABLED:-0}
+      EMBER_PUBLISH_TOKEN_FILE: /run/secrets/ember_publish_token
+      EMBER_STABLE_APPROVAL_FILE: /state/stable-approved-sha
+      EMBER_PUBLISH_INTERVAL: ${EMBER_PUBLISH_INTERVAL:-300}
+      EMBER_REPO: ${EMBER_REPO:-Freeman-death/Ember}
+    volumes:
+      - ember-release-state:/state
+      # Read-only view of the builder checkout, only so publish.sh can verify
+      # the tag resolves to the built SHA. No write access, no source mutation.
+      - ember-release-work:/work:ro
+      # The scoped publisher token. Root-only 0600 on the host; read-only here.
+      # Comment this line out entirely until a token is provisioned.
+      - ${EMBER_PUBLISH_TOKEN_FILE:-/etc/dokploy/ember-release/publish-token}:/run/secrets/ember_publish_token:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+volumes:
+  ember-release-state:
+  ember-release-work:
