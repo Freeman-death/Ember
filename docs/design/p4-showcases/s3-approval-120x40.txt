@@ -11,10 +11,10 @@
     │ args: {"path": "src/agent.rs",                                                                               │
     │   "content": "let cfg = load().ok_or(eyre!(\"no config\"))?;"}                                               │
     │ full args shown — nothing truncated (T4)                                                                     │
+    │ esc deny — fail-closed (D3)                                                                                  │
     │                                                                                                              │
-    │ y approve      n deny                                                                                        │
+    │ y approve      n deny   esc deny                                                                             │
     └──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-
 
 
 
@@ -37,4 +37,4 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 › Ask Ember to build features, fix bugs, or work on your code
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-deepseek/deepseek-chat                                                                                             /help
+deepseek/deepseek-chat · ctx ░░░░ 0%                                                                               /help
