@@ -151,8 +151,10 @@ LINUX_BIN="${BUILD_SRC}/target/${EMBER_LINUX_TARGET}/release/ember"
 [ -x "$LINUX_BIN" ] || die "Linux binary not produced at $LINUX_BIN"
 # The version must be in the binary, not just in the name. Run it and check.
 LINUX_VER_OUT="$("$LINUX_BIN" --version 2>/dev/null || true)"
-printf '%s' "$LINUX_VER_OUT" | grep -qF -- "$VERSION" \
-  || die "Linux binary --version '${LINUX_VER_OUT}' does not contain ${VERSION}; version was not injected into the build"
+case "$LINUX_VER_OUT" in
+  *"$VERSION"*) ;;
+  *) die "Linux binary --version '${LINUX_VER_OUT}' does not contain ${VERSION}; version was not injected into the build" ;;
+esac
 log "Linux binary reports: ${LINUX_VER_OUT}"
 
 # --- Build: macOS arm64 (cross, osxcross + open SDK) ------------------------
@@ -188,18 +190,25 @@ case "$MACHO_INFO" in
   *"LC_BUILD_VERSION"*|*"LC_VERSION_MIN_MACOSX"*) ;;
   *) die "macOS binary is not a recognised Mach-O (no build-version load command)" ;;
 esac
-printf '%s\n' "$MACHO_INFO" | grep -q "platform 1" || die "macOS binary is not a macOS (platform 1) Mach-O"
+case "$MACHO_INFO" in
+  *"platform 1"*) ;;
+  *) die "macOS binary is not a macOS (platform 1) Mach-O" ;;
+esac
 # minos (LC_BUILD_VERSION) or version (LC_VERSION_MIN_MACOSX) must equal the floor.
 GOT_MINOS="$(printf '%s\n' "$MACHO_INFO" | sed -n 's/^[[:space:]]*minos[[:space:]]*\([0-9.]*\).*/\1/p' | head -n 1)"
 [ -n "$GOT_MINOS" ] || GOT_MINOS="$(printf '%s\n' "$MACHO_INFO" | sed -n 's/^[[:space:]]*version[[:space:]]*\([0-9.]*\).*/\1/p' | head -n 1)"
 [ "$GOT_MINOS" = "$EMBER_MACOS_FLOOR" ] || die "macOS minimum OS ${GOT_MINOS:-<none>} != pinned floor ${EMBER_MACOS_FLOOR} (do not raise the floor silently)"
-# Architecture must be arm64. Prefer objdump's Mach-O header; the magic bytes
-# (0xcffaedfe) plus CPU type 0x0100000c also confirm arm64.
+# Architecture must be arm64. Capture the objdump header into a variable and
+# match with a shell pattern: `objdump ... | grep -q` is unsafe under `pipefail`
+# because grep -q exits at the first match and objdump then dies on SIGPIPE,
+# making the pipeline report failure even when the match succeeded. The magic
+# bytes (0xcffaedfe) plus CPU type 0x0100000c also confirm arm64.
 ARCH_OK=0
 if command -v llvm-objdump >/dev/null 2>&1; then
-  if llvm-objdump --macho --private-headers "$MACOS_BIN" 2>/dev/null | grep -qi "arm64\|AArch64\|CPU_TYPE_ARM64"; then
-    ARCH_OK=1
-  fi
+  OBJDUMP_OUT="$(llvm-objdump --macho --private-headers "$MACOS_BIN" 2>/dev/null || true)"
+  case "$OBJDUMP_OUT" in
+    *arm64*|*ARM64*|*AArch64*|*CPU_TYPE_ARM64*) ARCH_OK=1 ;;
+  esac
 fi
 if [ "$ARCH_OK" -ne 1 ] && command -v "${EMBER_FILE:-file}" >/dev/null 2>&1; then
   case "$("${EMBER_FILE:-file}" "$MACOS_BIN" 2>/dev/null || true)" in *arm64*) ARCH_OK=1 ;; esac
