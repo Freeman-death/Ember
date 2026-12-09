@@ -771,36 +771,33 @@ async fn run_tui(
                 }
             });
             // Wait briefly for the next key (bounds redraw latency).
-            match key_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                Ok(k) => {
-                    let mut guard = ui_app.lock().expect("app mutex poisoned");
-                    for eff in guard.update(AppInput::Key(k)) {
-                        match eff {
-                            Effect::ApprovalDecision(allow) => {
-                                drop(guard);
-                                if let Some(slot) = &ui_slot {
-                                    slot.decide(if allow {
-                                        ember::approver::Decision::Allow
-                                    } else {
-                                        ember::approver::Decision::Deny
-                                    });
-                                }
-                                break;
+            if let Ok(k) = key_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                let mut guard = ui_app.lock().expect("app mutex poisoned");
+                for eff in guard.update(AppInput::Key(k)) {
+                    match eff {
+                        Effect::ApprovalDecision(allow) => {
+                            drop(guard);
+                            if let Some(slot) = &ui_slot {
+                                slot.decide(if allow {
+                                    ember::approver::Decision::Allow
+                                } else {
+                                    ember::approver::Decision::Deny
+                                });
                             }
-                            Effect::Interrupt => {
-                                ui_interrupt.store(true, Ordering::SeqCst);
-                            }
-                            Effect::Quit => {
-                                let _ = ui_effect_tx.send(Effect::Quit);
-                                quit = true;
-                            }
-                            other => {
-                                let _ = ui_effect_tx.send(other);
-                            }
+                            break;
+                        }
+                        Effect::Interrupt => {
+                            ui_interrupt.store(true, Ordering::SeqCst);
+                        }
+                        Effect::Quit => {
+                            let _ = ui_effect_tx.send(Effect::Quit);
+                            quit = true;
+                        }
+                        other => {
+                            let _ = ui_effect_tx.send(other);
                         }
                     }
                 }
-                Err(_) => {}
             }
         }
         if let Some(slot) = &ui_slot {

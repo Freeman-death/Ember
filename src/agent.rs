@@ -650,7 +650,7 @@ async fn supervisor_loop(system_slot: SystemSlot, db: Db, root_id: String, budge
 /// Serialized schema bytes for one resolved tool (name + description +
 /// parameters JSON) — the `/context` tool-definitions measurement.
 fn tools_schema_bytes<M: infinity_agent_core::traits::InputSender>(
-    tool: &Box<dyn infinity_agent_core::tools::Tool<M>>,
+    tool: &dyn infinity_agent_core::tools::Tool<M>,
 ) -> usize {
     serde_json::json!({
         "name": tool.name(),
@@ -1038,7 +1038,7 @@ impl Session {
                 self.config.budget.child_max_tool_calls,
             )
             .iter()
-            .map(tools_schema_bytes::<ChannelSender>)
+            .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))
             .sum()
         } else {
             tools::all_tools(
@@ -1050,7 +1050,7 @@ impl Session {
                 self.system_slot.clone(),
             )
             .iter()
-            .map(tools_schema_bytes::<ChannelSender>)
+            .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))
             .sum()
         };
         let store = SqliteConversationStore::new(self.db.clone());

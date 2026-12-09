@@ -512,7 +512,7 @@ fn fmt_num(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -973,16 +973,14 @@ fn render_memory(
         area.width,
         Line::from(Span::styled("/memory".to_string(), pal.white_bold())),
     );
-    if app.memory_items.is_empty() {
-        if area.height > 2 {
-            put_line(
-                buf,
-                area.x,
-                area.y + 2,
-                area.width,
-                Line::from(Span::styled("(no memory rows)".to_string(), pal.muted())),
-            );
-        }
+    if app.memory_items.is_empty() && area.height > 2 {
+        put_line(
+            buf,
+            area.x,
+            area.y + 2,
+            area.width,
+            Line::from(Span::styled("(no memory rows)".to_string(), pal.muted())),
+        );
     }
     let body_h = area.height.saturating_sub(3) as usize;
     let start = if app.memory_items.len() > body_h && body_h > 0 {
