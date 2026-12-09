@@ -773,3 +773,59 @@ fn command_menu_filter_and_confirm() {
     app.update_key(key(KeyCode::Esc));
     assert!(!app.overlay_is_model());
 }
+
+/// T11 (harness contract): `scripts/p4-shots.sh` drives the real binary
+/// via tmux `capture-pane` at 80×24/120×40/200×50 for S1–S8, writes PNGs
+/// plus a manifest carrying binary version + git SHA + terminal size +
+/// scenario steps, and exits non-zero on any missing/blank shot (the
+/// `--verify` path). The live capture itself runs on a host with
+/// tmux+Pillow (QA gate, §8); here we pin the contract surface so it
+/// cannot silently drift, and pin the M4 `--classic` removal at the
+/// binary level (unknown argument, exit != 0).
+#[test]
+fn t11_harness_contract_and_classic_removed() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = std::fs::read_to_string(root.join("scripts/p4-shots.sh"))
+        .expect("scripts/p4-shots.sh must exist (T11)");
+    for needle in [
+        "capture-pane",
+        "80 24",
+        "120 40",
+        "200 50",
+        "s1-cold-start",
+        "s2-streaming",
+        "s3-approval",
+        "s4-context",
+        "s5-model",
+        "s6-help",
+        "s7-narrow",
+        "s8-denied",
+        "manifest",
+        "binary_version",
+        "git_sha",
+        "steps:",
+        "--verify",
+        "shots/p4",
+    ] {
+        assert!(script.contains(needle), "p4-shots.sh missing {needle:?}");
+    }
+    assert!(script.contains("exit 1"), "harness must exit non-zero on failure");
+    let render = root.join("scripts/p4_shots_render.py");
+    assert!(render.is_file(), "{}", render.display());
+
+    // M4 exit evidence: the transitional flag is gone.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ember"))
+        .arg("--classic")
+        .output()
+        .expect("run ember --classic");
+    assert!(!out.status.success(), "--classic must be rejected");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("unknown argument: --classic"),
+        "expected unknown-argument rejection, got: {combined}"
+    );
+}
