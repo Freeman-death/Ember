@@ -808,15 +808,17 @@ fn render_context(
         }
         _ => "context limit unknown for this model".to_string(),
     };
-    content.push(Line::from(vec![
-        Span::styled(format!("{:<35}", "Headroom"), pal.white()),
-        Span::styled(headroom, pal.muted()),
-    ]));
-    if wide {
-        content.push(Line::from(Span::styled(
-            " bytes exact · ≈tokens estimated at 4 chars/token; provider-reported usage is exact in /usage".to_string(),
-            pal.muted(),
-        )));
+    // F1 (QA rework): headroom + ≈ footnote must never clip mid-word
+    // at 80 cols. At wide widths both fit on one line (golden shape);
+    // below that, word-wrap to the overlay width so every word renders
+    // and the footnote is always present (§3 labeling is not optional).
+    let headroom_line = format!("{:<35}{}", "Headroom", headroom);
+    for l in wrap_plain(&headroom_line, area.width as usize) {
+        content.push(Line::from(Span::styled(l, pal.muted())));
+    }
+    let foot_note = " bytes exact · ≈tokens estimated at 4 chars/token; provider-reported usage is exact in /usage";
+    for l in wrap_plain(foot_note, area.width as usize) {
+        content.push(Line::from(Span::styled(l, pal.muted())));
     }
     let foot = if wide {
         "esc close · alt+c · /usage for exact provider numbers"

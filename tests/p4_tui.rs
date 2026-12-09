@@ -440,6 +440,39 @@ fn t3_context_overlay_reconciles_and_unknown_limit() {
     assert_eq!(got[23], "esc close · alt+c");
 }
 
+/// F1 regression (QA t_f14c4e2b): at 80x24 the Headroom row must not
+/// clip mid-word and the ≈ footnote must render (wrapped if needed).
+#[test]
+fn t3_context_80x24_headroom_wraps_and_footnote_renders() {
+    let (mut app, _clock) = fixture_app(false);
+    app.set_context_snapshot(golden_context_snapshot());
+    submit(&mut app, "/context");
+    let got = rows(&render(&app, 80, 24));
+    for (i, row) in got.iter().enumerate() {
+        assert!(
+            row.chars().count() <= 80,
+            "row {i} exceeds 80 cols: {row:?}"
+        );
+    }
+    // Whitespace-normalized join: wrapped lines rejoin to full text.
+    let joined: String = got
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined.contains("limit 128,000 tok (provider) · used ≈13,750 tok est · 10.7%"),
+        "headroom fully rendered (no clipped word): {joined}"
+    );
+    assert!(
+        joined.contains(
+            "≈tokens estimated at 4 chars/token; provider-reported usage is exact in /usage"
+        ),
+        "≈ footnote renders at 80x24: {joined}"
+    );
+    assert_eq!(got[23], "esc close · alt+c");
+}
+
 fn approval_fixture() -> ApprovalView {
     let summary = "write {\"path\": \"src/agent.rs\", \"content\": \"let cfg = load().ok_or(eyre!(\\\"no config\\\"))?;\"}";
     ApprovalView {
