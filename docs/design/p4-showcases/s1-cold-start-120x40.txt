@@ -37,4 +37,4 @@ Ember · deepseek/deepseek-chat
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 › Ask Ember to build features, fix bugs, or work on your code
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-deepseek/deepseek-chat                                                                                             /help
+deepseek/deepseek-chat · ctx ░░░░ 0%                                                                               /help
