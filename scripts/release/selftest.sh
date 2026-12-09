@@ -9,7 +9,9 @@
 #   * an overlapping tick takes no work (flock);
 #   * a stable release is held without an exact-SHA approval;
 #   * an upload failure or a checksum mismatch leaves the release a DRAFT;
-#   * a published release is never clobbered.
+#   * a published release is never clobbered;
+#   * inject_version rewrites Cargo.toml and its Cargo.lock entry in lockstep;
+#   * ci.sh resolves a relative EMBER_CI_SRC to an absolute path.
 #
 # Usage: scripts/release/selftest.sh
 set -uo pipefail
@@ -210,6 +212,50 @@ EMBER_DIST_DIR="$DIST" EMBER_REPO="Freeman-death/Ember" EMBER_PUBLISH_TOKEN="fak
   EMBER_STABLE_APPROVAL_FILE="$PB/approved" \
   "$HERE/publish.sh" --sha "$FAKE_MAIN_SHA_S1" --version "$V" --channel stable >"$PB/p6.log" 2>&1
 check "approved stable publishes"        '[ "$(cat "$ST/state")" = "published" ]'
+
+echo "== inject_version rewrites manifest + lock coherently =="
+IV="$TMP/inj"; mkdir -p "$IV"
+cat > "$IV/Cargo.toml" <<'TOML'
+[package]
+name = "ember"
+version = "0.1.0"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+TOML
+cat > "$IV/Cargo.lock" <<'LOCK'
+[[package]]
+name = "serde"
+version = "1.0.200"
+
+[[package]]
+name = "ember"
+version = "0.1.0"
+dependencies = ["serde"]
+LOCK
+( . "$HERE/lib.sh" && inject_version "$IV" "0.1.0-preview.abc1234" ) >"$TMP/inj.log" 2>&1
+check "Cargo.toml package version injected" \
+  '[ "$(sed -n "s/^version = \"\(.*\)\"/\1/p" "$IV/Cargo.toml" | head -n1)" = "0.1.0-preview.abc1234" ]'
+check "Cargo.lock ember entry updated" \
+  '[ "$(awk "/^name = \"ember\"$/{f=1;next} f&&/^version = /{print;exit}" "$IV/Cargo.lock")" = "version = \"0.1.0-preview.abc1234\"" ]'
+check "Cargo.lock dependency version untouched" \
+  'grep -qx "version = \"1.0.200\"" "$IV/Cargo.lock"'
+
+echo "== ci.sh resolves a relative EMBER_CI_SRC to an absolute path =="
+CIROOT="$TMP/cisrc"; mkdir -p "$CIROOT/subrepo/.git" "$TMP/cibin"
+cat > "$TMP/cibin/cargo" <<'CARGOSTUB'
+#!/usr/bin/env bash
+printf 'CARGO_PWD=%s\n' "$PWD" >> "$CARGOLOG"
+exit 0
+CARGOSTUB
+chmod +x "$TMP/cibin/cargo"
+CARGOLOG="$TMP/cargo.log"; : > "$CARGOLOG"; export CARGOLOG
+( cd "$CIROOT" && PATH="$TMP/cibin:$PATH" EMBER_CI_MODE=native EMBER_CI_SRC=subrepo \
+    "$ROOT/scripts/ci.sh" ) >"$TMP/ci-rel.log" 2>&1
+RC=$?
+check "relative --src-dir ci gate rc=0" '[ "$RC" -eq 0 ]'
+check "ci gate ran in the absolute src dir" \
+  '[ "$(sed -n "s/^CARGO_PWD=//p" "$CARGOLOG" | head -n1)" = "$(cd "$CIROOT/subrepo" && pwd)" ]'
 
 echo
 echo "== selftest summary: ${PASS} passed, ${FAIL} failed =="

@@ -14,10 +14,20 @@
 #   EMBER_CI_SRC=/path/to/checkout ./scripts/ci.sh          (native mode root)
 set -euo pipefail
 
+ORIG_PWD="$PWD"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Native mode may be pointed at an isolated checkout (the builder's work dir).
-CI_SRC="${EMBER_CI_SRC:-$PWD}"
+# Resolve EMBER_CI_SRC relative to the *caller's* cwd — this script has already
+# cd'd to the repo root, so a relative path must be anchored to ORIG_PWD — and
+# canonicalise it to an absolute path so it is stable across the `cd` calls in
+# run_native(). (Without this, `EMBER_CI_SRC=some/rel/dir` fails with
+# "cd: some/rel/dir: No such file or directory".)
+if [ -n "${EMBER_CI_SRC:-}" ]; then
+  CI_SRC="$(cd "$ORIG_PWD" && cd "$EMBER_CI_SRC" && pwd)"
+else
+  CI_SRC="$PWD"
+fi
 
 run_native() {
   echo "=== NATIVE CI GATE (fmt + clippy + cargo test) @ ${CI_SRC} ==="
