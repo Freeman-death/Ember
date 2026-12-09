@@ -419,6 +419,10 @@ pub struct AppConfig {
     /// Known context limit in tokens (D2: `Some` ⇒ meter from
     /// session start at 0%; `None` ⇒ ctx segment absent).
     pub context_limit: Option<usize>,
+    /// §4/F2: scripted (`--fake`) provider reports synthetic usage, so
+    /// tok/s derived from it is meaningless — suppress TPS entirely
+    /// (bottom line and `/usage` rounds) while still recording usage.
+    pub suppress_tps: bool,
 }
 
 pub struct App {
@@ -460,6 +464,7 @@ pub struct App {
     pub(crate) last_ttft: Option<Duration>,
     /// Last round's TPS (provider tokens only); `None` = absent.
     pub(crate) last_tps: Option<f64>,
+    pub(crate) suppress_tps: bool,
     pub(crate) rounds: Vec<RoundRecord>,
 }
 
@@ -469,6 +474,7 @@ impl App {
             clock,
             no_color,
             model_label: config.model_label,
+            suppress_tps: config.suppress_tps,
             context_limit: config.context_limit.filter(|&n| n > 0),
             ctx_used_tokens: 0,
             transcript: Vec::new(),
@@ -700,8 +706,10 @@ impl App {
             } => {
                 // §4 TPS: provider-reported output tokens ÷ stream
                 // duration only. Zero tokens or zero stream ⇒ absent.
+                // F2: scripted/--fake ⇒ absent regardless of synthetic
+                // usage (docs/P4.md §4: "TPS absent in --fake").
                 let tps = match usage {
-                    Some(u) if u.output_tokens > 0 && !stream.is_zero() => {
+                    Some(u) if u.output_tokens > 0 && !stream.is_zero() && !self.suppress_tps => {
                         Some(u.output_tokens as f64 / stream.as_secs_f64())
                     }
                     _ => None,
