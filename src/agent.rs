@@ -1232,6 +1232,7 @@ impl Session {
             .map(|p| PickerItem {
                 title: p.display_name.clone(),
                 subtitle: format!("({})", p.id),
+                meta: String::new(),
             })
             .collect();
         let provider_initial = self
@@ -1265,6 +1266,7 @@ impl Session {
             .map(|m| PickerItem {
                 title: m.model_id.clone(),
                 subtitle: format!("— {} · {} ctx", m.display_name, m.context_window),
+                meta: format!("{} ctx", crate::tui::format_context_len(m.context_window)),
             })
             .collect();
         let model_initial = models

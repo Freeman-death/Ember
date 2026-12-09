@@ -1,8 +1,11 @@
 //! Terminal presentation layer (P4).
 //!
-//! M1 (this slice): event extraction only — [`events`] defines the
-//! `UiEvent`/`UiSink` contract and [`plain_sink::PlainSink`] reproduces
-//! the legacy stdout/stderr bytes exactly. No ratatui frame yet (M2).
+//! M1: [`events`] + [`plain_sink::PlainSink`] (legacy byte parity, T7).
+//! M2: [`app::App`] pure state machine (no I/O, [`app::Clock`]) +
+//! [`render::render`] pure `(&App, Rect) -> Buffer`: Devin frame, ASCII
+//! EMBER logo only, bare `› ` prompt, model-only bottom line (+ctx
+//! meter when limit known, D2), overlay framework (depth 1), `/help`
+//! + `/model` overlays. Host loop in `main.rs` (TTY gate).
 //!
 //! Binding design contract for later slices (owner-approved r3,
 //! `docs/design/p4-showcases/SHOWCASES.md`): freestyle monochrome ONLY
@@ -14,7 +17,13 @@
 //! approval `esc` = deny fail-closed. These govern M2+ rendering and are
 //! recorded here so M1 does not silently resurrect the P4 §1.4 palette.
 
+pub mod app;
 pub mod events;
 pub mod plain_sink;
+pub mod render;
 
+pub use app::{
+    format_context_len, App, AppConfig, AppInput, Clock, Effect, FakeClock, ModelItem, RealClock,
+};
 pub use events::{UiEvent, UiSink, UsageExtra};
+pub use render::render as render_frame;
