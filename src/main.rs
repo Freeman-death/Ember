@@ -1,7 +1,8 @@
 //! Ember CLI.
 //!
 //! Modes:
-//! - (default) interactive REPL with `/model`, `/status`, `/tools`, `/new`, `/help`, `/exit`
+//! - (default) interactive TUI on a TTY (P4); legacy REPL on non-TTY stdin/stdout,
+//!   with `/model`, `/status`, `/tools`, `/new`, `/help`, `/exit`
 //! - `--once "<prompt>"`  send one prompt, print the reply, exit
 //! - `--resume`           reconcile pending durable jobs for the saved thread and exit
 //! - `--doctor`           environment/provider checks (secrets redacted)
@@ -42,7 +43,6 @@ struct Cli {
     model: Option<String>,
     permission_mode: Option<String>,
     fake: bool,
-    classic: bool,
     update: bool,
     update_check: bool,
     update_force: bool,
@@ -82,7 +82,6 @@ fn print_help() {
         "  --permission-mode <mode>       ask | allow | deny for mutating tools (default: ask)"
     );
     println!("  --fake                         use the deterministic offline scripted model");
-    println!("  --classic                      use the legacy rustyline REPL instead of the TUI");
     println!("  -h, --help                     this help");
     println!();
     println!("REPL commands: /model  /status  /tools  /stop <thread_id>  /new  /help  /exit");
@@ -119,7 +118,6 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--doctor" => cli.doctor = true,
             "--models" => cli.list_models = true,
             "--fake" => cli.fake = true,
-            "--classic" => cli.classic = true,
             "--update" => cli.update = true,
             "--check" => cli.update_check = true,
             "--force" => cli.update_force = true,
@@ -1244,7 +1242,7 @@ async fn run_async(cli: Cli) -> i32 {
     // P4 M3: the TUI path gets a TuiApprover (dialog over the
     // ratatui UI, identical bound audit); every other path keeps
     // PolicyApprover on /dev/tty, fail-closed, exactly as before.
-    let tui_path = cli.once.is_none() && !cli.resume && !cli.classic && tui_tty_available();
+    let tui_path = cli.once.is_none() && !cli.resume && tui_tty_available();
     let approval_slot: Option<Arc<ember::tui::ApprovalSlot>> =
         tui_path.then(|| Arc::new(ember::tui::ApprovalSlot::new()));
     let approver: Arc<dyn ember::approver::Approver> = match &approval_slot {
@@ -1305,9 +1303,10 @@ async fn run_async(cli: Cli) -> i32 {
                 1
             }
         }
-    } else if cli.classic || !tui_tty_available() {
-        // --classic (transitional, removed in M4) or any non-TTY
-        // stdin/stdout: legacy rustyline REPL, bytes unchanged (T7).
+    } else if !tui_tty_available() {
+        // Non-TTY stdin/stdout: legacy rustyline REPL, bytes unchanged
+        // (T7 parity). The transitional escape-hatch flag was removed
+        // in P4 M4; there is no flag-selected REPL any more.
         run_repl(&mut session).await
     } else {
         match run_tui(session, approval_slot).await {
