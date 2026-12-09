@@ -180,9 +180,9 @@ impl ModelPicker {
 
     pub fn refilter(&mut self) {
         self.filtered = fuzzy_filter(&self.items, &self.query);
-        if self.selected >= self.filtered.len() {
-            self.selected = self.filtered.len().saturating_sub(1);
-        }
+        // Typing changes the candidate set: highlight the first hit
+        // (r3 S5 golden: filtered list shows the top match selected).
+        self.selected = 0;
     }
 }
 
