@@ -809,7 +809,10 @@ fn t11_harness_contract_and_classic_removed() {
     ] {
         assert!(script.contains(needle), "p4-shots.sh missing {needle:?}");
     }
-    assert!(script.contains("exit 1"), "harness must exit non-zero on failure");
+    assert!(
+        script.contains("exit 1"),
+        "harness must exit non-zero on failure"
+    );
     let render = root.join("scripts/p4_shots_render.py");
     assert!(render.is_file(), "{}", render.display());
 
