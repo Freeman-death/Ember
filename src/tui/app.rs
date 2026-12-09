@@ -466,6 +466,12 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
+        // While a turn streams, keys are inert (interrupt is M3);
+        // the host keeps draining UiEvents into the transcript.
+        if self.busy {
+            return Vec::new();
+        }
+
         if alt {
             match key.code {
                 KeyCode::Char('m') | KeyCode::Char('M') => {
@@ -474,12 +480,6 @@ impl App {
                 }
                 _ => return Vec::new(),
             }
-        }
-
-        if self.busy {
-            // M2: keys are inert mid-turn except ctrl+c (interrupt is
-            // wired in M3); the host keeps draining UiEvents.
-            return Vec::new();
         }
 
         match key.code {
@@ -604,7 +604,6 @@ impl App {
             _ => Vec::new(),
         }
     }
-
     fn update_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match &mut self.overlay {
