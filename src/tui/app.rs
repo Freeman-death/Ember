@@ -730,7 +730,7 @@ impl App {
 
 /// `128000 -> "128k"`, `1_000_000 -> "1M"` (picker meta helper).
 pub fn format_context_len(n: usize) -> String {
-    if n >= 1_000_000 && n % 1_000_000 == 0 {
+    if n >= 1_000_000 && n.is_multiple_of(1_000_000) {
         format!("{}M", n / 1_000_000)
     } else if n >= 1_000 {
         format!("{}k", n / 1_000)
