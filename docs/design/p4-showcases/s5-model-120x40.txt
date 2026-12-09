@@ -1,0 +1,40 @@
+/model   type to filter · enter select · esc cancel
+› deep
+› deepseek/deepseek-chat   128k ctx · $0.14/$0.28 · recent
+  openrouter/auto   200k ctx · varies
+  qwen/qwen3-coder   256k ctx · free
+  meta-llama/llama-4   1M ctx · $0.20/$0.20
+
+meta = provider-reported ctx/price when known; absent meta renders as nothing, never filler
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+enter persist · esc cancel (no change)
