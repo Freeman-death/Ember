@@ -19,6 +19,6 @@ Approve the shell tool, or paste the test output, to continue.
 
 
 ────────────────────────────────────────────────────────────────────────────────
-› Ask Ember to build features, fix bugs, or work on your code
+›
 ────────────────────────────────────────────────────────────────────────────────
-deepseek/deepseek-chat · ctx ░░░░ 0%                                       /help
+deepseek/deepseek-chat · ctx ░░░░ 0%

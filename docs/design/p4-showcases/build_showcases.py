@@ -20,7 +20,7 @@ BASE_SHA = "c59456df399c7d1bc252e2ed3562180dbda12ea9"
 # selection / focus / primary action; hairlines at the #393939-equivalent grey.
 COL = {
     "w": "#ffffff",   # --text: primary white
-    "m": "#b0b0b0",   # --muted: hints, meta, tool lines, placeholder
+    "m": "#b0b0b0",   # --muted: hints, meta, tool lines
     "d": "#808080",   # disabled grey: diff underlay only (non-text decoration)
     "h": "#393939",   # --border: prompt hairlines (full width)
     "dlg": "#888888", # dialog border grey (freestyle dialog token)
@@ -31,26 +31,20 @@ COL = {
 INV_BG = "#ffffff"
 FONT = "DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 
-# --- finalized wordmark (P4 sec.10c): 5-row dotted EMBER, U+25CF -------------
-# 4-wide letters (M 5 wide), 1-cell inter-letter gap. Row strings are the engineer golden (rtrimmed).
-LETTERS = {
-    "E": ["1111", "1000", "1110", "1000", "1111"],
-    "M": ["10001", "11011", "10101", "10001", "10001"],
-    "B": ["1110", "1001", "1110", "1001", "1110"],
-    "R": ["1110", "1001", "1110", "1100", "1001"],
-}
-def wordmark():
-    rows = []
-    for r in range(5):
-        cells = " ".join("".join("\u25cf" if c == "1" else " " for c in LETTERS[ch][r]) for ch in "EMBER")
-        rows.append(cells.rstrip())
-    return rows
-WORDMARK = wordmark()
-assert len(WORDMARK) == 5 and all(len(x) <= 25 for x in WORDMARK), WORDMARK
+# --- ASCII-art EMBER logo (r3): small, top-left, monochrome, nothing under it ---
+ASCII_LOGO_RAW = [
+    " ______  __  __  ____   _____  ____  ",
+    "|  ____||  \\/  |/ __ \\ |  __ \\|  _ \\ ",
+    "| |__   | \\  / | |  | || |__) | |_) |",
+    "|  __|  | |\\/| | |  | ||  _  /|  _ < ",
+    "| |____ | |  | | |__| || | \\ \\| |_) |",
+    "|______||_|  |_|\\____/ |_|  \\_\\____/",
+]
+ASCII_LOGO = [r.rstrip() for r in ASCII_LOGO_RAW]
+WORDMARK = ASCII_LOGO
+assert len(ASCII_LOGO) == 6 and all(len(x) <= 40 for x in ASCII_LOGO), ASCII_LOGO
 
-PLACEHOLDER = "Ask Ember to build features, fix bugs, or work on your code"
 MODEL = "deepseek/deepseek-chat"          # fixture id (illustrative)
-WS_LINE = "Ember \u00b7 deepseek/deepseek-chat"  # <workspace basename> \u00b7 <provider/model>
 
 def L(*spans): return list(spans)          # line = [(style, text), ...]
 def plain(line): return "".join(t for _, t in line) if isinstance(line, list) else line
@@ -83,13 +77,12 @@ def bottom(cols, left_spans, right=""):
     assert gap >= 1, f"bottom overflow: {left!r} + {right!r} in {cols}"
     return list(left_spans) + [("m", " " * gap + right)] if right else list(left_spans)
 
-def empty_block(version="v0.1.0"):
-    return ([L(("w", r)) for r in WORDMARK]
-            + [[] , L(("w", "Ember for Terminal")), L(("m", version)), L(("m", WS_LINE))])
+def empty_block():
+    return [L(("w", r)) for r in ASCII_LOGO]
 
-PROMPT_EMPTY = L(("m", "\u203a "), ("m", PLACEHOLDER))
+PROMPT_EMPTY = L(("m", "\u203a "))  # r3: glyph + empty input only
 def idle_bottom(c):  # D2: known-limit fixture shows ctx 0% from session start
-    return bottom(c, L(("w", MODEL), ("m", " \u00b7 ctx "), ("w", "\u2591\u2591\u2591\u2591"), ("m", " 0%")), "/help")
+    return bottom(c, L(("w", MODEL), ("m", " \u00b7 ctx "), ("w", "\u2591\u2591\u2591\u2591"), ("m", " 0%")), "")  # r3: right side empty
 IDLE_BOTTOM = idle_bottom
 
 FRAMES = []  # dict(id, scenario, title, cols, rows, note, lines)
@@ -102,10 +95,10 @@ def add(fid, scen, title, cols, rows, lines, note):
 # 120x40 is the board's wide size -- SHOWCASES.md maps both.
 add("s1-cold-start-120x40", "S1 (\u00a71.1, T1)", "Cold start / empty state \u2014 wide", 120, 40,
     frame(120, 40, empty_block(), PROMPT_EMPTY, IDLE_BOTTOM(120)),
-    "Devin frame (D1+D2): small dotted wordmark top-left, Ember for Terminal + version beneath, exactly one muted workspace\u00b7model line; transcript otherwise empty. Bottom (D2, known limit): model + ctx \u2591\u2591\u2591\u2591 0% from session start, right hint /help. No TPS filler.")
+    "r3: ASCII EMBER logo only, top-left, nothing under it; transcript otherwise empty. Prompt is glyph + empty input. Bottom (D2): model + ctx \u2591\u2591\u2591\u2591 0% from session start; right side empty.")
 add("s1-cold-start-80x24", "S1/S7 (\u00a71.1-1.3, T1/T6)", "Cold start / empty state \u2014 narrow 80\u00d724", 80, 24,
     frame(80, 24, empty_block(), PROMPT_EMPTY, IDLE_BOTTOM(80)),
-    "Same block, nothing clipped; hairlines full 80; right hint /help kept. Placeholder fits one line at 80 (63 cells incl. prompt glyph).")
+    "Same logo-only block at narrow; nothing clipped; hairlines full 80; prompt glyph + empty input; bottom right side empty.")
 
 # S1 NO_COLOR (T9): same text, zero styling differentiation in product buffer.
 add("s1-nocolor-80x24", "S1/NO_COLOR (\u00a71.4, T9)", "Cold start with NO_COLOR=1", 80, 24,
@@ -126,10 +119,10 @@ def s2_top(cols):
         L(("w", " continuing with the patch; tests will run after approval.")),
     ]
 def s2_bottom(cols):
-    return bottom(cols, L(("w", MODEL), ("m", " \u00b7 42 tok/s \u00b7 ctx "), ("w", "\u2593\u2591\u2591\u2591"), ("m", " 18%")), "ctrl+c stop")
+    return bottom(cols, L(("w", MODEL), ("m", " \u00b7 42 tok/s \u00b7 ctx "), ("w", "\u2593\u2591\u2591\u2591"), ("m", " 18%")), "")
 add("s2-streaming-120x40", "S2 (\u00a71.3/1.5, \u00a74, T2)", "Streaming turn \u2014 wide", 120, 40,
     frame(120, 40, s2_top(120), L(("m", "\u203a ")), s2_bottom(120)),
-    "Thinking hidden: NO thinking line rendered (buffered, ctrl+g). Tool calls one muted line each, \u2713/\u2717 in muted grey. Bottom: model (white) + live tok/s + ctx meter (white blocks; >80% would invert/bolden, never hue \u2014 D1); right hint is ctrl+c stop only.")
+    "Thinking hidden: NO thinking line rendered (buffered, ctrl+g). Tool calls one muted line each, \u2713/\u2717 in muted grey. Bottom: model (white) + live tok/s + ctx meter (white blocks; >80% would invert/bolden, never hue \u2014 D1); right side empty (r3).")
 add("s2-streaming-80x24", "S2/S7 (\u00a74, T2/T6)", "Streaming turn \u2014 narrow 80\u00d724", 80, 24,
     frame(80, 24, s2_top(80), L(("m", "\u203a ")), s2_bottom(80)),
     "At 80 the transcript lines wrap by the product, never overflow; frame shows first-screen state. Bottom still fits on one line (no second status line).")
@@ -142,7 +135,7 @@ def s3_frame(cols, rows):
         L(("d", "  src/agent.rs")),
         L(("m", "- let cfg = load().unwrap();")),
         L(("w", "+ let cfg = load().ok_or(eyre!(\"no config\"))?;")),
-        L(("d", "  src/agent.rs  (diff underlay \u2014 dimmed)")),
+        L(("d", "  src/agent.rs")),
         [],
     ]
     outer = cols - 8          # incl. border glyphs; 4-cell margins each side
@@ -157,8 +150,8 @@ def s3_frame(cols, rows):
            box("tool: write   path: src/agent.rs"),
            box("args: {\"path\": \"src/agent.rs\","),
            box("  \"content\": \"let cfg = load().ok_or(eyre!(\\\"no config\\\"))?;\"}"),
-           box("full args shown \u2014 nothing truncated (T4)"),
-           box("esc deny \u2014 fail-closed (D3)"),
+           box("full args shown \u2014 nothing truncated"),
+           box("esc deny \u2014 fail-closed"),
            box(""),
            L(("dlg", "\u2502 "), ("inv", "y"), ("w", " approve      "), ("m", "n"), ("w", " deny   "), ("m", "esc"), ("w", " deny"), ("m", " " * (inner - 32)), ("dlg", " \u2502")),
            L(("dlg", "\u2514" + "\u2500" * (outer - 2) + "\u2518"))]
@@ -171,7 +164,7 @@ def s3_frame(cols, rows):
 
 add("s3-approval-120x40", "S3 (\u00a71.4b, \u00a72 TuiApprover, T4)", "Approval dialog over diff \u2014 wide", 120, 40,
     s3_frame(120, 40),
-    "Dialog border = freestyle dialog grey #888 (D1); y key inverted = primary action; esc = deny, fail-closed (D3). Full args on wrapped lines, never truncated in the dialog. Diff underlay dimmed above; prompt/bottom remain, inactive.")
+    "Dialog border = freestyle dialog grey #888 (D1); y key inverted; esc = deny fail-closed (D3). Full args wrapped, never truncated. Diff above; prompt glyph+empty input and bottom remain, inactive; bottom right empty (r3).")
 add("s3-approval-80x24", "S3/S7 (T4/T6)", "Approval dialog over diff \u2014 narrow 80\u00d724", 80, 24,
     s3_frame(80, 24),
     "Dialog = 72 cells wide at 80 (4-cell margins). Args wrap inside the border; border/hairlines/bottom intact.")
@@ -223,7 +216,6 @@ def s4_lines(cols, known=True):
         lines.append(L(("m", " bytes exact \u00b7 \u2248tokens estimated at 4 chars/token; provider-reported usage is exact in /usage")))
     else:
         lines.append(L(("w", f"{'Headroom':<34}"), ("w", " context limit unknown for this model")))
-        lines.append(L(("m", " no meter, no % \u2014 never invented (\u00a73). \u2248tokens at 4 chars/token")))
     return lines
 
 add("s4-context-120x40", "S4 (\u00a73, T3)", "/context overlay, known limit \u2014 wide", 120, 40,
@@ -255,11 +247,6 @@ def s5_lines(cols):
         else:
             lines.append(L(("m", "  "), ("w", mid), ("m", f"   {meta}")))
     lines.append([])
-    if cols >= 100:
-        lines.append(L(("m", "meta = provider-reported ctx/price when known; absent meta renders as nothing, never filler")))
-    else:
-        lines.append(L(("m", "meta = provider-reported ctx/price when known;")))
-        lines.append(L(("m", "absent meta renders as nothing, never filler")))
     return lines
 add("s5-model-120x40", "S5 (\u00a75 /model alt+m, T5)", "/model picker \u2014 wide", 120, 40,
     overlay_frame(120, 40, s5_lines(120), L(("m", "enter persist \u00b7 esc cancel (no change)"))),
@@ -309,11 +296,11 @@ def s8_top():
         L(("w", "Approve the shell tool, or paste the test output, to continue.")),
     ]
 add("s8-denied-120x40", "S8 (\u00a71.5, T4)", "Denied-tool / error state \u2014 wide", 120, 40,
-    frame(120, 40, s8_top(), PROMPT_EMPTY, bottom(120, L(("w", MODEL), ("m", " \u00b7 ctx "), ("w", "\u2591\u2591\u2591\u2591"), ("m", " 0%")), "/help")),
-    "Denial = one muted \u2717 line + one muted \u00b7 notice; no hue, no error panel/second status line. Turn continues in transcript. Idle right hint returns to /help; ctx 0% already shown from session start (D2).")
+    frame(120, 40, s8_top(), PROMPT_EMPTY, bottom(120, L(("w", MODEL), ("m", " \u00b7 ctx "), ("w", "\u2591\u2591\u2591\u2591"), ("m", " 0%")), "")),
+    "Denial = one muted \u2717 line + one muted \u00b7 notice; no hue, no error panel/second status line. Turn continues. Prompt glyph+empty input; ctx 0% from session start (D2); bottom right side empty (r3).")
 add("s8-denied-80x24", "S8/S7 (T6)", "Denied-tool / error state \u2014 narrow 80\u00d724", 80, 24,
-    frame(80, 24, s8_top(), PROMPT_EMPTY, bottom(80, L(("w", MODEL), ("m", " \u00b7 ctx "), ("w", "\u2591\u2591\u2591\u2591"), ("m", " 0%")), "/help")),
-    "Narrow: same lines; ctx \u2591\u2591\u2591\u2591 0% because the fixture model limit is known (D2, shown from session start). If limit unknown the whole ctx segment renders as nothing and /context shows the unknown-limit line.")
+    frame(80, 24, s8_top(), PROMPT_EMPTY, bottom(80, L(("w", MODEL), ("m", " \u00b7 ctx "), ("w", "\u2591\u2591\u2591\u2591"), ("m", " 0%")), "")),
+    "Narrow: same lines; ctx \u2591\u2591\u2591\u2591 0% (D2 known limit, from session start); bottom right side empty. If limit unknown the ctx segment renders as nothing.")
 
 # --- renderers ---------------------------------------------------------------
 def spans_of(line):
@@ -329,9 +316,9 @@ def write_txt(fr):
 
 def write_svg(fr):
     cw, ch, pad = 12, 24, 16
-    w, h = fr["cols"] * cw + pad * 2, fr["rows"] * ch + pad * 2 + 34
+    w, h = fr["cols"] * cw + pad * 2, fr["rows"] * ch + pad * 2
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img">',
-             f'<title>{html.escape(fr["title"])} \u2014 {fr["scen"]} (fixture values illustrative)</title>',
+             f'<title>{html.escape(fr["title"])} \u2014 {fr["scen"]}</title>',
              f'<rect width="100%" height="100%" fill="#141414"/>',
              f'<rect x="{pad}" y="{pad}" width="{fr["cols"]*cw}" height="{fr["rows"]*ch}" fill="#000000"/>']
     for ri, ln in enumerate(fr["lines"]):
@@ -343,7 +330,6 @@ def write_svg(fr):
             fill = COL.get(st, "#ffffff")
             parts.append(f'<text x="{x}" y="{pad + (ri+1)*ch - 5}" font-family="{FONT}" font-size="20" fill="{fill}" textLength="{len(t)*cw}" lengthAdjust="spacingAndGlyphs" xml:space="preserve">{html.escape(t)}</text>')
             x += len(t) * cw
-    parts.append(f'<text x="{pad}" y="{pad + fr["rows"]*ch + 24}" font-family="{FONT}" font-size="13" fill="#b0b0b0">{html.escape(fr["title"])} \u00b7 fixture values illustrative</text>')
     parts.append("</svg>")
     path = OUT / f'{fr["id"]}.svg'
     path.write_text("\n".join(parts), encoding="utf-8")
@@ -360,7 +346,7 @@ def write_png(fr):
         if os.path.exists(cand):
             font = ImageFont.truetype(cand, 19); break
     if font is None: font = ImageFont.load_default()
-    img = Image.new("RGB", (fr["cols"]*cw + pad*2, fr["rows"]*ch + pad*2 + 34), (20, 20, 20))
+    img = Image.new("RGB", (fr["cols"]*cw + pad*2, fr["rows"]*ch + pad*2), (20, 20, 20))
     d = ImageDraw.Draw(img)
     d.rectangle([pad, pad, pad + fr["cols"]*cw - 1, pad + fr["rows"]*ch - 1], fill=(0, 0, 0))
     for ri, ln in enumerate(fr["lines"]):
@@ -374,7 +360,6 @@ def write_png(fr):
                 if ch_char != " ":
                     d.text((pad + col*cw, pad + ri*ch + 2), ch_char, font=font, fill=rgb)
                 col += 1
-    d.text((pad, pad + fr["rows"]*ch + 12), f'{fr["title"]} . fixture values illustrative', font=font, fill=(176, 176, 176))
     path = OUT / f'{fr["id"]}.png'
     img.save(path)
     return path
@@ -407,8 +392,8 @@ table{{border-collapse:collapse}} td,th{{border:1px solid #393939;padding:4px 10
 <tr><td>muted</td><td><span class="sw" style="background:#b0b0b0"></span> #b0b0b0 (freestyle --muted)</td><td>meta, hints, tool lines, user turns</td></tr>
 <tr><td>hairline / dialog</td><td>#393939 prompt hairlines; #888888 dialog border; #666666 controls</td><td>freestyle greys only — no hue anywhere (D1)</td></tr>
 <tr><td>emphasis</td><td><span class="sw" style="background:#ffffff"></span> inverted cells (black on white)</td><td>overlay selection, primary action (y), ctx meter only &gt;80%</td></tr>
-<tr><td>wordmark</td><td colspan="2">dotted EMBER, 5 rows, white, top-left — exact rows in txt/SHOWCASES.md (Devin placement kept)</td></tr></table>
-<p class="sub">Colour audit (D1): every hex in the board/SVGs is greyscale (R=G=B); hue count = 0. Emphasis is inversion/bold/density only: S5 selected row and S3 y key are inverted; S3 border is the freestyle dialog grey; a ctx meter &gt;80% would invert its blocks. \u2713/\u2717, diff +/\u2212 and errors are white/grey. S1 shows ctx \u2591\u2591\u2591\u2591 0% from session start (D2, known limit); S3 shows esc = deny (D3). NO_COLOR: see s1-nocolor frame + SHOWCASES.md.</p>
+<tr><td>logo</td><td colspan="2">ASCII-art EMBER, 6 rows, white, top-left, nothing under it — exact rows in txt/SHOWCASES.md</td></tr></table>
+<p class="sub">Colour audit (D1): every hex in the board/SVGs is greyscale (R=G=B); hue count = 0. Emphasis is inversion/bold/density only: S5 selected row and S3 y key are inverted; S3 border is the freestyle dialog grey; a ctx meter &gt;80% would invert its blocks. \u2713/\u2717, diff +/\u2212 and errors are white/grey. S1 shows ctx \u2591\u2591\u2591\u2591 0% from session start (D2); S3 shows esc deny fail-closed (D3). Prompt is glyph + empty input; bottom right side empty. NO_COLOR: see s1-nocolor frame + SHOWCASES.md.</p>
 {''.join(cards)}
 <p class="sub">Ready for review \u2014 not self-approved. Next: orchestrator \u2192 Mr Freeman design approval \u2192 only then engineer card(s).</p>"""
     path = OUT / "index.html"
@@ -431,8 +416,8 @@ def main():
         assert all(len(plain(ln)) <= fr["cols"] for ln in fr["lines"])
     assert TOTAL_B == 55000 and TOTAL_TOK_EST == 13750
     print("self-check PASS: every line <= cols, rows exact, S4 fixture sums 55000 B / 13750 tok est")
-    print("wordmark rows:")
-    for r in WORDMARK: print(repr(r))
+    print("ASCII EMBER logo rows:")
+    for r in ASCII_LOGO: print(repr(r))
 
 if __name__ == "__main__":
     main()
