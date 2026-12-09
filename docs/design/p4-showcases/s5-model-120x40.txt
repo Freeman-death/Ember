@@ -5,7 +5,7 @@
   qwen/qwen3-coder   256k ctx · free
   meta-llama/llama-4   1M ctx · $0.20/$0.20
 
-meta = provider-reported ctx/price when known; absent meta renders as nothing, never filler
+
 
 
 

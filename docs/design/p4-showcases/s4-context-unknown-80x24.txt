@@ -11,7 +11,7 @@ Tool definitions                     9,600 B  ≈ 2,400 tok  17.5%
 Conversation history (12 msgs)      21,900 B  ≈ 5,475 tok  39.8%
 
 Headroom                           context limit unknown for this model
- no meter, no % — never invented (§3). ≈tokens at 4 chars/token
+
 
 
 
