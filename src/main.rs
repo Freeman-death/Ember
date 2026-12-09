@@ -470,7 +470,7 @@ async fn run_tui(mut session: Session) -> (Option<Session>, i32) {
     // Live fetch only here (TTY path); failure ⇒ honest "unknown".
     let mut model_items: Vec<ModelItem> = Vec::new();
     let mut context_limit: Option<usize> = None;
-    for info in session.registry.infos().iter().cloned().collect::<Vec<_>>() {
+    for info in session.registry.infos().to_vec() {
         let Some(provider) = session.registry.get(&info.id) else {
             continue;
         };
