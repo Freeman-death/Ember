@@ -233,9 +233,14 @@ run_scenario() { # scenario size-label w h
       start_session "$sess" 200 50 "d-$size-s7" || { fail "S7 $size: start"; return; }
       send_prompt "$sess" "read file shots-fixture.txt"
       wait_marker "$sess" 40 "tok/s" || fail "S7 $size: pre-resize turn never finished"
-      tmux resize-window -t "$sess" -A -x "$w" -y "$h" 2>/dev/null \
-        || tmux resize-window -t "$sess" -x "$w" -y "$h"
+      tmux resize-window -t "$sess" -x "$w" -y "$h" \
+        || tmux resize-window -t "$sess" -A -x "$w" -y "$h"
       sleep 1
+      local got_size
+      got_size=$(tmux display-message -p -t "$sess" '#{pane_width}x#{pane_height}' 2>/dev/null)
+      if [ "$got_size" != "$size" ]; then
+        fail "S7 $size: resize did not take (pane is ${got_size:-unknown})"
+      fi
       marker_ok=0
       wait_marker "$sess" 20 "scripted/ember-test" && marker_ok=1
       [ "$marker_ok" = 1 ] || fail "S7 $size: frame broken after resize"
