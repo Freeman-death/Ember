@@ -13,7 +13,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
-use super::app::{App, Overlay, TranscriptLine, HELP_COMMANDS, HELP_SHORTCUTS};
+use super::app::{App, ContextSnapshot, Overlay, TranscriptLine, HELP_COMMANDS, HELP_SHORTCUTS};
 
 /// r3 golden wordmark (exact rows, top-left col 0, nothing under it).
 pub const LOGO_ROWS: [&str; 6] = [
@@ -74,6 +74,18 @@ impl Palette {
     }
     fn italic(self) -> Style {
         self.styled(Color::Rgb(0xb0, 0xb0, 0xb0), Color::Black, Modifier::ITALIC)
+    }
+    fn dialog_border(self) -> Style {
+        // D1: greyscale #888888 dialog border (no hue).
+        self.styled(
+            Color::Rgb(0x88, 0x88, 0x88),
+            Color::Black,
+            Modifier::empty(),
+        )
+    }
+    fn seg_grey(self, idx: usize) -> Style {
+        let v = [0xffu8, 0xcc, 0xb0, 0x8a, 0x66, 0x4a][idx % 6];
+        self.styled(Color::Rgb(v, v, v), Color::Black, Modifier::empty())
     }
 }
 
@@ -385,7 +397,12 @@ fn transcript_display_lines(app: &App, pal: Palette, width: usize) -> Vec<Line<'
                 out.extend(wrap_styled(markdown_lines(raw, pal), width));
                 prev_was_user = false;
             }
-            TranscriptLine::Tool { name, summary, ok } => {
+            TranscriptLine::Tool {
+                name,
+                summary,
+                detail,
+                ok,
+            } => {
                 let glyph = match ok {
                     Some(true) => "✓",
                     Some(false) => "✗",
@@ -396,14 +413,10 @@ fn transcript_display_lines(app: &App, pal: Palette, width: usize) -> Vec<Line<'
                     vec![Line::from(Span::styled(body, pal.muted()))],
                     width,
                 ));
-                if app.show_tool_detail && !summary.is_empty() {
-                    out.extend(wrap_styled(
-                        vec![Line::from(Span::styled(
-                            format!("  {summary}"),
-                            pal.muted(),
-                        ))],
-                        width,
-                    ));
+                if app.show_tool_detail && !detail.is_empty() {
+                    for l in wrap_plain(&format!("  {detail}"), width) {
+                        out.push(Line::from(Span::styled(l, pal.muted())));
+                    }
                 }
                 prev_was_user = false;
             }
@@ -469,12 +482,64 @@ fn put_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: Line<'static>) {
     buf.set_line(x, y, &line, width);
 }
 
+fn fmt_waiting(d: std::time::Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs < 10.0 {
+        format!("{}:{:04.1}", (secs / 60.0) as u64, secs % 60.0)
+    } else {
+        format!("{}:{:02}", d.as_secs() / 60, d.as_secs() % 60)
+    }
+}
+
+fn fmt_tps(tps: f64) -> String {
+    if tps >= 10.0 {
+        format!("{tps:.0}")
+    } else {
+        format!("{tps:.1}")
+    }
+}
+
+fn fmt_dur(d: std::time::Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs < 10.0 {
+        format!("{secs:.1}s")
+    } else {
+        format!("{secs:.0}s")
+    }
+}
+
+fn fmt_num(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn bottom_line(app: &App, pal: Palette) -> Line<'static> {
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if !app.model_label.is_empty() {
         segments.push(vec![Span::styled(
             app.model_label.clone(),
             pal.white_bold(),
+        )]);
+    }
+    // §4 waiting TTFT timer (absent once first content arrives).
+    if let Some(wait) = app.waiting_elapsed() {
+        segments.push(vec![Span::styled(
+            format!("thinking {}", fmt_waiting(wait)),
+            pal.muted(),
+        )]);
+    }
+    // §4 TPS: provider-reported only; absent otherwise (never filler).
+    if let Some(tps) = app.last_tps {
+        segments.push(vec![Span::styled(
+            format!("{} tok/s", fmt_tps(tps)),
+            pal.muted(),
         )]);
     }
     if let Some(limit) = app.context_limit {
@@ -654,6 +719,475 @@ fn render_model(buf: &mut Buffer, area: Rect, pal: Palette, picker: &super::app:
     );
 }
 
+fn render_context(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: Palette,
+    app: &App,
+    snapshot: &ContextSnapshot,
+    scroll: u16,
+) {
+    if area.height == 0 {
+        return;
+    }
+    let wide = area.width >= 100;
+    let total = snapshot.total_bytes();
+    let mut content: Vec<Line<'static>> = Vec::new();
+    content.push(Line::from(Span::styled(
+        "/context".to_string(),
+        pal.white_bold(),
+    )));
+    content.push(Line::from(Span::styled(
+        "esc to return — transcript and scroll preserved".to_string(),
+        pal.muted(),
+    )));
+    content.push(Line::raw(""));
+    // Segmented proportional bar (last segment absorbs drift).
+    let bar_w = (area.width as usize).saturating_sub(4);
+    let glyphs = ['█', '▓', '▒', '░', '█', '▓'];
+    let mut spans = vec![Span::styled("  ".to_string(), pal.white())];
+    if total > 0 && bar_w > 0 {
+        let mut used = 0usize;
+        for (i, seg) in snapshot.segments.iter().enumerate() {
+            let w = if i + 1 == snapshot.segments.len() {
+                bar_w - used
+            } else {
+                (bar_w * seg.bytes / total).min(bar_w - used)
+            };
+            used += w;
+            let glyph = glyphs[i % glyphs.len()];
+            let style = if seg.bytes * 2 > total && total > 0 {
+                pal.inverted_bar()
+            } else {
+                pal.seg_grey(i)
+            };
+            spans.push(Span::styled(glyph.to_string().repeat(w), style));
+        }
+    }
+    content.push(Line::from(spans));
+    content.push(Line::raw(""));
+    for seg in &snapshot.segments {
+        let pct = if total > 0 {
+            seg.bytes as f64 * 100.0 / total as f64
+        } else {
+            0.0
+        };
+        let row = format!(
+            "{:<36}{:>6} B  ≈ {:>5} tok {:>5}",
+            seg.label,
+            fmt_num(seg.bytes),
+            fmt_num(ContextSnapshot::approx_tokens(seg.bytes)),
+            format!("{pct:.1}%"),
+        );
+        content.push(Line::from(Span::styled(row, pal.muted())));
+    }
+    if snapshot.compacted_away_bytes > 0 {
+        let row = format!(
+            "{:<36}{:>6} B  ≈ {:>5} tok",
+            "Compacted away",
+            fmt_num(snapshot.compacted_away_bytes),
+            fmt_num(ContextSnapshot::approx_tokens(
+                snapshot.compacted_away_bytes
+            )),
+        );
+        content.push(Line::from(Span::styled(row, pal.muted())));
+    }
+    content.push(Line::raw(""));
+    let approx_total = ContextSnapshot::approx_tokens(total);
+    let headroom = match app.context_limit {
+        Some(limit) if limit > 0 => {
+            let pct = approx_total as f64 * 100.0 / limit as f64;
+            format!(
+                "limit {} tok (provider) · used ≈{} tok est · {:.1}%",
+                fmt_num(limit),
+                fmt_num(approx_total),
+                pct
+            )
+        }
+        _ => "context limit unknown for this model".to_string(),
+    };
+    content.push(Line::from(vec![
+        Span::styled(format!("{:<35}", "Headroom"), pal.white()),
+        Span::styled(headroom, pal.muted()),
+    ]));
+    if wide {
+        content.push(Line::from(Span::styled(
+            " bytes exact · ≈tokens estimated at 4 chars/token; provider-reported usage is exact in /usage".to_string(),
+            pal.muted(),
+        )));
+    }
+    let foot = if wide {
+        "esc close · alt+c · /usage for exact provider numbers"
+    } else {
+        "esc close · alt+c"
+    };
+    let body_h = (area.height.saturating_sub(1)) as usize;
+    let start = (scroll as usize).min(content.len());
+    for (i, line) in content.into_iter().skip(start).take(body_h).enumerate() {
+        put_line(buf, area.x, area.y + i as u16, area.width, line);
+    }
+    put_line(
+        buf,
+        area.x,
+        area.y + area.height - 1,
+        area.width,
+        Line::from(Span::styled(foot.to_string(), pal.muted())),
+    );
+}
+
+fn render_usage(buf: &mut Buffer, area: Rect, pal: Palette, app: &App, scroll: u16) {
+    if area.height == 0 {
+        return;
+    }
+    let mut content: Vec<Line<'static>> = Vec::new();
+    content.push(Line::from(Span::styled(
+        "/usage".to_string(),
+        pal.white_bold(),
+    )));
+    content.push(Line::raw(""));
+    content.push(Line::from(Span::styled(
+        "this session (app rounds)".to_string(),
+        pal.white_bold(),
+    )));
+    if app.rounds.is_empty() {
+        content.push(Line::from(Span::styled(
+            "(no rounds yet)".to_string(),
+            pal.muted(),
+        )));
+    }
+    for (i, r) in app.rounds.iter().enumerate() {
+        let out_tok = r
+            .usage
+            .map(|u| fmt_num(u.output_tokens as usize))
+            .unwrap_or_else(|| "—".into());
+        let inp_tok = r
+            .usage
+            .map(|u| fmt_num(u.input_tokens as usize))
+            .unwrap_or_else(|| "—".into());
+        let tps = r
+            .tps
+            .map(|t| format!("{} tok/s", fmt_tps(t)))
+            .unwrap_or_else(|| "—".into());
+        content.push(Line::from(Span::styled(
+            format!(
+                "round {}: ttft {} · stream {} · in {} tok · out {} tok · {}",
+                i + 1,
+                fmt_dur(r.ttft),
+                fmt_dur(r.stream),
+                inp_tok,
+                out_tok,
+                tps
+            ),
+            pal.muted(),
+        )));
+    }
+    if !app.usage_lines.is_empty() {
+        content.push(Line::raw(""));
+        for l in &app.usage_lines {
+            content.push(Line::from(Span::styled(l.clone(), pal.muted())));
+        }
+    }
+    let body_h = (area.height.saturating_sub(1)) as usize;
+    let start = (scroll as usize).min(content.len());
+    for (i, line) in content.into_iter().skip(start).take(body_h).enumerate() {
+        put_line(buf, area.x, area.y + i as u16, area.width, line);
+    }
+    put_line(
+        buf,
+        area.x,
+        area.y + area.height - 1,
+        area.width,
+        Line::from(Span::styled("esc close".to_string(), pal.muted())),
+    );
+}
+
+fn render_sessions(buf: &mut Buffer, area: Rect, pal: Palette, app: &App, selected: usize) {
+    if area.height == 0 {
+        return;
+    }
+    put_line(
+        buf,
+        area.x,
+        area.y,
+        area.width,
+        Line::from(Span::styled("/sessions".to_string(), pal.white_bold())),
+    );
+    let body_h = area.height.saturating_sub(3) as usize;
+    let start = if app.sessions.len() > body_h && body_h > 0 {
+        selected.min(app.sessions.len() - body_h)
+    } else {
+        0
+    };
+    for (row, item) in app.sessions.iter().enumerate().skip(start).take(body_h) {
+        let short: String = item.id.chars().take(8).collect();
+        let cur = if item.is_current { " (current)" } else { "" };
+        let text = format!(
+            "{short}{cur}  {}  {}  {} msgs",
+            item.title, item.updated_label, item.msg_count
+        );
+        let line = if row == selected {
+            Line::from(vec![
+                Span::styled("› ".to_string(), pal.reversed()),
+                Span::styled(text, pal.reversed()),
+            ])
+        } else {
+            Line::from(Span::styled(format!("  {text}"), pal.muted()))
+        };
+        put_line(
+            buf,
+            area.x,
+            area.y + 2 + (row - start) as u16,
+            area.width,
+            line,
+        );
+    }
+    put_line(
+        buf,
+        area.x,
+        area.y + area.height - 1,
+        area.width,
+        Line::from(Span::styled(
+            "enter save for restart · esc close (in-process switch not supported)".to_string(),
+            pal.muted(),
+        )),
+    );
+}
+
+fn render_memory(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: Palette,
+    app: &App,
+    selected: usize,
+    expanded: bool,
+) {
+    if area.height == 0 {
+        return;
+    }
+    put_line(
+        buf,
+        area.x,
+        area.y,
+        area.width,
+        Line::from(Span::styled("/memory".to_string(), pal.white_bold())),
+    );
+    if app.memory_items.is_empty() {
+        if area.height > 2 {
+            put_line(
+                buf,
+                area.x,
+                area.y + 2,
+                area.width,
+                Line::from(Span::styled("(no memory rows)".to_string(), pal.muted())),
+            );
+        }
+    }
+    let body_h = area.height.saturating_sub(3) as usize;
+    let start = if app.memory_items.len() > body_h && body_h > 0 {
+        selected.min(app.memory_items.len() - body_h)
+    } else {
+        0
+    };
+    let mut row = 0usize;
+    for (idx, item) in app.memory_items.iter().enumerate().skip(start) {
+        if row >= body_h {
+            break;
+        }
+        let preview: String = item
+            .value
+            .chars()
+            .take(48)
+            .collect::<String>()
+            .replace('\n', " ");
+        let text = format!("{}  {}  {}", item.key, preview, item.age_label);
+        if idx == selected {
+            put_line(
+                buf,
+                area.x,
+                area.y + 2 + row as u16,
+                area.width,
+                Line::from(vec![
+                    Span::styled("› ".to_string(), pal.reversed()),
+                    Span::styled(text, pal.reversed()),
+                ]),
+            );
+        } else {
+            put_line(
+                buf,
+                area.x,
+                area.y + 2 + row as u16,
+                area.width,
+                Line::from(Span::styled(format!("  {text}"), pal.muted())),
+            );
+        }
+        row += 1;
+        if idx == selected && expanded {
+            for l in wrap_plain(&item.value, area.width as usize) {
+                if row >= body_h {
+                    break;
+                }
+                put_line(
+                    buf,
+                    area.x,
+                    area.y + 2 + row as u16,
+                    area.width,
+                    Line::from(Span::styled(format!("  {l}"), pal.muted())),
+                );
+                row += 1;
+            }
+        }
+    }
+    put_line(
+        buf,
+        area.x,
+        area.y + area.height - 1,
+        area.width,
+        Line::from(Span::styled(
+            "enter expand · p purge · esc close".to_string(),
+            pal.muted(),
+        )),
+    );
+}
+
+fn render_lines_overlay(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: Palette,
+    title: &str,
+    lines: &[String],
+    scroll: u16,
+) {
+    if area.height == 0 {
+        return;
+    }
+    put_line(
+        buf,
+        area.x,
+        area.y,
+        area.width,
+        Line::from(Span::styled(title.to_string(), pal.white_bold())),
+    );
+    let body_h = (area.height.saturating_sub(2)) as usize;
+    let start = (scroll as usize).min(lines.len());
+    for (i, l) in lines.iter().skip(start).take(body_h).enumerate() {
+        put_line(
+            buf,
+            area.x,
+            area.y + 2 + i as u16,
+            area.width,
+            Line::from(Span::styled(l.clone(), pal.muted())),
+        );
+    }
+    put_line(
+        buf,
+        area.x,
+        area.y + area.height - 1,
+        area.width,
+        Line::from(Span::styled("esc close".to_string(), pal.muted())),
+    );
+}
+
+fn approval_first_token(summary: &str) -> String {
+    // Derive a path/command hint: JSON args portion after the tool name.
+    let json_start = summary.find('{').unwrap_or(summary.len());
+    if json_start < summary.len() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&summary[json_start..]) {
+            for key in ["path", "command", "file"] {
+                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    if let Some(start) = summary.find('"') {
+        if let Some(end) = summary[start + 1..].find('"') {
+            return summary[start + 1..start + 1 + end].to_string();
+        }
+    }
+    String::new()
+}
+
+/// Approval dialog (S3 shape): bordered box in the transcript area,
+/// full args wrapped, `y` inverted, esc-deny fail-closed line.
+fn render_approval(buf: &mut Buffer, area: Rect, pal: Palette, app: &App, transcript_h: u16) {
+    let Some(view) = &app.approval else { return };
+    if area.width < 16 || transcript_h < 4 {
+        return;
+    }
+    let outer_w = (area.width as usize).saturating_sub(8).max(8);
+    let x = area.x + 4;
+    let inner_w = outer_w.saturating_sub(4).max(1);
+    let hint = approval_first_token(&view.summary);
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    let line1 = if hint.is_empty() {
+        format!("approve {}?", view.tool)
+    } else {
+        format!("approve {}?  {hint}", view.tool)
+    };
+    rows.push(Line::from(Span::styled(line1, pal.white())));
+    let line2 = if hint.is_empty() {
+        format!("tool: {}", view.tool)
+    } else {
+        format!("tool: {}   path: {hint}", view.tool)
+    };
+    rows.push(Line::from(Span::styled(line2, pal.muted())));
+    let args_wrapped = wrap_plain(&view.summary, inner_w.saturating_sub(6).max(8));
+    for (i, w) in args_wrapped.iter().enumerate() {
+        let text = if i == 0 {
+            format!("args: {w}")
+        } else {
+            format!("  {w}")
+        };
+        rows.push(Line::from(Span::styled(text, pal.white())));
+    }
+    rows.push(Line::from(Span::styled(
+        "full args shown — nothing truncated".to_string(),
+        pal.muted(),
+    )));
+    rows.push(Line::from(Span::styled(
+        "esc deny — fail-closed".to_string(),
+        pal.muted(),
+    )));
+    rows.push(Line::raw(""));
+    rows.push(Line::from(vec![
+        Span::styled("y".to_string(), pal.reversed()),
+        Span::styled(" approve      n deny   esc deny".to_string(), pal.muted()),
+    ]));
+    let content_h = rows.len() as u16;
+    let dlg_h = content_h + 2;
+    let top = area.y + transcript_h.saturating_sub(dlg_h + 1);
+    let border = pal.dialog_border();
+    let top_line = format!("┌{}┐", "─".repeat(outer_w.saturating_sub(2)));
+    put_line(
+        buf,
+        x,
+        top,
+        outer_w as u16,
+        Line::from(Span::styled(top_line, border)),
+    );
+    for (i, row) in rows.into_iter().enumerate() {
+        let y = top + 1 + i as u16;
+        if y >= area.y + transcript_h {
+            break;
+        }
+        let mut spans = vec![Span::styled("│ ".to_string(), border)];
+        spans.extend(row.spans);
+        spans.push(Span::styled(" │".to_string(), border));
+        put_line(buf, x, y, outer_w as u16, Line::from(spans));
+    }
+    let bottom_line = format!("└{}┘", "─".repeat(outer_w.saturating_sub(2)));
+    let by = top + dlg_h - 1;
+    if by >= top && by < area.y + transcript_h {
+        put_line(
+            buf,
+            x,
+            by,
+            outer_w as u16,
+            Line::from(Span::styled(bottom_line, border)),
+        );
+    }
+}
+
 /// Render the whole frame. Pure: same `(&App, Rect)` ⇒ same buffer.
 pub fn render(app: &App, area: Rect) -> Buffer {
     let mut buf = Buffer::empty(area);
@@ -668,6 +1202,21 @@ pub fn render(app: &App, area: Rect) -> Buffer {
         match overlay {
             Overlay::Help { scroll } => render_help(&mut buf, area, pal, *scroll),
             Overlay::Model(picker) => render_model(&mut buf, area, pal, picker),
+            Overlay::Context { scroll } => {
+                if let Some(snap) = &app.context_snapshot {
+                    render_context(&mut buf, area, pal, app, snap, *scroll)
+                }
+            }
+            Overlay::Usage { scroll } => render_usage(&mut buf, area, pal, app, *scroll),
+            Overlay::Sessions { selected } => render_sessions(&mut buf, area, pal, app, *selected),
+            Overlay::Memory { selected, expanded } => {
+                render_memory(&mut buf, area, pal, app, *selected, *expanded)
+            }
+            Overlay::Lines {
+                title,
+                lines,
+                scroll,
+            } => render_lines_overlay(&mut buf, area, pal, title, lines, *scroll),
         }
         return buf;
     }
@@ -676,8 +1225,16 @@ pub fn render(app: &App, area: Rect) -> Buffer {
     // Prompt block is always the last input_rows+3 rows; hairlines
     // never move (more input ⇒ transcript shrinks, block grows up).
     let block_h = input_rows + 3;
-    let transcript_h = area.height.saturating_sub(block_h);
-    let block_top = area.y + transcript_h;
+    // Slash-command menu (§5): rows directly above the prompt block,
+    // shrinking the transcript area (transcript itself preserved).
+    let menu_rows: Vec<&str> = if app.menu_active() {
+        app.menu_matches()
+    } else {
+        Vec::new()
+    };
+    let menu_h = (menu_rows.len().min(8)) as u16;
+    let transcript_h = area.height.saturating_sub(block_h + menu_h);
+    let block_top = area.y + transcript_h + menu_h;
 
     let display = transcript_display_lines(app, pal, area.width as usize);
     let visible_nonblank = display
@@ -704,6 +1261,42 @@ pub fn render(app: &App, area: Rect) -> Buffer {
         for (i, line) in display.into_iter().skip(start).take(avail).enumerate() {
             put_line(&mut buf, area.x, area.y + i as u16, area.width, line);
         }
+    }
+
+    // Command menu rows (above the prompt block).
+    if menu_h > 0 {
+        let shown = menu_rows.iter().take(menu_h as usize).collect::<Vec<_>>();
+        for (i, cmd) in shown.iter().enumerate() {
+            let y = area.y + transcript_h + i as u16;
+            let cmd_name: &str = cmd;
+            let (desc, shortcut) = super::app::COMMANDS
+                .iter()
+                .find(|(n, _, _)| *n == cmd_name)
+                .map(|(_, d, s)| (*d, *s))
+                .unwrap_or(("", ""));
+            let tail = if shortcut.is_empty() {
+                format!("  {desc}")
+            } else {
+                format!("  {desc}   {shortcut}")
+            };
+            let line = if i == app.menu_selected {
+                Line::from(vec![
+                    Span::styled(format!("› {cmd}"), pal.reversed()),
+                    Span::styled(tail, pal.muted()),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(format!("  {cmd}"), pal.white()),
+                    Span::styled(tail, pal.muted()),
+                ])
+            };
+            put_line(&mut buf, area.x, y, area.width, line);
+        }
+    }
+
+    // Approval dialog (modal over the transcript, under the prompt).
+    if app.approval.is_some() {
+        render_approval(&mut buf, area, pal, app, transcript_h);
     }
 
     // Prompt block: hairline, input lines, hairline, bottom line.

@@ -18,12 +18,15 @@
 //! recorded here so M1 does not silently resurrect the P4 §1.4 palette.
 
 pub mod app;
+pub mod approver;
 pub mod events;
 pub mod plain_sink;
 pub mod render;
 
 pub use app::{
-    format_context_len, App, AppConfig, AppInput, Clock, Effect, FakeClock, ModelItem, RealClock,
+    format_context_len, App, AppConfig, AppInput, Clock, ContextSegment, ContextSnapshot, Effect,
+    FakeClock, MemoryItem, ModelItem, RealClock, SessionItem,
 };
+pub use approver::{ApprovalSlot, TuiApprover};
 pub use events::{UiEvent, UiSink, UsageExtra};
 pub use render::render as render_frame;
