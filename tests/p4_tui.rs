@@ -32,6 +32,7 @@ fn fixture_app(no_color: bool) -> (App, Arc<FakeClock>) {
         AppConfig {
             model_label: "deepseek/deepseek-chat".into(),
             context_limit: Some(128_000),
+            suppress_tps: false,
         },
         clock.clone(),
         no_color,
@@ -140,6 +141,7 @@ fn t1_unknown_ctx_limit_hides_meter() {
         AppConfig {
             model_label: "scripted/ember-test".into(),
             context_limit: None,
+            suppress_tps: true,
         },
         clock,
         false,
@@ -371,6 +373,35 @@ fn t2_streaming_metrics_tps_and_absent_when_zero() {
     assert!(!got2[23].contains("tok/s"), "bottom: {}", got2[23]);
 }
 
+/// F2 regression (QA t_f14c4e2b, §4): scripted/--fake App suppresses
+/// TPS even with synthetic usage — no absurd tok/s on the bottom line
+/// or in the round record; usage itself is still recorded.
+#[test]
+fn t2_fake_app_suppresses_tps_per_spec_section4() {
+    let clock = Arc::new(FakeClock::new());
+    let mut app = App::new(
+        AppConfig {
+            model_label: "scripted/ember-test".into(),
+            context_limit: Some(128_000),
+            suppress_tps: true,
+        },
+        clock,
+        false,
+    );
+    submit(&mut app, "read file shots-fixture.txt");
+    app.update_ui(UiEvent::TextDelta("hi".into()));
+    app.update_ui(UiEvent::RoundFinished {
+        usage: Some(usage(10, 5, 15)),
+        ttft: Duration::from_millis(1),
+        stream: Duration::from_millis(1),
+    });
+    assert_eq!(app.last_tps(), None, "§4: TPS absent in --fake");
+    assert_eq!(app.rounds()[0].tps, None);
+    assert_eq!(app.rounds()[0].usage.map(|u| u.output_tokens), Some(5));
+    let got = rows(&render(&app, 80, 24));
+    assert!(!got[23].contains("tok/s"), "bottom: {}", got[23]);
+}
+
 fn golden_context_snapshot() -> ContextSnapshot {
     let seg = |label: &str, bytes: usize| ContextSegment {
         label: label.to_string(),
@@ -421,6 +452,7 @@ fn t3_context_overlay_reconciles_and_unknown_limit() {
         AppConfig {
             model_label: "scripted/ember-test".into(),
             context_limit: None,
+            suppress_tps: true,
         },
         clock,
         false,
@@ -546,6 +578,7 @@ fn t4_tui_approver_audit_golden_and_overlong_deny() {
         AppConfig {
             model_label: "deepseek/deepseek-chat".into(),
             context_limit: Some(128_000),
+            suppress_tps: false,
         },
         app_clock.clone(),
         false,

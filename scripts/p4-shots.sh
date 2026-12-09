@@ -14,7 +14,7 @@
 #
 # Scenarios (fresh binary+session per scenario; S3->S8 share one):
 #   S1 cold start        logo only, bare prompt, bottom line
-#   S2 streaming turn    read-tool turn, collapsed tool line, tok/s
+#   S2 streaming turn    read-tool turn, collapsed tool line (no tok/s in --fake, §4/F2)
 #   S3 approval dialog   ask-mode run_delayed_job over the transcript
 #   S8 denied            after 'n': denied tool line, turn continues
 #   S4 /context overlay  measured sections, ≈ estimate labels
@@ -181,10 +181,15 @@ run_scenario() { # scenario size-label w h
       sess=${uname}s2
       start_session "$sess" "$w" "$h" "d-$size-s2" || { fail "S2 $size: start"; return; }
       send_prompt "$sess" "read file shots-fixture.txt"
-      wait_marker "$sess" 40 "tok/s" && marker_ok=1
-      [ "$marker_ok" = 1 ] || fail "S2 $size: tok/s bottom line never appeared"
+      # F2/§4: --fake is scripted ⇒ TPS must be ABSENT; wait for the
+      # collapsed tool line instead of tok/s, and fail if tok/s appears.
+      wait_marker "$sess" 40 "✓ read" && marker_ok=1
+      [ "$marker_ok" = 1 ] || fail "S2 $size: collapsed read tool line never appeared"
+      if tmux capture-pane -p -t "$sess" 2>/dev/null | grep -q "tok/s"; then
+        fail "S2 $size: tok/s present in --fake capture (§4/F2 requires absent)"
+      fi
       capture_shot "$sess" S2 "$size" "s2-streaming-$size" \
-        "start --fake at ${size}; send 'read file shots-fixture.txt'; wait for collapsed tool line + tok/s; capture-pane"
+        "start --fake at ${size}; send 'read file shots-fixture.txt'; wait for collapsed tool line; assert no tok/s (§4/F2); capture-pane"
       ;;
     S3S8)
       sess=${uname}s38
@@ -232,7 +237,7 @@ run_scenario() { # scenario size-label w h
       sess=${uname}s7
       start_session "$sess" 200 50 "d-$size-s7" || { fail "S7 $size: start"; return; }
       send_prompt "$sess" "read file shots-fixture.txt"
-      wait_marker "$sess" 40 "tok/s" || fail "S7 $size: pre-resize turn never finished"
+      wait_marker "$sess" 40 "✓ read" || fail "S7 $size: pre-resize turn never finished"
       tmux resize-window -t "$sess" -x "$w" -y "$h" \
         || tmux resize-window -t "$sess" -A -x "$w" -y "$h"
       sleep 1
@@ -245,7 +250,7 @@ run_scenario() { # scenario size-label w h
       wait_marker "$sess" 20 "scripted/ember-test" && marker_ok=1
       [ "$marker_ok" = 1 ] || fail "S7 $size: frame broken after resize"
       capture_shot "$sess" S7 "$size" "s7-narrow-$size" \
-        "start --fake at 200x50; send read prompt; wait tok/s; resize-window to ${size}; wait bottom line; capture-pane"
+        "start --fake at 200x50; send read prompt; wait collapsed tool line; resize-window to ${size}; wait bottom line; capture-pane"
       ;;
   esac
   tmux kill-session -t "$sess" 2>/dev/null || true

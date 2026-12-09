@@ -667,6 +667,8 @@ async fn run_tui(
         AppConfig {
             model_label,
             context_limit,
+            // F2/§4: --fake uses the scripted provider ⇒ TPS absent.
+            suppress_tps: config_handle.fake_model,
         },
         no_color,
     );
