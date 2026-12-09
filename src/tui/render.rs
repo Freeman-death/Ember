@@ -752,7 +752,9 @@ fn render_context(
             let w = if i + 1 == snapshot.segments.len() {
                 bar_w - used
             } else {
-                (bar_w * seg.bytes / total).min(bar_w - used)
+                // Round-half-up per segment (matches S4 goldens); the
+                // last segment absorbs any remaining drift.
+                ((2 * bar_w * seg.bytes + total) / (2 * total)).min(bar_w - used)
             };
             used += w;
             let glyph = glyphs[i % glyphs.len()];
@@ -773,7 +775,7 @@ fn render_context(
             0.0
         };
         let row = format!(
-            "{:<36}{:>6} B  ≈ {:>5} tok {:>5}",
+            "{:<36}{:>6} B  ≈ {:>5} tok {:>6}",
             seg.label,
             fmt_num(seg.bytes),
             fmt_num(ContextSnapshot::approx_tokens(seg.bytes)),
