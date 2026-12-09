@@ -254,6 +254,25 @@ impl TranscriptLine {
     /// (usually a path / command) when present, else the raw text.
     pub fn short_summary(summary: &str) -> String {
         let s = summary.trim();
+        // JSON args (`{"path":"Cargo.toml"}`): show the value of the
+        // most identifying key, not the first quoted key name.
+        for key in ["path", "command", "file", "pattern", "query", "name"] {
+            let needle = format!("\"{key}\"");
+            if let Some(pos) = s.find(&needle) {
+                let rest = s[pos + needle.len()..].trim_start();
+                if let Some(rest) = rest.strip_prefix(':') {
+                    let rest = rest.trim_start();
+                    if let Some(rest) = rest.strip_prefix('"') {
+                        if let Some(end) = rest.find('"') {
+                            let inner = &rest[..end];
+                            if !inner.is_empty() && inner.len() <= 80 {
+                                return inner.replace("\\n", " ").replace('\n', " ");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(start) = s.find('"') {
             if let Some(end_rel) = s[start + 1..].find('"') {
                 let inner = &s[start + 1..start + 1 + end_rel];
