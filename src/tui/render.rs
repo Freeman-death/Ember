@@ -1171,8 +1171,11 @@ fn render_approval(buf: &mut Buffer, area: Rect, pal: Palette, app: &App, transc
             break;
         }
         let mut spans = vec![Span::styled("│ ".to_string(), border)];
+        let content_w: usize = row.spans.iter().map(|s| width_of(&s.content)).sum();
         spans.extend(row.spans);
-        spans.push(Span::styled(" │".to_string(), border));
+        let pad = inner_w.saturating_sub(content_w) + 1;
+        spans.push(Span::styled(" ".repeat(pad), border));
+        spans.push(Span::styled("│".to_string(), border));
         put_line(buf, x, y, outer_w as u16, Line::from(spans));
     }
     let bottom_line = format!("└{}┘", "─".repeat(outer_w.saturating_sub(2)));
