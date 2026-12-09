@@ -60,6 +60,14 @@ pub struct NewMessageUsage {
 
 /// Aggregated usage sums. Token sums treat NULL (unreported) as 0; `cost_usd`
 /// stays `None` when no row reported a cost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadSummary {
+    pub thread_id: String,
+    pub msg_count: i64,
+    pub last_rowid: i64,
+    pub first_message_json: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageTotals {
     pub api_calls: i64,
@@ -1076,6 +1084,37 @@ impl Db {
                     cache_write_tokens: r.get(6)?,
                     reasoning_tokens: r.get(7)?,
                     cost_usd: r.get(8)?,
+                })
+            })
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(err)?);
+        }
+        Ok(out)
+    }
+
+    /// Root-thread summaries for the TUI `/sessions` overlay: every
+    /// non-tombstoned root (no parent, not a compaction child), most
+    /// recently active first (by max messages rowid).
+    pub fn list_root_threads(&self) -> Result<Vec<ThreadSummary>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.thread_id, COUNT(m.ord), MAX(m.rowid), \
+                 (SELECT message_json FROM messages WHERE thread_id=t.thread_id ORDER BY ord ASC LIMIT 1) \
+                 FROM threads t LEFT JOIN messages m ON m.thread_id=t.thread_id \
+                 WHERE t.parent_thread_id IS NULL AND t.deleted_at IS NULL AND t.is_compaction=0 \
+                 GROUP BY t.thread_id ORDER BY COALESCE(MAX(m.rowid),0) DESC, t.thread_id ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ThreadSummary {
+                    thread_id: r.get(0)?,
+                    msg_count: r.get(1)?,
+                    last_rowid: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    first_message_json: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                 })
             })
             .map_err(err)?;

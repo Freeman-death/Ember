@@ -441,23 +441,185 @@ fn tui_tty_available() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// P4 M2 ratatui host loop. Owns the terminal; the pure `App` state
-/// machine owns all state. Turn events stream back over a channel
-/// from the session sink and are applied between draws (see the
-/// synchronous-drive note in the loop body). Returns the session
-/// for shutdown.
-async fn run_tui(mut session: Session) -> (Option<Session>, i32) {
+/// Build the host-supplied overlay snapshots (context/usage/sessions/
+/// memory/tools/skills) from the live session. Called at startup and
+/// after every turn so overlays always show measured, current data.
+async fn refresh_tui_snapshots(session: &Session, app: &Arc<Mutex<ember::tui::App>>) {
+    use ember::tui::{MemoryItem, SessionItem};
+    let snapshot = session.context_breakdown().await;
+    // Usage lines from persisted provider-reported rows (exact; NULL
+    // cost shown as `—` here only, per P4 S5 — this is a report).
+    let mut usage_lines: Vec<String> = Vec::new();
+    let thread_id = session.thread_id();
+    if let Ok(t) = session.db.usage_for_thread(&thread_id) {
+        usage_lines.push(format!(
+            "this thread: {} calls · in {} tok · out {} tok · cache-read {} · reasoning {} · cost {}",
+            t.api_calls,
+            t.input_tokens,
+            t.output_tokens,
+            t.cache_read_tokens,
+            t.reasoning_tokens,
+            t.cost_usd.map(|c| format!("${c:.4}")).unwrap_or_else(|| "—".into())
+        ));
+    }
+    if let Ok(models) = session.db.usage_by_model() {
+        for m in models.iter().take(10) {
+            usage_lines.push(format!(
+                "{}: {} calls · in {} tok · out {} tok · cost {}",
+                if m.model.is_empty() {
+                    "(unknown)"
+                } else {
+                    &m.model
+                },
+                m.api_calls,
+                m.input_tokens,
+                m.output_tokens,
+                m.cost_usd
+                    .map(|c| format!("${c:.4}"))
+                    .unwrap_or_else(|| "—".into())
+            ));
+        }
+    }
+    let since = ember::store::now_unix() as f64 - 90.0 * 86400.0;
+    if let Ok(days) = session.db.usage_by_day(since) {
+        for d in days.iter().take(14) {
+            usage_lines.push(format!(
+                "day {}: {} calls · in {} tok · out {} tok",
+                d.day, d.api_calls, d.input_tokens, d.output_tokens
+            ));
+        }
+    }
+    // Sessions: root threads, most recently active first.
+    let mut sessions: Vec<SessionItem> = Vec::new();
+    if let Ok(rows) = session.db.list_root_threads() {
+        for r in rows {
+            let snippet = snippet_from_message_json(&r.first_message_json);
+            sessions.push(SessionItem {
+                is_current: r.thread_id == thread_id,
+                id: r.thread_id,
+                title: snippet,
+                updated_label: format!("{} msgs", r.msg_count),
+                msg_count: r.msg_count as usize,
+            });
+        }
+    }
+    // Memory: live recalled rows for this thread (the resolve set).
+    let now = ember::store::now_unix();
+    let memory_items: Vec<MemoryItem> = session
+        .db
+        .recall_memory(&thread_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| MemoryItem {
+            id: row.id,
+            key: row.key,
+            value: row.value,
+            age_label: age_label(now - row.created_at),
+        })
+        .collect();
+    // Tools + skills lines for the /tools, /skills overlays.
+    let mut tools_lines: Vec<String> = Vec::new();
+    for name in ember::tools::TOOL_NAMES {
+        let perm = match *name {
+            "write" | "edit" | "shell" | "run_delayed_job" => "approval unless allow",
+            _ => "auto",
+        };
+        tools_lines.push(format!("{name}  ·  {perm}"));
+    }
+    for name in [
+        "spawn_thread",
+        "report_to_parent",
+        "close_thread",
+        "send_message_to_child",
+        "cancel_subscription",
+        "sleep_until_event_or_input",
+    ] {
+        tools_lines.push(format!("{name}  ·  upstream built-in · auto"));
+    }
+    let _ = session.refresh_skill_registry();
+    let skills_lines: Vec<String> = session
+        .db
+        .list_skills()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| format!("{}: {} ({})", s.name, s.description, s.path))
+        .collect();
+    if let Ok(mut guard) = app.lock() {
+        guard.set_context_snapshot(snapshot);
+        guard.set_usage_lines(usage_lines);
+        guard.set_sessions(sessions);
+        guard.set_memory_items(memory_items);
+        guard.set_tools_lines(tools_lines);
+        guard.set_skills_lines(skills_lines);
+    }
+}
+
+fn age_label(age_secs: i64) -> String {
+    let a = age_secs.max(0);
+    if a < 3600 {
+        format!("{}m", a / 60)
+    } else if a < 86400 {
+        format!("{}h", a / 3600)
+    } else {
+        format!("{}d", a / 86400)
+    }
+}
+
+/// Extract a title snippet from a stored message JSON: the first
+/// string value longer than a few chars (recursively), squashed.
+fn snippet_from_message_json(json: &str) -> String {
+    fn find(v: &serde_json::Value) -> Option<String> {
+        match v {
+            serde_json::Value::String(s) if s.trim().len() > 3 => Some(s.clone()),
+            serde_json::Value::Array(a) => a.iter().find_map(find),
+            serde_json::Value::Object(m) => {
+                // Prefer obvious text-bearing keys.
+                for k in ["text", "content", "message"] {
+                    if let Some(inner) = m.get(k) {
+                        if let Some(s) = find(inner) {
+                            return Some(s);
+                        }
+                    }
+                }
+                m.values().find_map(find)
+            }
+            _ => None,
+        }
+    }
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    let s = find(&v).unwrap_or_default();
+    let squashed: String = s
+        .chars()
+        .map(|c| if c == '\n' { ' ' } else { c })
+        .take(56)
+        .collect();
+    if squashed.is_empty() {
+        "(no messages)".to_string()
+    } else {
+        squashed
+    }
+}
+
+/// P4 M3 ratatui host loop. Threading (§10 resolved in the TUI layer):
+/// `Session` is `!Send` upstream, so the turn-driving future runs as a
+/// `spawn_local` task on this (LocalSet) task and owns the session
+/// while running. The terminal UI runs on a dedicated std thread
+/// sharing `Arc<Mutex<App>>`: it draws, reads keys, polls the
+/// approval slot, and forwards effects over a tokio channel. Blocking
+/// in `TuiApprover::approve_bound` on the driver task therefore never
+/// blocks the UI. Returns the session for shutdown.
+async fn run_tui(
+    mut session: Session,
+    approval_slot: Option<Arc<ember::tui::ApprovalSlot>>,
+) -> (Option<Session>, i32) {
     use crossterm::event::{self, Event, KeyEvent};
-    use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-    };
-    use crossterm::ExecutableCommand;
     use ember::tui::{format_context_len, App, AppConfig, AppInput, Effect, ModelItem};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<ember::tui::UiEvent>();
-    session.set_ui_sink(Box::new(ChannelSink(ui_tx)));
+    session.set_ui_sink(Box::new(ChannelSink(ui_tx.clone())));
 
-    // Resume pending jobs first (events queue into the channel).
     let _ = session.resume_pending_jobs().await;
 
     let selection = session.current_selection();
@@ -465,9 +627,11 @@ async fn run_tui(mut session: Session) -> (Option<Session>, i32) {
         .model_id
         .clone()
         .unwrap_or_else(|| selection.provider_id.clone());
+    let interrupt = session.interrupt_handle();
+    let selection_handle = session.selection.clone();
+    let config_handle = session.config.clone();
 
     // Model catalogue for /model (+ current context limit for D2).
-    // Live fetch only here (TTY path); failure ⇒ honest "unknown".
     let mut model_items: Vec<ModelItem> = Vec::new();
     let mut context_limit: Option<usize> = None;
     for info in session.registry.infos().to_vec() {
@@ -509,94 +673,357 @@ async fn run_tui(mut session: Session) -> (Option<Session>, i32) {
         no_color,
     );
     app.set_model_items(model_items);
+    let app = Arc::new(Mutex::new(app));
+    refresh_tui_snapshots(&session, &app).await;
 
-    // Key reader thread (crossterm read is blocking).
-    let (key_tx, key_rx) = std::sync::mpsc::channel::<KeyEvent>();
-    std::thread::spawn(move || loop {
-        match event::read() {
-            Ok(Event::Key(k)) => {
-                if key_tx.send(k).is_err() {
-                    break;
+    let (effect_tx, mut effect_rx) = tokio::sync::mpsc::unbounded_channel::<Effect>();
+    let ui_shutdown = Arc::new(AtomicBool::new(false));
+
+    // --- UI thread: terminal, keys, draws, approval polling. ---
+    let ui_app = app.clone();
+    let ui_effect_tx = effect_tx.clone();
+    let ui_interrupt = interrupt.clone();
+    let ui_slot = approval_slot.clone();
+    let ui_shutdown_thread = ui_shutdown.clone();
+    let ui_handle = std::thread::spawn(move || {
+        use crossterm::terminal::{
+            disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+        };
+        use crossterm::ExecutableCommand;
+        let (key_tx, key_rx) = std::sync::mpsc::channel::<KeyEvent>();
+        std::thread::spawn(move || loop {
+            match event::read() {
+                Ok(Event::Key(k)) => {
+                    if key_tx.send(k).is_err() {
+                        break;
+                    }
                 }
-            }
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    });
-
-    let mut stdout = std::io::stdout();
-    let _ = enable_raw_mode();
-    let _ = stdout.execute(EnterAlternateScreen);
-    let backend = ratatui::backend::CrosstermBackend::new(stdout);
-    let mut terminal = match ratatui::Terminal::new(backend) {
-        Ok(t) => t,
-        Err(_) => {
-            let _ = disable_raw_mode();
-            return (Some(session), 2);
-        }
-    };
-    let _ = terminal.clear();
-
-    // M2 drives turns synchronously on this task: `Session` is
-    // !Send upstream (launch registry holds Rc), so it cannot move
-    // to a spawned task/thread. UiEvents queue in the channel and
-    // are applied between frames; live streaming/interrupt is M3
-    // (P4 §10 approver-threading risk). The last frame stays up
-    // during a turn.
-    let mut quit = false;
-    while !quit {
-        while let Ok(ev) = ui_rx.try_recv() {
-            app.update(AppInput::Ui(ev));
-        }
-        let _ = terminal.draw(|f| {
-            let area = f.area();
-            *f.buffer_mut() = ember::tui::render::render(&app, area);
-            if let Some(pos) = ember::tui::render::cursor_position(&app, area) {
-                f.set_cursor_position(pos);
+                Ok(_) => {}
+                Err(_) => break,
             }
         });
-        let key = match key_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(k) => k,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        let mut stdout = std::io::stdout();
+        let _ = enable_raw_mode();
+        let _ = stdout.execute(EnterAlternateScreen);
+        let backend = ratatui::backend::CrosstermBackend::new(stdout);
+        let mut terminal = match ratatui::Terminal::new(backend) {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = disable_raw_mode();
+                return;
+            }
         };
-        for effect in app.update(AppInput::Key(key)) {
-            match effect {
-                Effect::Quit => quit = true,
-                Effect::SendPrompt(prompt) => match session.send_and_drive(&prompt).await {
-                    Ok(_stats) => {}
-                    Err(e) => {
-                        while let Ok(ev) = ui_rx.try_recv() {
-                            app.update(AppInput::Ui(ev));
+        let _ = terminal.clear();
+        let mut quit = false;
+        while !quit && !ui_shutdown_thread.load(Ordering::SeqCst) {
+            // Drain turn events + any pending approval into App.
+            let mut pending_view = None;
+            if let Some(slot) = &ui_slot {
+                if !ui_app.lock().map(|g| g.approval_active()).unwrap_or(false) {
+                    if let Some(req) = slot.take_pending() {
+                        pending_view = Some(req.view);
+                    }
+                }
+            }
+            let mut key_effects: Vec<Effect> = Vec::new();
+            {
+                let mut guard = ui_app.lock().expect("app mutex poisoned");
+                while let Ok(ev) = ui_rx.try_recv() {
+                    guard.update(AppInput::Ui(ev));
+                }
+                if let Some(view) = pending_view {
+                    guard.show_approval(view);
+                }
+                // Drain queued keys without blocking long.
+                while let Ok(k) = key_rx.try_recv() {
+                    key_effects.extend(guard.update(AppInput::Key(k)));
+                }
+            }
+            for eff in key_effects {
+                match eff {
+                    Effect::ApprovalDecision(allow) => {
+                        if let Some(slot) = &ui_slot {
+                            slot.decide(if allow {
+                                ember::approver::Decision::Allow
+                            } else {
+                                ember::approver::Decision::Deny
+                            });
                         }
-                        app.update(AppInput::Ui(ember::tui::UiEvent::Notice(format!(
-                            "turn failed: {e}"
-                        ))));
-                        app.update(AppInput::Ui(ember::tui::UiEvent::TurnFinished));
                     }
-                },
-                Effect::PersistModel {
-                    provider_id,
-                    model_id,
-                    ..
-                } => {
-                    if let Ok(mut guard) = session.selection.lock() {
-                        guard.provider_id = provider_id.clone();
-                        guard.model_id = Some(model_id.clone());
+                    Effect::Interrupt => {
+                        ui_interrupt.store(true, Ordering::SeqCst);
                     }
-                    session.config.update_settings(|settings| {
-                        settings.provider_id = Some(provider_id.clone());
-                        settings.model_id = Some(model_id.clone());
-                    });
+                    Effect::Quit => {
+                        let _ = ui_effect_tx.send(Effect::Quit);
+                        quit = true;
+                    }
+                    other => {
+                        let _ = ui_effect_tx.send(other);
+                    }
+                }
+            }
+            let _ = terminal.draw(|f| {
+                let area = f.area();
+                let guard = ui_app.lock().expect("app mutex poisoned");
+                *f.buffer_mut() = ember::tui::render::render(&guard, area);
+                if let Some(pos) = ember::tui::render::cursor_position(&guard, area) {
+                    f.set_cursor_position(pos);
+                }
+            });
+            // Wait briefly for the next key (bounds redraw latency).
+            match key_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(k) => {
+                    let mut guard = ui_app.lock().expect("app mutex poisoned");
+                    for eff in guard.update(AppInput::Key(k)) {
+                        match eff {
+                            Effect::ApprovalDecision(allow) => {
+                                drop(guard);
+                                if let Some(slot) = &ui_slot {
+                                    slot.decide(if allow {
+                                        ember::approver::Decision::Allow
+                                    } else {
+                                        ember::approver::Decision::Deny
+                                    });
+                                }
+                                break;
+                            }
+                            Effect::Interrupt => {
+                                ui_interrupt.store(true, Ordering::SeqCst);
+                            }
+                            Effect::Quit => {
+                                let _ = ui_effect_tx.send(Effect::Quit);
+                                quit = true;
+                            }
+                            other => {
+                                let _ = ui_effect_tx.send(other);
+                            }
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(slot) = &ui_slot {
+            slot.close();
+        }
+        let _ = terminal.show_cursor();
+        let _ = terminal.backend_mut().execute(LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    });
+
+    // --- Main (LocalSet) loop: owns Session, drives turns. ---
+    let mut session_opt: Option<Session> = Some(session);
+    let mut turn: Option<tokio::task::JoinHandle<Option<Session>>> = None;
+    let mut queued: VecDeque<Effect> = VecDeque::new();
+    let mut quit = false;
+    loop {
+        if quit && turn.is_none() {
+            break;
+        }
+        // Process queued effects when idle.
+        if turn.is_none() {
+            if let Some(eff) = queued.pop_front() {
+                match eff {
+                    Effect::SendPrompt(prompt) => {
+                        let mut s = session_opt.take().expect("session idle");
+                        let tx = ui_tx.clone();
+                        turn = Some(tokio::task::spawn_local(async move {
+                            if let Err(e) = s.send_and_drive(&prompt).await {
+                                let _ = tx
+                                    .send(ember::tui::UiEvent::Notice(format!("turn failed: {e}")));
+                                let _ = tx.send(ember::tui::UiEvent::TurnFinished);
+                            }
+                            Some(s)
+                        }));
+                        continue;
+                    }
+                    Effect::Quit => {
+                        quit = true;
+                        continue;
+                    }
+                    other => {
+                        // Handled below with the session present.
+                        queued.push_front(other);
+                        // Fall through to the receive select with a
+                        // synthetic immediate handling:
+                        let eff = queued.pop_front().expect("queued");
+                        handle_idle_effect(
+                            eff,
+                            session_opt.as_ref(),
+                            &selection_handle,
+                            &config_handle,
+                            &ui_tx,
+                            &app,
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            eff = effect_rx.recv() => {
+                match eff {
+                    Some(Effect::SendPrompt(prompt)) => {
+                        if turn.is_some() || session_opt.is_none() {
+                            queued.push_back(Effect::SendPrompt(prompt));
+                        } else {
+                            let mut s = session_opt.take().expect("session idle");
+                            let tx = ui_tx.clone();
+                            turn = Some(tokio::task::spawn_local(async move {
+                                if let Err(e) = s.send_and_drive(&prompt).await {
+                                    let _ = tx.send(ember::tui::UiEvent::Notice(format!(
+                                        "turn failed: {e}"
+                                    )));
+                                    let _ = tx.send(ember::tui::UiEvent::TurnFinished);
+                                }
+                                Some(s)
+                            }));
+                        }
+                    }
+                    Some(Effect::Quit) => {
+                        quit = true;
+                        interrupt.store(true, Ordering::SeqCst);
+                    }
+                    Some(Effect::Interrupt) => {
+                        interrupt.store(true, Ordering::SeqCst);
+                    }
+                    Some(Effect::ApprovalDecision(_)) => {
+                        // Answered directly by the UI thread.
+                    }
+                    Some(other) => {
+                        if turn.is_some() {
+                            queued.push_back(other);
+                        } else {
+                            handle_idle_effect(
+                                other,
+                                session_opt.as_ref(),
+                                &selection_handle,
+                                &config_handle,
+                                &ui_tx,
+                                &app,
+                            )
+                            .await;
+                        }
+                    }
+                    None => {
+                        if turn.is_none() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            res = async {
+                match &mut turn {
+                    Some(h) => Some(h.await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                turn = None;
+                session_opt = res.and_then(Result::ok).flatten();
+                if let Some(s) = &session_opt {
+                    refresh_tui_snapshots(s, &app).await;
                 }
             }
         }
     }
 
-    let _ = terminal.show_cursor();
-    let _ = terminal.backend_mut().execute(LeaveAlternateScreen);
-    let _ = disable_raw_mode();
-    (Some(session), 0)
+    ui_shutdown.store(true, Ordering::SeqCst);
+    if let Some(slot) = &approval_slot {
+        slot.close();
+    }
+    let _ = ui_handle.join();
+    (session_opt, 0)
+}
+
+/// Handle a non-turn effect while the session is idle (main loop).
+async fn handle_idle_effect(
+    eff: ember::tui::Effect,
+    session: Option<&Session>,
+    selection_handle: &Arc<Mutex<ember::provider::ModelSelection>>,
+    config_handle: &AppConfig,
+    ui_tx: &std::sync::mpsc::Sender<ember::tui::UiEvent>,
+    app: &Arc<Mutex<ember::tui::App>>,
+) {
+    use ember::tui::Effect;
+    let notice = |text: String| {
+        let _ = ui_tx.send(ember::tui::UiEvent::Notice(text));
+    };
+    match eff {
+        Effect::PersistModel {
+            provider_id,
+            model_id,
+            ..
+        } => {
+            if let Ok(mut guard) = selection_handle.lock() {
+                guard.provider_id = provider_id.clone();
+                guard.model_id = Some(model_id.clone());
+            }
+            config_handle.update_settings(|settings| {
+                settings.provider_id = Some(provider_id.clone());
+                settings.model_id = Some(model_id.clone());
+            });
+        }
+        Effect::ResumeSession(id) => {
+            // Honesty rule (P4 §5): `thread_handle` attach exists
+            // upstream, but the Session supervisor is bound to the
+            // launch root and attach replays history into the handle
+            // stream; an in-process swap is not safe in this slice.
+            // Persist the choice and say so plainly.
+            config_handle.update_settings(|s| s.thread_id = Some(id.clone()));
+            let short: String = id.chars().take(8).collect();
+            notice(format!(
+                "session {short} saved — restart Ember to resume it (in-process switch not supported)"
+            ));
+        }
+        Effect::NewThread => {
+            config_handle.update_settings(|s| s.thread_id = None);
+            notice(
+                "saved thread cleared — restart Ember for a new thread (history kept)".to_string(),
+            );
+        }
+        Effect::StopChild(id) => {
+            if let Some(s) = session {
+                match s.stop_child(&id, "stopped by user via /stop").await {
+                    Ok(true) => notice(format!("stopped child {id}")),
+                    Ok(false) => notice(format!("child {id} was already closed")),
+                    Err(e) => notice(format!("failed to stop child {id}: {e}")),
+                }
+            }
+        }
+        Effect::PurgeThread(id) => {
+            if let Some(s) = session {
+                match s.purge_thread_scope(&id) {
+                    Ok(_) => notice(format!("purged thread {id} (tombstoned)")),
+                    Err(e) => notice(format!("failed to purge thread {id}: {e}")),
+                }
+            }
+        }
+        Effect::ActivateSkill(name) => {
+            if let Some(s) = session {
+                match s.activate_skill_for_current_thread(&name) {
+                    Ok(true) => notice(format!(
+                        "skill {name} activated for this thread; applies from next resolve"
+                    )),
+                    Ok(false) => notice(format!("skill {name} is already active for this thread")),
+                    Err(e) => notice(format!("failed to activate skill {name}: {e}")),
+                }
+            }
+        }
+        Effect::PurgeMemory(id) => {
+            // Upstream fact (recorded): the store exposes only
+            // thread-scope tombstone (`purge_thread_scope`); there is
+            // no per-row memory tombstone API, so a single-row purge
+            // cannot be done honestly from here.
+            notice(format!(
+                "memory row {id}: per-row purge unavailable (no tombstone API for single rows; /purge <thread> purges a whole scope)"
+            ));
+        }
+        Effect::SendPrompt(_) | Effect::Quit | Effect::Interrupt | Effect::ApprovalDecision(_) => {}
+    }
+    let _ = app;
 }
 
 async fn run_repl(session: &mut Session) -> i32 {
@@ -817,10 +1244,23 @@ async fn run_async(cli: Cli) -> i32 {
         return run_list_models(&config, cli.models_limit, cli.provider.clone()).await;
     }
 
-    let approver: Arc<dyn ember::approver::Approver> = Arc::new(PolicyApprover {
-        mode: config.permission_mode.clone(),
-        audit_path: Some(config.data_dir.join("approvals.log")),
-    });
+    // P4 M3: the TUI path gets a TuiApprover (dialog over the
+    // ratatui UI, identical bound audit); every other path keeps
+    // PolicyApprover on /dev/tty, fail-closed, exactly as before.
+    let tui_path = cli.once.is_none() && !cli.resume && !cli.classic && tui_tty_available();
+    let approval_slot: Option<Arc<ember::tui::ApprovalSlot>> =
+        tui_path.then(|| Arc::new(ember::tui::ApprovalSlot::new()));
+    let approver: Arc<dyn ember::approver::Approver> = match &approval_slot {
+        Some(slot) => Arc::new(ember::tui::TuiApprover {
+            mode: config.permission_mode.clone(),
+            audit_path: Some(config.data_dir.join("approvals.log")),
+            slot: slot.clone(),
+        }),
+        None => Arc::new(PolicyApprover {
+            mode: config.permission_mode.clone(),
+            audit_path: Some(config.data_dir.join("approvals.log")),
+        }),
+    };
 
     let was_fake = config.fake_model;
     let session = Session::start(config, approver, cli.provider.clone(), cli.model.clone()).await;
@@ -873,7 +1313,7 @@ async fn run_async(cli: Cli) -> i32 {
         // stdin/stdout: legacy rustyline REPL, bytes unchanged (T7).
         run_repl(&mut session).await
     } else {
-        match run_tui(session).await {
+        match run_tui(session, approval_slot).await {
             (Some(returned), code) => {
                 session = returned;
                 code
