@@ -15,7 +15,7 @@
 # Scenarios (fresh binary+session per scenario; S3->S8 share one):
 #   S1 cold start        logo only, bare prompt, bottom line
 #   S2 streaming turn    read-tool turn, collapsed tool line (no tok/s in --fake, §4/F2)
-#   S3 approval dialog   ask-mode run_delayed_job over the transcript
+#   S3 approval dialog   ask-mode edit over a diff (F3) in the transcript
 #   S8 denied            after 'n': denied tool line, turn continues
 #   S4 /context overlay  measured sections, ≈ estimate labels
 #   S5 /model overlay    picker with filter line and esc-cancel foot
@@ -194,14 +194,19 @@ run_scenario() { # scenario size-label w h
     S3S8)
       sess=${uname}s38
       start_session "$sess" "$w" "$h" "d-$size-s38" || { fail "S3 $size: start"; return; }
-      send_prompt "$sess" "please run a delayed job proof"
-      wait_marker "$sess" 40 "approve run_delayed_job?" && marker_ok=1
+      # F3: drive the diff-producing `edit` tool (not run_delayed_job) so
+      # the approval dialog sits over a +/- diff derived from its args.
+      send_prompt "$sess" "edit file shots-fixture.txt"
+      wait_marker "$sess" 40 "approve edit?" && marker_ok=1
       [ "$marker_ok" = 1 ] || fail "S3 $size: approval dialog never appeared"
+      if ! tmux capture-pane -p -t "$sess" 2>/dev/null | grep -q "+ updated fixture content for p4 shots"; then
+        fail "S3 $size: diff underlay (+ updated fixture content) missing above dialog"
+      fi
       capture_shot "$sess" S3 "$size" "s3-approval-$size" \
-        "start --fake at ${size}; send 'please run a delayed job proof'; wait for approval dialog (full args, esc=deny); capture-pane"
+        "start --fake at ${size}; send 'edit file shots-fixture.txt'; wait for approval dialog over +/- diff (full args, esc=deny); capture-pane"
       tmux send-keys -t "$sess" -l n; sleep 0.3
       marker_ok=0
-      wait_marker "$sess" 40 "run_delayed_job label" && marker_ok=1
+      wait_marker "$sess" 40 "✗ edit" "denied edit" && marker_ok=1
       [ "$marker_ok" = 1 ] || fail "S8 $size: denied tool line never appeared"
       capture_shot "$sess" S8 "$size" "s8-denied-$size" \
         "same session as S3; press n (deny, fail-closed); wait for denied tool line + continuation; capture-pane"

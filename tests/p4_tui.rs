@@ -553,6 +553,43 @@ fn t4_approval_dialog_keys_and_full_args() {
     assert_eq!(fx, vec![Effect::ApprovalDecision(false)]);
 }
 
+/// F3 regression (QA t_f14c4e2b): an `edit` approval renders a +/-
+/// diff above the dialog (dialog sits over a diff, §8 S3).
+#[test]
+fn t4_edit_approval_dialog_sits_over_diff() {
+    let (mut app, _clock) = fixture_app(false);
+    submit(&mut app, "edit file shots-fixture.txt");
+    let summary = "edit {\"path\":\"shots-fixture.txt\",\"old_string\":\"fixture content for p4 shots\",\"new_string\":\"updated fixture content for p4 shots\"}";
+    app.show_approval(ApprovalView {
+        tool: "edit".into(),
+        summary: summary.to_string(),
+        thread_id: "thread-1".into(),
+        tool_call_id: "call-9".into(),
+        bound_hash: bound_args_hash("edit", summary, "thread-1", "call-9"),
+    });
+    let got = rows(&render(&app, 80, 24));
+    let minus = got
+        .iter()
+        .position(|r| r.contains("- fixture content for p4 shots"))
+        .expect("diff - line above dialog");
+    let plus = got
+        .iter()
+        .position(|r| r.contains("+ updated fixture content for p4 shots"))
+        .expect("diff + line above dialog");
+    let dlg = got
+        .iter()
+        .position(|r| r.contains("approve edit?"))
+        .expect("dialog header");
+    assert!(
+        minus < dlg && plus < dlg,
+        "diff {minus}/{plus} above dialog {dlg}"
+    );
+    assert!(
+        got.iter().any(|r| r.contains("shots-fixture.txt")),
+        "path shown"
+    );
+}
+
 /// T4 (approver side): TuiApprover blocks for the UI decision and
 /// writes the pre-P4 bound audit line (same hash/format); ask-mode
 /// overlong args deny without a dialog (P1 rule intact).

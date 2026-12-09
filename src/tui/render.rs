@@ -1109,6 +1109,54 @@ fn approval_first_token(summary: &str) -> String {
     String::new()
 }
 
+/// F3 (QA rework): diff preview lines derived purely from the pending
+/// write/edit args (render stays pure — no file IO). The dialog sits
+/// over this diff in the transcript area, matching the S3 golden shape
+/// (`  path` / `- old` / `+ new` / `  path` for edit; `+ new` for write).
+fn approval_diff_lines(view: &super::app::ApprovalView) -> Vec<String> {
+    let json_start = view.summary.find('{').unwrap_or(view.summary.len());
+    if json_start >= view.summary.len() {
+        return Vec::new();
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&view.summary[json_start..]) else {
+        return Vec::new();
+    };
+    let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+    let mut out: Vec<String> = Vec::new();
+    match view.tool.as_str() {
+        "edit" => {
+            if !path.is_empty() {
+                out.push(format!("  {path}"));
+            }
+            if let Some(old) = v.get("old_string").and_then(|x| x.as_str()) {
+                for l in old.lines() {
+                    out.push(format!("- {l}"));
+                }
+            }
+            if let Some(new) = v.get("new_string").and_then(|x| x.as_str()) {
+                for l in new.lines() {
+                    out.push(format!("+ {l}"));
+                }
+            }
+            if !path.is_empty() {
+                out.push(format!("  {path}"));
+            }
+        }
+        "write" => {
+            if !path.is_empty() {
+                out.push(format!("  {path}"));
+            }
+            if let Some(content) = v.get("content").and_then(|x| x.as_str()) {
+                for l in content.lines() {
+                    out.push(format!("+ {l}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Approval dialog (S3 shape): bordered box in the transcript area,
 /// full args wrapped, `y` inverted, esc-deny fail-closed line.
 fn render_approval(buf: &mut Buffer, area: Rect, pal: Palette, app: &App, transcript_h: u16) {
@@ -1158,6 +1206,28 @@ fn render_approval(buf: &mut Buffer, area: Rect, pal: Palette, app: &App, transc
     let content_h = rows.len() as u16;
     let dlg_h = content_h + 2;
     let top = area.y + transcript_h.saturating_sub(dlg_h + 1);
+    // F3: diff underlay immediately above the dialog (write/edit only),
+    // drawn into the transcript rows the dialog does not cover.
+    let diff_lines = approval_diff_lines(view);
+    if !diff_lines.is_empty() && top > area.y {
+        let mut flat: Vec<String> = Vec::new();
+        for l in &diff_lines {
+            flat.extend(wrap_plain(l, area.width as usize));
+        }
+        let avail = (top - area.y) as usize;
+        let shown = flat.len().min(avail);
+        let start = flat.len() - shown;
+        let first_y = top - shown as u16;
+        for (i, l) in flat.into_iter().skip(start).enumerate() {
+            put_line(
+                buf,
+                area.x,
+                first_y + i as u16,
+                area.width,
+                Line::from(Span::styled(l, pal.muted())),
+            );
+        }
+    }
     let border = pal.dialog_border();
     let top_line = format!("┌{}┐", "─".repeat(outer_w.saturating_sub(2)));
     put_line(
