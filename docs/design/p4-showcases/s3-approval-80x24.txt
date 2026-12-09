@@ -1,0 +1,24 @@
+› apply the manifest fix
+
+  src/agent.rs
+- let cfg = load().unwrap();
++ let cfg = load().ok_or(eyre!("no config"))?;
+  src/agent.rs  (diff underlay — dimmed)
+
+    ┌──────────────────────────────────────────────────────────────────────┐
+    │ approve write?  src/agent.rs                                         │
+    │ tool: write   path: src/agent.rs                                     │
+    │ args: {"path": "src/agent.rs",                                       │
+    │   "content": "let cfg = load().ok_or(eyre!(\"no config\"))?;"}       │
+    │ full args shown — nothing truncated (T4)                             │
+    │                                                                      │
+    │ y approve      n deny                                                │
+    └──────────────────────────────────────────────────────────────────────┘
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Ember to build features, fix bugs, or work on your code
+────────────────────────────────────────────────────────────────────────────────
+deepseek/deepseek-chat                                                     /help
