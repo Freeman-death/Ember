@@ -1,0 +1,5 @@
+
+[tool] read {"path":"hello.txt"}
+
+[tool result] [Text("1|hello world")]
+[turn] rounds=1 usage(input=10, output=5, total=15)
