@@ -12,6 +12,9 @@ use crate::provider::{
 };
 use crate::store::{now_unix, Db, SqliteConversationStore, SqliteStateStore};
 use crate::tools;
+use crate::tui::events::{UiEvent, UsageExtra};
+use crate::tui::plain_sink::PlainSink;
+use crate::tui::UiSink;
 use infinity_agent_core::message::{
     InputMessage, InputMessageContent, SyntheticKind, TaggedSyntheticKind,
 };
@@ -23,7 +26,7 @@ use infinity_agent_core::traits::ConversationStore as _;
 use infinity_agent_core::ThreadId;
 use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, UserContent};
 use infinity_provider_protocol::Usage;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, TryLockError};
@@ -83,6 +86,12 @@ pub struct Session {
     /// its recorded requests / root slot through this).
     pub scripted: Option<Arc<ScriptedProvider>>,
     pub config: AppConfig,
+    /// Presentation sink for turn events (P4 M1). Defaults to
+    /// `PlainSink` (legacy byte-identical rendering); the TUI replaces
+    /// it via [`Session::set_ui_sink`] in M2. A field (not a
+    /// `drive_turn` parameter) so existing call sites and the
+    /// timeout-cancel-safe `drive_until_quiet` retry loop are untouched.
+    ui_sink: Box<dyn UiSink>,
 }
 
 /// Per-thread tools/prompt resolution (upstream `ThreadConfigSource`):
@@ -607,6 +616,18 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+/// Presentational success guess for a tool result (P4 §2 `ok` field).
+/// Upstream `AgentEvent::ToolResult` carries only display segments — no
+/// success flag — so this looks for the denial/error wording Ember's own
+/// tools produce (e.g. `Error: user denied … tool execution`). It is a
+/// heuristic, not a protocol fact: a successful result whose payload
+/// merely contains the word "error" would be misread. `PlainSink`
+/// ignores it; M2/M3 should replace it if a real status ever surfaces.
+fn tool_result_ok(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    !(lower.contains("denied") || lower.contains("error"))
+}
+
 /// Pure budget check for a turn so far. A limit of `0` means unlimited for
 /// that field. At-limit is OK; strictly over the limit is an error naming
 /// the cap and its limit.
@@ -805,6 +826,7 @@ impl Session {
             registry,
             scripted,
             config,
+            ui_sink: Box::new(PlainSink::stdout_stderr()),
         })
     }
 
@@ -913,6 +935,12 @@ impl Session {
         self.handle.thread_id().as_str().to_string()
     }
 
+    /// Replace the presentation sink (P4: `PlainSink` by default; the
+    /// M2 ratatui TUI installs its own sink here).
+    pub fn set_ui_sink(&mut self, sink: Box<dyn UiSink>) {
+        self.ui_sink = sink;
+    }
+
     pub fn current_selection(&self) -> ModelSelection {
         self.selection
             .lock()
@@ -923,7 +951,10 @@ impl Session {
             })
     }
 
-    /// Drive one user turn to completion, printing streamed text to stdout.
+    /// Drive one user turn to completion, emitting `UiEvent`s to the
+    /// session sink (default `PlainSink`, byte-identical to the legacy
+    /// inline printing; thinking chunks flow to the sink and are
+    /// discarded there).
     ///
     /// Turn-end semantics (verified against upstream infinity-agent-core
     /// 0.2.0): `CompletionFinished` is emitted once per *step*, not per
@@ -939,9 +970,18 @@ impl Session {
     pub async fn drive_turn(
         &mut self,
     ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
-        use std::io::Write;
         let mut stats = TurnStats::default();
         let mut pending_tool_calls: usize = 0;
+        // Names of still-pending tool calls (oldest first), mirroring
+        // `pending_tool_calls` so a `ToolResult` event can name its call.
+        // `close_thread` is excluded exactly like the counter: it never
+        // produces a result.
+        let mut pending_tool_names: VecDeque<String> = VecDeque::new();
+        // Round timing for `UiEvent::RoundFinished` (P4 §4): round start
+        // at `CompletionStarted`, first content at the first text/tool
+        // event of the round.
+        let mut round_started_at: Option<Instant> = None;
+        let mut first_content_at: Option<Instant> = None;
         let deadline_secs = self.config.budget.turn_timeout_secs;
         let started = now_unix();
         loop {
@@ -958,24 +998,34 @@ impl Session {
                     // emitted before CompletionStarted, so a new step
                     // starts with nothing pending.
                     pending_tool_calls = 0;
+                    pending_tool_names.clear();
+                    round_started_at = Some(Instant::now());
+                    first_content_at = None;
                 }
                 AgentEvent::TextChunk { text } => {
+                    if first_content_at.is_none() {
+                        first_content_at = Some(Instant::now());
+                    }
                     stats.text.push_str(&text);
-                    print!("{text}");
-                    let _ = std::io::stdout().flush();
+                    self.ui_sink.emit(UiEvent::TextDelta(text));
                 }
                 AgentEvent::ToolCall { name, args, .. } => {
+                    if first_content_at.is_none() {
+                        first_content_at = Some(Instant::now());
+                    }
                     if name != "close_thread" {
                         pending_tool_calls += 1;
+                        pending_tool_names.push_back(name.clone());
                     }
-                    eprintln!("\n[tool] {} {}", name, truncate(&args.to_string(), 400));
+                    let summary = truncate(&args.to_string(), 400);
+                    self.ui_sink.emit(UiEvent::ToolCall { name, summary });
                 }
                 AgentEvent::ToolResult { segments } => {
                     pending_tool_calls = pending_tool_calls.saturating_sub(1);
-                    eprintln!(
-                        "\n[tool result] {}",
-                        truncate(&format!("{segments:?}"), 400)
-                    );
+                    let name = pending_tool_names.pop_front().unwrap_or_default();
+                    let summary = truncate(&format!("{segments:?}"), 400);
+                    let ok = tool_result_ok(&summary);
+                    self.ui_sink.emit(UiEvent::ToolResult { name, summary, ok });
                 }
                 AgentEvent::CompletionFinished { usage } => {
                     stats.rounds += 1;
@@ -989,8 +1039,25 @@ impl Session {
                     {
                         return Err(e.into());
                     }
+                    // Round metrics for the sink (P4 §4). Emitted after
+                    // the budget check, matching the legacy order in
+                    // which a budget failure printed nothing for the
+                    // round. `PlainSink` renders nothing for this.
+                    let finished_at = Instant::now();
+                    let (ttft, stream) = match (round_started_at, first_content_at) {
+                        (Some(started_at), Some(first_at)) => (
+                            first_at.duration_since(started_at),
+                            finished_at.duration_since(first_at),
+                        ),
+                        _ => (Duration::ZERO, Duration::ZERO),
+                    };
+                    self.ui_sink.emit(UiEvent::RoundFinished {
+                        usage: usage.map(UsageExtra::from),
+                        ttft,
+                        stream,
+                    });
                     if pending_tool_calls == 0 {
-                        println!();
+                        self.ui_sink.emit(UiEvent::TurnFinished);
                         break;
                     }
                     // Async tool still in flight: this step yielded at the
@@ -998,25 +1065,29 @@ impl Session {
                     // starts the next step.
                 }
                 AgentEvent::Info { text } => {
-                    eprintln!("[info] {}", truncate(&text, 400));
+                    let text = truncate(&text, 400);
+                    self.ui_sink.emit(UiEvent::Notice(text));
                 }
                 AgentEvent::SubscriptionEvent { name, text } => {
-                    eprintln!("[event:{name}] {}", truncate(&text, 400));
+                    let text = truncate(&text, 400);
+                    self.ui_sink
+                        .emit(UiEvent::SubscriptionNotice { name, text });
                 }
                 AgentEvent::UserChoiceRequired { choice } => {
-                    eprintln!(
-                        "[user choice needed] {} (v1 CLI cannot answer RAP choices yet)",
-                        choice.prompt
-                    );
+                    self.ui_sink.emit(UiEvent::UserChoiceRequired {
+                        prompt: choice.prompt,
+                    });
                 }
                 AgentEvent::OAuthRequired { auth_url } => {
-                    eprintln!("[oauth required] {auth_url}");
+                    self.ui_sink.emit(UiEvent::OAuthRequired { url: auth_url });
                 }
                 AgentEvent::ThinkingStarted | AgentEvent::ThinkingEnded => {}
-                AgentEvent::ThinkingChunk { .. } => {}
+                AgentEvent::ThinkingChunk { text } => {
+                    self.ui_sink.emit(UiEvent::ThinkingDelta(text));
+                }
                 AgentEvent::UserInput { .. } => {}
                 AgentEvent::CompactionApplied => {
-                    eprintln!("[history compacted]");
+                    self.ui_sink.emit(UiEvent::CompactionApplied);
                 }
                 AgentEvent::UserChoiceDismissed { .. } => {}
             }

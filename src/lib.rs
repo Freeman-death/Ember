@@ -12,5 +12,6 @@ pub mod security_skills;
 pub mod skills;
 pub mod store;
 pub mod tools;
+pub mod tui;
 pub mod update;
 pub mod workflow;
