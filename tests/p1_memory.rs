@@ -403,6 +403,10 @@ fn old_schema_memory_migrates_to_append_only() {
 
         // Rebuild `memory` in the pre-repair shape (UNIQUE + a
         // soft-deleted row), exactly as a 7d7434b-era DB would look.
+        // T00 Q4: a DB from that era also has no `schema_migrations`
+        // ledger (that table arrives with the migration runner), so
+        // the surgery drops it too — the fixture below is then a
+        // faithful unstamped legacy DB for `Db::open` to migrate.
         {
             let conn = rusqlite::Connection::open(&h.db_path).unwrap();
             conn.execute_batch(
@@ -424,8 +428,11 @@ fn old_schema_memory_migrates_to_append_only() {
                 rusqlite::params![root_id],
             )
             .unwrap();
-            conn.execute_batch("DROP TABLE memory; ALTER TABLE memory_old RENAME TO memory;")
-                .unwrap();
+            conn.execute_batch(
+                "DROP TABLE memory; ALTER TABLE memory_old RENAME TO memory;\
+                 DROP TABLE IF EXISTS schema_migrations;",
+            )
+            .unwrap();
         }
 
         // Reopen the DB directly (Db::open migrates the table); the
