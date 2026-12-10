@@ -66,10 +66,14 @@ COPY --from=osxcross /osxcross/target /opt/osxcross
 # Automation scripts from the reviewed commit, kept in the repo-relative layout
 # the scripts expect (scripts/release/*, scripts/ci.sh, scripts/install.sh).
 COPY scripts /usr/local/lib/ember/scripts
+# The scripts locate their sibling lib.sh via ${BASH_SOURCE[0]}, so a symlink in
+# /usr/local/bin would make HERE resolve to /usr/local/bin and fail to find
+# lib.sh. Install thin exec wrappers that hand off to the real path instead.
 RUN chmod +x /usr/local/lib/ember/scripts/ci.sh /usr/local/lib/ember/scripts/release/*.sh \
- && ln -sf /usr/local/lib/ember/scripts/release/watch.sh /usr/local/bin/watch.sh \
- && ln -sf /usr/local/lib/ember/scripts/release/publish-pending.sh /usr/local/bin/publish-pending.sh \
- && ln -sf /usr/local/lib/ember/scripts/release/publish.sh /usr/local/bin/publish.sh
+ && for s in watch.sh publish-pending.sh publish.sh; do \
+      printf '#!/bin/sh\nexec /usr/local/lib/ember/scripts/release/%s "$@"\n' "$s" > "/usr/local/bin/$s"; \
+      chmod +x "/usr/local/bin/$s"; \
+    done
 
 ENV EMBER_STATE_DIR=/state \
     EMBER_WORK_DIR=/work \
@@ -84,5 +88,8 @@ ENV EMBER_STATE_DIR=/state \
 
 USER ember
 WORKDIR /work
-ENTRYPOINT ["/usr/local/bin/watch.sh"]
-CMD ["--loop"]
+# No ENTRYPOINT: the Dokploy compose sets `command:` per service (builder runs
+# watch.sh, publisher runs publish-pending.sh). A service `command:` overrides
+# CMD but is *prepended* to any ENTRYPOINT, so an image ENTRYPOINT here would
+# duplicate the script path and break argument parsing.
+CMD ["/usr/local/bin/watch.sh", "--loop"]
