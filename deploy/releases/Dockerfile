@@ -25,6 +25,14 @@ RUN apt-get update \
       clang lld llvm cmake git make patch sed tar gzip xz-utils bzip2 cpio \
       ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
+# osxcross's LLVM flavor looks up `ld64.lld` on PATH (tools/tools.sh: require),
+# but Debian's `lld` metapackage installs only the versioned binary (e.g.
+# /usr/lib/llvm-14/bin/ld64.lld), not the unversioned name. Expose it so the
+# toolchain build finds it regardless of the default LLVM version.
+RUN set -eux; \
+    ld64="$(find /usr/lib/llvm-*/bin -maxdepth 1 -name ld64.lld | head -n 1)"; \
+    ln -sf "$ld64" /usr/local/bin/ld64.lld; \
+    command -v ld64.lld
 # Pinned osxcross revision (the rev this toolchain was proven with).
 ARG OSXCROSS_REV=e713090b7f4d012a332217a4e8298aec03eacfe2
 RUN git clone "$OSXCROSS_REPO" /osxcross \
