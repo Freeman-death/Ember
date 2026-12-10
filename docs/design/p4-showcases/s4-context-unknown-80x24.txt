@@ -1,0 +1,24 @@
+/context
+esc to return — transcript and scroll preserved
+
+  █████████████████▓▓▓▓▒▒▒▒▒▒▒▒▒░░█████████████▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
+
+System prompt                       12,400 B  ≈ 3,100 tok  22.5%
+Scoped memory (3 rows)               3,100 B  ≈   775 tok   5.6%
+Activated skills                     6,200 B  ≈ 1,550 tok  11.3%
+Skill catalogue                      1,800 B  ≈   450 tok   3.3%
+Tool definitions                     9,600 B  ≈ 2,400 tok  17.5%
+Conversation history (12 msgs)      21,900 B  ≈ 5,475 tok  39.8%
+
+Headroom                           context limit unknown for this model
+
+
+
+
+
+
+
+
+
+
+esc close · alt+c

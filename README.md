@@ -48,14 +48,15 @@ cargo build
 ./target/debug/ember --fake --permission-mode allow --once "hello"
 # Live OpenRouter (key from OPENROUTER_API_KEY or ~/.hermes/profiles/software-builder/.env):
 ./target/debug/ember --once "read file Cargo.toml and tell me the package name"
-# Interactive REPL:
+# Interactive TUI (TTY; falls back to the legacy REPL off-TTY):
 ./target/debug/ember
 ./target/debug/ember --doctor     # environment + provider checks (secrets redacted)
 ./target/debug/ember --models     # live tool-capable model catalog
 ```
 
-In the REPL: just type to chat. Slash commands: `/model` (provider picker,
-then model picker — arrow keys), `/status`, `/tools`, `/skills`, `/skill
+In the TUI: just type to chat. Slash commands: `/model` (fuzzy picker
+overlay), `/context`, `/usage`, `/sessions`, `/memory`, `/status`,
+`/tools`, `/skills`, `/skill
 <name>`, `/stop <id>`, `/purge <id>`, `/new`, `/help`, `/exit`.
 
 ## How it works
@@ -195,16 +196,26 @@ Recorded as implemented and exercised during the P0 build (re-run
   disposable-app pilot) and root-only model tools
   (`workflow_create/status/approve/promote/preview`, approver-bound).
   Covered by `tests/p2_workflows.rs` (10 tests incl. binary-level pilot).
-- `/model` picker non-TTY fallback: provider → model selection persists to
-  `settings.json` and applies from the next round. The interactive
-  arrow-key (raw-mode) path shares the same selection code but has not been
-  exercised in a real terminal yet.
+- P4 TUI (default interactive interface on a TTY): Devin-frame shell with
+  `/help`, `/model` fuzzy picker, `/context`, `/usage`, `/sessions`,
+  `/memory` overlays, TUI approval dialog (`esc` denies, fail-closed),
+  and clock-based TTFT/TPS metrics (provider-reported tokens only;
+  `≈` labels on estimates). Under `--fake` the scripted provider is
+  instantaneous, so self-check TPS values are unrepresentative of live
+  models. The transitional `--classic` flag was removed in P4 M4 —
+  there is no flag-selected REPL; non-TTY stdin/stdout still uses the
+  legacy REPL/`PlainSink` paths byte-for-byte (T7 parity).
+- `/model` overlay inside the TUI is the interactive picker; the
+  numbered-list fallback remains only for non-TTY/pipe use.
 
 ## Known limitations (v1)
 
 - `/new` clears the saved thread and takes effect on restart;
-  mid-process thread swap is not yet wired.
-- The picker falls back to a numbered list when stdin/stderr are not TTYs.
+  mid-process thread swap is not yet wired (`/sessions` states
+  restart-required honestly rather than faking an in-process switch).
+- The TUI needs a TTY on stdin+stdout; piped/non-TTY runs use the
+  legacy REPL and `--once` paths (byte-identical, T7 parity). The
+  numbered-list model fallback likewise only applies off-TTY.
 - Reasoning blocks are not replayed to OpenRouter; image tool results are
   placeholders.
 - One provider (OpenRouter) plus the offline scripted provider. The
@@ -259,5 +270,10 @@ emit macOS binaries — tarballs + SHA-256 checksums land in `dist/`, and
 `gh release` publishes them from this machine). See
 [docs/PIPELINE.md](docs/PIPELINE.md) for prerequisites, `--dry-run`,
 failure semantics, installing from a tarball, and limitations.
+P4 TUI screenshot evidence: `./scripts/p4-shots.sh` drives the real
+`--fake` binary under tmux and writes 24 PNGs (S1–S8 ×
+80×24/120×40/200×50) plus a manifest to `shots/p4/`; it exits
+non-zero on any missing/blank shot (T11), and `--verify` re-checks
+an existing capture set.
 
 License: Apache-2.0 (matching upstream Infinity).

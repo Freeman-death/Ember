@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="992" height="608" viewBox="0 0 992 608" role="img">
+<title>Cold start / empty state — narrow 80×24 — S1/S7 (§1.1-1.3, T1/T6)</title>
+<rect width="100%" height="100%" fill="#141414"/>
+<rect x="16" y="16" width="960" height="576" fill="#000000"/>
+<text x="16" y="35" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#ffffff" textLength="420" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> ______  __  __  ____   _____  ____</text>
+<text x="16" y="59" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#ffffff" textLength="432" lengthAdjust="spacingAndGlyphs" xml:space="preserve">|  ____||  \/  |/ __ \ |  __ \|  _ \</text>
+<text x="16" y="83" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#ffffff" textLength="444" lengthAdjust="spacingAndGlyphs" xml:space="preserve">| |__   | \  / | |  | || |__) | |_) |</text>
+<text x="16" y="107" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#ffffff" textLength="432" lengthAdjust="spacingAndGlyphs" xml:space="preserve">|  __|  | |\/| | |  | ||  _  /|  _ &lt;</text>
+<text x="16" y="131" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#ffffff" textLength="444" lengthAdjust="spacingAndGlyphs" xml:space="preserve">| |____ | |  | | |__| || | \ \| |_) |</text>
+<text x="16" y="155" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#ffffff" textLength="432" lengthAdjust="spacingAndGlyphs" xml:space="preserve">|______||_|  |_|\____/ |_|  \_\____/</text>
+<text x="16" y="515" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#393939" textLength="960" lengthAdjust="spacingAndGlyphs" xml:space="preserve">────────────────────────────────────────────────────────────────────────────────</text>
+<text x="16" y="539" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#b0b0b0" textLength="24" lengthAdjust="spacingAndGlyphs" xml:space="preserve">› </text>
+<text x="16" y="563" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#393939" textLength="960" lengthAdjust="spacingAndGlyphs" xml:space="preserve">────────────────────────────────────────────────────────────────────────────────</text>
+<text x="16" y="587" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#ffffff" textLength="264" lengthAdjust="spacingAndGlyphs" xml:space="preserve">deepseek/deepseek-chat</text>
+<text x="280" y="587" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#b0b0b0" textLength="84" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> · ctx </text>
+<text x="364" y="587" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#ffffff" textLength="48" lengthAdjust="spacingAndGlyphs" xml:space="preserve">░░░░</text>
+<text x="412" y="587" font-family="DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="20" fill="#b0b0b0" textLength="36" lengthAdjust="spacingAndGlyphs" xml:space="preserve"> 0%</text>
+</svg>

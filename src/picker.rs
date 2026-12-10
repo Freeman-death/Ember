@@ -10,6 +10,32 @@ use std::io::{BufRead, Write};
 pub struct PickerItem {
     pub title: String,
     pub subtitle: String,
+    /// Optional extra tag (context length / price / `free`) shown by the
+    /// P4 `/model` overlay. Additive: empty renders as nothing; the
+    /// non-TTY numbered fallback ignores it (subtitle carries the info).
+    pub meta: String,
+}
+
+impl PickerItem {
+    pub fn new(title: impl Into<String>, subtitle: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            meta: String::new(),
+        }
+    }
+
+    pub fn with_meta(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        meta: impl Into<String>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            meta: meta.into(),
+        }
+    }
 }
 
 fn is_tty() -> bool {

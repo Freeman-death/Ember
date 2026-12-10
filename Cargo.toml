@@ -21,6 +21,10 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 rustyline = "14"
 crossterm = "0.28"
+# P4 TUI (M2): ratatui pinned to the 0.29 minor series (pairs with crossterm 0.28).
+ratatui = "0.29"
+unicode-width = "0.2"
+pulldown-cmark = "0.12"
 # Self-update (`ember update`): SHA-256 verification + tar.gz extraction.
 # All pure-Rust; see src/update.rs design notes.
 sha2 = "0.10"

@@ -40,7 +40,7 @@ pub trait Approver: Send + Sync {
 }
 
 /// Replace CR/LF with spaces so `s` stays on a single audit/prompt line.
-fn squash(s: &str) -> String {
+pub(crate) fn squash(s: &str) -> String {
     s.chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect()
@@ -83,7 +83,7 @@ fn fnv1a_hex(fields: &[&str]) -> String {
 
 /// Append one audit line: `ts tool=... decision=... hash=... args=...`.
 /// Args are capped so a huge payload cannot bloat (or secret-stuff) the log.
-fn write_audit(path: &Path, tool: &str, summary: &str, decision: Decision) {
+pub(crate) fn write_audit(path: &Path, tool: &str, summary: &str, decision: Decision) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -113,7 +113,7 @@ fn write_audit(path: &Path, tool: &str, summary: &str, decision: Decision) {
 
 /// Bound audit line (P1 T7): `ts tool=... thread=... call=... decision=...
 /// hash=... args=...` where hash covers (tool,args,thread,call).
-fn write_audit_bound(
+pub(crate) fn write_audit_bound(
     path: &Path,
     tool: &str,
     summary: &str,
