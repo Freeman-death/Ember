@@ -598,6 +598,18 @@ fn snippet_from_message_json(json: &str) -> String {
     }
 }
 
+/// Lock the shared TUI app, recovering from poison (the app state
+/// stays consistent under the mutex; a panicked holder must not
+/// take the UI loop down with it).
+fn lock_app(
+    app: &std::sync::Arc<std::sync::Mutex<ember::tui::App>>,
+) -> std::sync::MutexGuard<'_, ember::tui::App> {
+    match app.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// P4 M3 ratatui host loop. Threading (§10 resolved in the TUI layer):
 /// `Session` is `!Send` upstream, so the turn-driving future runs as a
 /// `spawn_local` task on this (LocalSet) task and owns the session
@@ -727,7 +739,7 @@ async fn run_tui(
             }
             let mut key_effects: Vec<Effect> = Vec::new();
             {
-                let mut guard = ui_app.lock().expect("app mutex poisoned");
+                let mut guard = lock_app(&ui_app);
                 while let Ok(ev) = ui_rx.try_recv() {
                     guard.update(AppInput::Ui(ev));
                 }
@@ -764,7 +776,7 @@ async fn run_tui(
             }
             let _ = terminal.draw(|f| {
                 let area = f.area();
-                let guard = ui_app.lock().expect("app mutex poisoned");
+                let guard = lock_app(&ui_app);
                 *f.buffer_mut() = ember::tui::render::render(&guard, area);
                 if let Some(pos) = ember::tui::render::cursor_position(&guard, area) {
                     f.set_cursor_position(pos);
@@ -772,7 +784,7 @@ async fn run_tui(
             });
             // Wait briefly for the next key (bounds redraw latency).
             if let Ok(k) = key_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                let mut guard = ui_app.lock().expect("app mutex poisoned");
+                let mut guard = lock_app(&ui_app);
                 for eff in guard.update(AppInput::Key(k)) {
                     match eff {
                         Effect::ApprovalDecision(allow) => {
@@ -822,7 +834,9 @@ async fn run_tui(
             if let Some(eff) = queued.pop_front() {
                 match eff {
                     Effect::SendPrompt(prompt) => {
-                        let mut s = session_opt.take().expect("session idle");
+                        let Some(mut s) = session_opt.take() else {
+                            continue;
+                        };
                         let tx = ui_tx.clone();
                         turn = Some(tokio::task::spawn_local(async move {
                             if let Err(e) = s.send_and_drive(&prompt).await {
@@ -839,13 +853,9 @@ async fn run_tui(
                         continue;
                     }
                     other => {
-                        // Handled below with the session present.
-                        queued.push_front(other);
-                        // Fall through to the receive select with a
-                        // synthetic immediate handling:
-                        let eff = queued.pop_front().expect("queued");
+                        // Handled here with the session present.
                         handle_idle_effect(
-                            eff,
+                            other,
                             session_opt.as_ref(),
                             &selection_handle,
                             &config_handle,
@@ -866,7 +876,9 @@ async fn run_tui(
                         if turn.is_some() || session_opt.is_none() {
                             queued.push_back(Effect::SendPrompt(prompt));
                         } else {
-                            let mut s = session_opt.take().expect("session idle");
+                            let Some(mut s) = session_opt.take() else {
+                                continue;
+                            };
                             let tx = ui_tx.clone();
                             turn = Some(tokio::task::spawn_local(async move {
                                 if let Err(e) = s.send_and_drive(&prompt).await {
@@ -1782,10 +1794,16 @@ fn main() {
     let update_args = cli.update.then_some((cli.update_check, cli.update_force));
     // Keep referenced constants honest about the default provider wiring.
     let _ = SCRIPTED_MODEL_ID;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime");
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ember: cannot start tokio runtime: {e}");
+            std::process::exit(2);
+        }
+    };
     let local = tokio::task::LocalSet::new();
     let code = local.block_on(&runtime, async move {
         match update_args {

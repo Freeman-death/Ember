@@ -50,6 +50,16 @@ pub struct ApprovalSlot {
 }
 
 impl ApprovalSlot {
+    /// Lock, recovering from poison (a panicked holder must not
+    /// cascade: the slot state stays consistent under the mutex,
+    /// and `ask` fails closed on `closed`/missing decision).
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotInner> {
+        match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(SlotInner {
@@ -63,33 +73,36 @@ impl ApprovalSlot {
 
     /// UI side: take the pending request (if any) to display.
     pub fn take_pending(&self) -> Option<ApprovalRequest> {
-        let mut g = self.inner.lock().expect("approval slot poisoned");
+        let mut g = self.lock();
         g.pending.take()
     }
 
     /// UI side: answer the pending request.
     pub fn decide(&self, decision: Decision) {
-        let mut g = self.inner.lock().expect("approval slot poisoned");
+        let mut g = self.lock();
         g.decision = Some(decision);
         self.ready.notify_all();
     }
 
     /// UI side teardown: any blocked approver denies (fail-closed).
     pub fn close(&self) {
-        let mut g = self.inner.lock().expect("approval slot poisoned");
+        let mut g = self.lock();
         g.closed = true;
         self.ready.notify_all();
     }
 
     fn ask(&self, request: ApprovalRequest) -> Decision {
-        let mut g = self.inner.lock().expect("approval slot poisoned");
+        let mut g = self.lock();
         if g.closed {
             return Decision::Deny;
         }
         g.pending = Some(request);
         g.decision = None;
         while g.decision.is_none() && !g.closed {
-            g = self.ready.wait(g).expect("approval slot poisoned");
+            g = match self.ready.wait(g) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
         }
         g.pending = None;
         g.decision.take().unwrap_or(Decision::Deny)

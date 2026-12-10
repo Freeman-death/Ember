@@ -59,7 +59,10 @@ impl Default for FakeClock {
 
 impl Clock for FakeClock {
     fn now(&self) -> Instant {
-        *self.now.lock().expect("fake clock poisoned")
+        match self.now.lock() {
+            Ok(g) => *g,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
     }
 }
 
