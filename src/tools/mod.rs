@@ -5,7 +5,6 @@ pub mod skill;
 pub mod subagent;
 pub mod workflow;
 
-use crate::agent::EmberSystem;
 use crate::approver::Approver;
 use crate::store::Db;
 use infinity_agent_core::message::{InputMessage, InputMessageContent};
@@ -14,7 +13,7 @@ use infinity_agent_core::tools::{Tool, ToolContext};
 use infinity_agent_core::traits::InputSender;
 use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, UserContent};
 use rap_protocol::{ProviderCallId, ToolCallId};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub use local::worker_tools;
 
@@ -53,7 +52,7 @@ pub fn all_tools(
     db: Db,
     data_dir: std::path::PathBuf,
     child_max_tool_calls: u64,
-    system_slot: Arc<Mutex<Option<EmberSystem>>>,
+    stop_sender: subagent::StopChildSender,
 ) -> Vec<Box<dyn Tool<ChannelSender>>> {
     let mut tools = local::local_tools(
         workspace,
@@ -68,7 +67,7 @@ pub fn all_tools(
     }) as Box<dyn Tool<ChannelSender>>);
     tools.push(Box::new(subagent::StopChildTool {
         db: db.clone(),
-        system_slot: system_slot.clone(),
+        stop_sender,
     }) as Box<dyn Tool<ChannelSender>>);
     tools.push(Box::new(memory::RememberTool { db: db.clone() }) as Box<dyn Tool<ChannelSender>>);
     let shell = workflow::WorkflowToolShell {

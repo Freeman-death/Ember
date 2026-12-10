@@ -29,34 +29,14 @@ pub struct DelayedJobTool {
     pub data_dir: std::path::PathBuf,
 }
 
-#[cfg(unix)]
 fn detach(child: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        child.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    crate::sys::process::detach(child);
 }
-#[cfg(not(unix))]
-fn detach(_child: &mut Command) {}
 
 pub fn pid_alive(pid: i64) -> bool {
-    #[cfg(unix)]
-    {
-        if pid <= 0 {
-            return false;
-        }
-        // SAFETY: kill(pid, 0) only probes existence/permissions.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
+    match i32::try_from(pid) {
+        Ok(pid) => crate::sys::process::probe_pid(pid),
+        Err(_) => false,
     }
 }
 
