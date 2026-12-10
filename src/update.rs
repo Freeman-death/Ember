@@ -781,8 +781,11 @@ where
 // ---------------------------------------------------------------------------
 
 pub fn smoke_check(path: &Path, expected_version: &str) -> Result<(), String> {
-    let output = Command::new(path)
-        .arg("--version")
+    let mut cmd = Command::new(path);
+    cmd.arg("--version");
+    // T00 Q6: version probe needs no secrets; allowlist-only env.
+    crate::sys::env::apply_allowlisted_env(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|e| format!("cannot run {} --version: {e}", path.display()))?;
     if !output.status.success() {

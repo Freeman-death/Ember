@@ -402,11 +402,12 @@ pub fn run_test_evidence(
         )));
     }
     let revision = current_revision(&run)?;
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(work_dir)
-        .output()?;
+    let mut test_cmd = Command::new("sh");
+    test_cmd.arg("-c").arg(command).current_dir(work_dir);
+    // T00 Q6: workflow test commands get the same allowlisted env
+    // (PATH/HOME/LC_* plus EMBER_SHELL_ENV_ALLOW) as the shell tool.
+    crate::sys::env::apply_allowlisted_env(&mut test_cmd);
+    let output = test_cmd.output()?;
     let exit_code = output.status.code().unwrap_or(-1);
     let mut log_bytes = output.stdout.clone();
     log_bytes.extend_from_slice(b"\n--- stderr ---\n");

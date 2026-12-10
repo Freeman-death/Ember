@@ -11,6 +11,7 @@ pub mod security_service;
 pub mod security_skills;
 pub mod skills;
 pub mod store;
+pub mod sys;
 pub mod tools;
 pub mod tui;
 pub mod update;
