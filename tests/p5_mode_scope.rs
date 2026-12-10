@@ -442,7 +442,7 @@ fn cross_mode_isolation_databases_and_settings() {
     let security_db_path = security_dir.join("security.db");
     let security_settings_path = security_dir.join("settings.json");
     let sec_cfg = SecurityConfig {
-        data_dir: security_dir.clone(),
+        data_dir: security_dir,
         db_path: security_db_path.clone(),
         settings_path: security_settings_path.clone(),
     };

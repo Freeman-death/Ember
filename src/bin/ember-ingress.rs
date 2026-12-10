@@ -14,6 +14,24 @@
 //!   EMBER_INGRESS_ADDR              default 0.0.0.0:8080
 //!   EMBER_REVISION                  reported by /healthz (deploy readback)
 
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::dbg_macro,
+    unsafe_op_in_unsafe_fn
+)]
+// T00 Q2 selective pedantic lints (whole pedantic group not enabled).
+// `needless_pass_by_value` is deferred to Q5/Q8: current sites are
+// mostly pub `serve`/tool-constructor signatures those items rewrite.
+#![deny(
+    clippy::redundant_clone,
+    clippy::inefficient_to_string,
+    clippy::semicolon_if_nothing_returned
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -49,7 +67,7 @@ fn healthcheck() -> ExitCode {
     let connect_addr = if addr.starts_with("0.0.0.0:") {
         addr.replacen("0.0.0.0", "127.0.0.1", 1)
     } else {
-        addr.clone()
+        addr
     };
     let token = std::env::var("EMBER_INGRESS_TOKEN").unwrap_or_default();
     let tenant = std::env::var("EMBER_INGRESS_TENANT").unwrap_or_else(|_| "staging".to_string());

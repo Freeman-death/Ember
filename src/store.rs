@@ -2237,7 +2237,7 @@ impl ConversationStore for SqliteConversationStore {
             .map_err(err)?;
         tx.execute(
             "INSERT INTO threads (thread_id, parent_thread_id, root_thread_id, spawn_message_order, spawn_tool_call_id, is_subscription, fresh_context, spawn_memory_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![new_id.as_str(), parent_thread_id.as_str(), root.clone(), spawn_order, spawn_tool_call_id.as_str(), is_for_subscription_event as i64, fresh, spawn_memory_seq],
+            params![new_id.as_str(), parent_thread_id.as_str(), root.as_str(), spawn_order, spawn_tool_call_id.as_str(), is_for_subscription_event as i64, fresh, spawn_memory_seq],
         )
         .map_err(err)?;
         tx.execute(

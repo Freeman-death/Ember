@@ -12,6 +12,16 @@
 # Optional:
 #   DOCKER_BUILD_EXTRA_FLAGS="--no-cache" ./scripts/ci.sh   (docker mode)
 #   EMBER_CI_SRC=/path/to/checkout ./scripts/ci.sh          (native mode root)
+#   ./scripts/ci.sh --full                                  (native full tier)
+#
+# Tiers (T00 Q2):
+#   * default: fmt + clippy(-D warnings, Q2 crate lints) + tests, then
+#     `cargo deny check` / `cargo audit` when those tools are installed
+#     (SKIP notice with the reason when they are not — never silently
+#     claimed green).
+#   * --full (forces native mode): default tier plus the TUI screenshot
+#     suite (scripts/p4-shots.sh; needs tmux) and, once Q11 lands the
+#     `security` cargo feature, `cargo test --features security`.
 set -euo pipefail
 
 ORIG_PWD="$PWD"
@@ -29,6 +39,14 @@ else
   CI_SRC="$PWD"
 fi
 
+FULL=0
+for arg in "$@"; do
+  case "$arg" in
+    --full) FULL=1 ;;
+    *) echo "ci.sh: unknown argument '$arg' (only --full is supported)" >&2; exit 2 ;;
+  esac
+done
+
 run_native() {
   echo "=== NATIVE CI GATE (fmt + clippy + cargo test) @ ${CI_SRC} ==="
   ( cd "$CI_SRC" \
@@ -36,10 +54,45 @@ run_native() {
       && cargo clippy --all-targets --locked -- -D warnings \
       && cargo test --locked )
   echo "PASS: native CI gate succeeded (fmt + clippy + cargo test)"
+  # T00 Q2 default tier: supply-chain checks when the tools exist.
+  if ( cd "$CI_SRC" && command -v cargo-deny >/dev/null 2>&1 ); then
+    ( cd "$CI_SRC" && cargo deny check )
+    echo "PASS: cargo deny check"
+  else
+    echo "SKIP: cargo-deny not installed (cargo deny check not run)"
+  fi
+  if ( cd "$CI_SRC" && command -v cargo-audit >/dev/null 2>&1 ); then
+    ( cd "$CI_SRC" && cargo audit )
+    echo "PASS: cargo audit"
+  else
+    echo "SKIP: cargo-audit not installed (cargo audit not run)"
+  fi
+  if [ "$FULL" = "1" ]; then
+    echo "=== --full tier: security-feature tests + TUI screenshot suite ==="
+    if grep -q '^\[features\]' "$CI_SRC/Cargo.toml" && grep -q '^security[[:space:]]*=' "$CI_SRC/Cargo.toml"; then
+      ( cd "$CI_SRC" && cargo test --locked --features security )
+      echo "PASS: cargo test --features security"
+    else
+      echo "SKIP: no 'security' cargo feature yet (lands with T00 Q11)"
+    fi
+    if command -v tmux >/dev/null 2>&1; then
+      ( cd "$CI_SRC" && ./scripts/p4-shots.sh )
+      echo "PASS: TUI screenshot suite (scripts/p4-shots.sh)"
+    else
+      echo "SKIP: tmux not installed (TUI screenshot suite not run)"
+    fi
+  fi
 }
 
-# Decide the mode.
+# Decide the mode. --full forces native (screenshot suite needs a
+# host tmux; the Docker test stage stays the default-tier gate).
 mode="${EMBER_CI_MODE:-}"
+if [ "$FULL" = "1" ]; then
+  if [ -n "$mode" ] && [ "$mode" != "native" ]; then
+    echo "ci.sh: --full forces native mode (EMBER_CI_MODE=$mode overridden)"
+  fi
+  mode="native"
+fi
 if [ -z "$mode" ]; then
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     mode="docker"

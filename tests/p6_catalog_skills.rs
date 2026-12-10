@@ -199,7 +199,7 @@ fn catalog_unknown_permission_and_bad_limits_refused() {
     );
     assert_eq!(
         parse_err(&mutated_entry(|e| {
-            e["resource_limits"]["memory_bytes"] = serde_json::json!(u64::MAX)
+            e["resource_limits"]["memory_bytes"] = serde_json::json!(u64::MAX);
         }))
         .code(),
         "CATALOG_ENTRY_INVALID"

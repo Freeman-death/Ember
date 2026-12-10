@@ -73,7 +73,7 @@ pub fn all_tools(
     let shell = workflow::WorkflowToolShell {
         db: db.clone(),
         approver: approver.clone(),
-        data_dir: data_dir.clone(),
+        data_dir,
         cfg: crate::config::WorkflowConfig::from_env(),
     };
     tools.push(Box::new(skill::LoadSkillTool { db }) as Box<dyn Tool<ChannelSender>>);

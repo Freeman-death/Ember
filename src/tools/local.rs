@@ -423,7 +423,7 @@ impl LocalTools {
         let pid_shared = Arc::new(Mutex::new(None::<i32>));
         let pid_for_thread = Arc::clone(&pid_shared);
         let command_owned = command.to_string();
-        let cwd_owned = cwd.clone();
+        let cwd_owned = cwd;
         let handle = std::thread::spawn(move || {
             // Prefer zsh (the macOS default), fall back to bash/sh so the
             // shell tool also works on stock Linux (e.g. minimal containers
