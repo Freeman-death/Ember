@@ -65,10 +65,11 @@ pub type EmberSystem = LaunchingSystem<SqliteConversationStore, SqliteStateStore
 
 /// Shared slot holding the running system. `LaunchingSystem` is not
 /// `Clone` (it owns the router task handle), so the one system instance
-/// lives here after `Session::start` builds it: the `stop_child` tool
-/// (via `tools::all_tools`), the budget supervisor, and `Session` itself
-/// all borrow it from this slot. `None` only before start completes and
-/// after `Session::shutdown` takes the system out to wind it down.
+/// lives here after `Session::start` builds it: the budget supervisor,
+/// the stop-child control task, and `Session` itself all borrow it
+/// from this slot (the `stop_child` *tool* only sends on a channel —
+/// T00 Q7). `None` only before start completes and after
+/// `Session::shutdown` takes the system out to wind it down.
 pub type SystemSlot = Arc<Mutex<Option<EmberSystem>>>;
 
 pub const WORKER_PREAMBLE: &str = "\
@@ -79,6 +80,11 @@ parent with close_thread (report_to_parent: ...) or report_to_parent.";
 
 pub struct Session {
     pub system_slot: SystemSlot,
+    /// Send half of the stop-child control channel (T00 Q7): the
+    /// receiver is driven by a LocalSet task spawned in
+    /// `Session::start` that owns interrupt delivery on the
+    /// non-`Send` system. Cloned into per-thread `stop_child` tools.
+    pub stop_sender: tools::subagent::StopChildSender,
     pub handle: ThreadHandle,
     pub db: Db,
     pub selection: Arc<Mutex<ModelSelection>>,
@@ -117,7 +123,7 @@ pub struct EmberThreadConfigSource {
     pub approver: Arc<dyn Approver>,
     pub child_max_tool_calls: u64,
     pub data_dir: PathBuf,
-    pub system_slot: SystemSlot,
+    pub stop_sender: tools::subagent::StopChildSender,
 }
 
 /// Byte lengths of the resolve-time prompt sections (P4 §3 `/context`:
@@ -234,7 +240,7 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
                 self.db.clone(),
                 self.data_dir.clone(),
                 self.child_max_tool_calls,
-                self.system_slot.clone(),
+                self.stop_sender.clone(),
             );
             Ok(ThreadConfig {
                 tools: tools.into_iter().map(Rc::from).collect(),
@@ -791,18 +797,22 @@ impl Session {
             db: db.clone(),
         };
         let workspace = Arc::new(tools::local::Workspace::new(config.workspace.clone()));
-        // The system slot is shared with the per-thread config source (the
-        // root `stop_child` tool borrows the system from it), the budget
-        // supervisor, and this Session. It is filled right after `start()`
-        // and root attach-or-launch below.
+        // The system slot is shared with the budget supervisor and
+        // this Session (and the stop-child control task below). It is
+        // filled right after `start()` and root attach-or-launch
+        // below. Per-thread `stop_child` tools never see the slot:
+        // they hold only the send half of this control channel
+        // (T00 Q7), whose receiver runs in a LocalSet task.
         let system_slot: SystemSlot = Arc::new(Mutex::new(None));
+        let (stop_tx, mut stop_rx) =
+            tokio::sync::mpsc::unbounded_channel::<tools::subagent::StopChildRequest>();
         let thread_config_source = EmberThreadConfigSource {
             db: db.clone(),
             workspace,
             approver,
             child_max_tool_calls: config.budget.child_max_tool_calls,
             data_dir: config.data_dir.clone(),
-            system_slot: system_slot.clone(),
+            stop_sender: stop_tx.clone(),
         };
         let system = AgentSystemBuilder::new_local(
             SqliteConversationStore::with_limits(
@@ -871,8 +881,40 @@ impl Session {
                 supervisor_loop(slot, db_clone, root_clone, budget).await;
             });
         }
+        // Stop-child control task (T00 Q7): owns interrupt delivery
+        // on the !Send system for the process lifetime. The slot
+        // guard is held across the interrupt awaits on purpose (sole
+        // owner of the system; other slot users use try_lock)
+        // — the same discipline the former in-tool spawn_local had.
+        {
+            let slot = system_slot.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(req) = stop_rx.recv().await {
+                    let present = {
+                        let guard = match slot.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        match guard.as_ref() {
+                            Some(system) => {
+                                let tid = ThreadId::from(req.thread_id.clone());
+                                if let Ok(Some(handle)) = system.thread_handle(&tid).await {
+                                    let _ = handle
+                                        .send_user_text("interrupt: stop requested by parent")
+                                        .await;
+                                }
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    let _ = req.reply.send(present);
+                }
+            });
+        }
         Ok(Session {
             system_slot,
+            stop_sender: stop_tx,
             handle,
             db,
             selection,
@@ -1047,7 +1089,7 @@ impl Session {
                 self.db.clone(),
                 self.config.data_dir.clone(),
                 self.config.budget.child_max_tool_calls,
-                self.system_slot.clone(),
+                self.stop_sender.clone(),
             )
             .iter()
             .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))

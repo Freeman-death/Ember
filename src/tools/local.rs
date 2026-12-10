@@ -147,19 +147,8 @@ pub fn worker_gate_error(
     None
 }
 
-/// Whether any process remains in the group whose pgid is `pgid`
-/// (`kill(-pgid, 0)`; EPERM counts as alive, ESRCH as dead).
 #[cfg(unix)]
-fn process_group_alive(pgid: i32) -> bool {
-    if pgid <= 1 {
-        return false;
-    }
-    let rc = unsafe { libc::kill(-pgid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
+use crate::sys::process::{kill_group, process_group_alive, GroupSignal};
 
 /// Terminate the shell child's whole process group: SIGTERM, poll up to
 /// ~2s for the group to disappear, then SIGKILL if anything remains.
@@ -189,7 +178,7 @@ fn terminate_process_group(pid_shared: &Arc<Mutex<Option<i32>>>) {
         // Already exited (e.g. it finished just as the timeout fired).
         return;
     }
-    let _ = unsafe { libc::kill(-pid, libc::SIGTERM) };
+    let _ = kill_group(pid, GroupSignal::Term);
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while std::time::Instant::now() < deadline {
         if !process_group_alive(pid) {
@@ -198,7 +187,7 @@ fn terminate_process_group(pid_shared: &Arc<Mutex<Option<i32>>>) {
         std::thread::sleep(Duration::from_millis(50));
     }
     if process_group_alive(pid) {
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let _ = kill_group(pid, GroupSignal::Kill);
     }
 }
 
@@ -454,15 +443,7 @@ impl LocalTools {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 #[cfg(unix)]
-                unsafe {
-                    use std::os::unix::process::CommandExt;
-                    cmd.pre_exec(|| {
-                        if libc::setsid() == -1 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
+                crate::sys::process::detach(&mut cmd);
                 match cmd.spawn() {
                     Ok(child) => {
                         child_opt = Some(child);
@@ -805,13 +786,7 @@ mod tests {
 
     #[cfg(unix)]
     fn pid_is_alive(pid: i32) -> bool {
-        if pid <= 0 {
-            return false;
-        }
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        crate::sys::process::probe_pid(pid)
     }
 
     #[cfg(unix)]
