@@ -25,6 +25,14 @@ RUN apt-get update \
       clang lld llvm cmake git make patch sed tar gzip xz-utils bzip2 cpio \
       ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
+# osxcross's LLVM flavor looks up `ld64.lld` on PATH (tools/tools.sh: require),
+# but Debian's `lld` metapackage installs only the versioned binary (e.g.
+# /usr/lib/llvm-14/bin/ld64.lld), not the unversioned name. Expose it so the
+# toolchain build finds it regardless of the default LLVM version.
+RUN set -eux; \
+    ld64="$(find /usr/lib/llvm-*/bin -maxdepth 1 -name ld64.lld | head -n 1)"; \
+    ln -sf "$ld64" /usr/local/bin/ld64.lld; \
+    command -v ld64.lld
 # Pinned osxcross revision (the rev this toolchain was proven with).
 ARG OSXCROSS_REV=e713090b7f4d012a332217a4e8298aec03eacfe2
 RUN git clone "$OSXCROSS_REPO" /osxcross \
@@ -58,10 +66,14 @@ COPY --from=osxcross /osxcross/target /opt/osxcross
 # Automation scripts from the reviewed commit, kept in the repo-relative layout
 # the scripts expect (scripts/release/*, scripts/ci.sh, scripts/install.sh).
 COPY scripts /usr/local/lib/ember/scripts
+# The scripts locate their sibling lib.sh via ${BASH_SOURCE[0]}, so a symlink in
+# /usr/local/bin would make HERE resolve to /usr/local/bin and fail to find
+# lib.sh. Install thin exec wrappers that hand off to the real path instead.
 RUN chmod +x /usr/local/lib/ember/scripts/ci.sh /usr/local/lib/ember/scripts/release/*.sh \
- && ln -sf /usr/local/lib/ember/scripts/release/watch.sh /usr/local/bin/watch.sh \
- && ln -sf /usr/local/lib/ember/scripts/release/publish-pending.sh /usr/local/bin/publish-pending.sh \
- && ln -sf /usr/local/lib/ember/scripts/release/publish.sh /usr/local/bin/publish.sh
+ && for s in watch.sh publish-pending.sh publish.sh; do \
+      printf '#!/bin/sh\nexec /usr/local/lib/ember/scripts/release/%s "$@"\n' "$s" > "/usr/local/bin/$s"; \
+      chmod +x "/usr/local/bin/$s"; \
+    done
 
 ENV EMBER_STATE_DIR=/state \
     EMBER_WORK_DIR=/work \
@@ -76,5 +88,8 @@ ENV EMBER_STATE_DIR=/state \
 
 USER ember
 WORKDIR /work
-ENTRYPOINT ["/usr/local/bin/watch.sh"]
-CMD ["--loop"]
+# No ENTRYPOINT: the Dokploy compose sets `command:` per service (builder runs
+# watch.sh, publisher runs publish-pending.sh). A service `command:` overrides
+# CMD but is *prepended* to any ENTRYPOINT, so an image ENTRYPOINT here would
+# duplicate the script path and break argument parsing.
+CMD ["/usr/local/bin/watch.sh", "--loop"]
