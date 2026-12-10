@@ -162,8 +162,10 @@ log "Building macOS ${EMBER_MACOS_TARGET} (cross)"
 [ -n "$EMBER_OSXCROSS_DIR" ] || die "EMBER_OSXCROSS_DIR is not set; the macOS cross toolchain is required"
 [ -d "$EMBER_OSXCROSS_DIR" ] || die "EMBER_OSXCROSS_DIR does not exist: $EMBER_OSXCROSS_DIR"
 OSXCROSS_TRIPLE="${EMBER_OSXCROSS_TRIPLE:-aarch64-apple-darwin20.4}"
-OSXCROSS_BIN="${EMBER_OSXCROSS_DIR}/target/bin"
-[ -d "$OSXCROSS_BIN" ] || die "osxcross bin dir not found: $OSXCROSS_BIN"
+# The wrapper `bin` dir is layout-dependent: a packaged image puts it at
+# $EMBER_OSXCROSS_DIR/bin, a raw source checkout at $EMBER_OSXCROSS_DIR/target/bin.
+OSXCROSS_BIN="$(osxcross_bin_dir "$EMBER_OSXCROSS_DIR" "$OSXCROSS_TRIPLE")"
+[ -n "$OSXCROSS_BIN" ] || die "osxcross bin dir not found under ${EMBER_OSXCROSS_DIR} (looked for bin/ and target/bin/)"
 # The cross wrapper and its lld need to be first on PATH; LD_LIBRARY_PATH is
 # extended only if the toolchain was installed with a non-system LLVM.
 export PATH="${OSXCROSS_BIN}:${EMBER_LLVM_BIN:+${EMBER_LLVM_BIN}:}${PATH}"
