@@ -5,7 +5,8 @@
 //! * every path is confined to the workspace root (symlinks resolved on the
 //!   existing prefix; `..` escapes rejected),
 //! * write/edit/shell require approval through the shared `Approver`,
-//! * shell children do not inherit secret-looking environment variables,
+//! * shell children inherit only an allowlisted environment
+//!   (`crate::sys::env`; extra names via `EMBER_SHELL_ENV_ALLOW`),
 //! * outputs are truncated, shell runs time out.
 
 use crate::approver::{Approver, Decision};
@@ -444,24 +445,11 @@ impl LocalTools {
             for shell in SHELL_CANDIDATES {
                 let mut cmd = Command::new(shell);
                 cmd.arg("-lc").arg(&command_owned).current_dir(&cwd_owned);
-                // Strip secret-looking env vars from the child.
-                for (k, _) in std::env::vars_os() {
-                    let name = k.to_string_lossy().to_uppercase();
-                    if name.contains("API_KEY")
-                        || name.contains("SECRET")
-                        || name.contains("TOKEN")
-                        || name.contains("PASSWORD")
-                        || name.contains("PASSWD")
-                        || name.contains("CREDENTIAL")
-                        || name.contains("PRIVATE")
-                        || name.contains("ACCESS_KEY")
-                        || name.contains("DATABASE_URL")
-                        || name.contains("AUTH")
-                        || name.starts_with("AWS_")
-                    {
-                        cmd.env_remove(&k);
-                    }
-                }
+                // Allowlist-only child env (T00 Q6): clears the
+                // inherited env, then re-adds PATH/HOME/LC_*/… plus
+                // any EMBER_SHELL_ENV_ALLOW names. A denylist leaked
+                // e.g. MY_WEIRD_KEY; the allowlist cannot.
+                crate::sys::env::apply_allowlisted_env(&mut cmd);
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
@@ -682,7 +670,7 @@ sync_impl!(EditTool, "edit",
     serde_json::json!({"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["path","old_string","new_string"]}),
     do_edit, true);
 sync_impl!(ShellTool, "shell",
-    "Run a shell command in the workspace with a timeout. Requires approval. Secret-looking env vars are stripped.",
+    "Run a shell command in the workspace with a timeout. Requires approval. Only allowlisted environment variables are inherited (see EMBER_SHELL_ENV_ALLOW).",
     serde_json::json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["command"]}),
     do_shell, true);
 
@@ -857,6 +845,35 @@ mod tests {
         let out = t.do_shell(&serde_json::json!({"command": "echo hello-ember"}));
         assert!(out.starts_with("exit_code=0"), "{out}");
         assert!(out.contains("hello-ember"), "{out}");
+    }
+
+    /// T00 Q6: a non-allowlisted variable (even one a denylist would
+    /// have missed, like `EMBER_Q6_TEST_SECRET`) is invisible to the
+    /// shell child; an `EMBER_SHELL_ENV_ALLOW`-listed one is not.
+    #[test]
+    fn shell_env_allowlist_hides_unlisted_and_passes_listed() {
+        let dir = tempfile::tempdir().expect("td");
+        let t = tools(dir.path());
+        // Test-env mutation: names are unique to this test.
+        std::env::set_var("EMBER_Q6_TEST_SECRET", "must-not-leak");
+        std::env::set_var("EMBER_Q6_TEST_ALLOWED", "visible-value");
+        std::env::remove_var("EMBER_SHELL_ENV_ALLOW");
+        let out = t.do_shell(&serde_json::json!({"command":
+            "echo \"secret=${EMBER_Q6_TEST_SECRET:-unset} allowed=${EMBER_Q6_TEST_ALLOWED:-unset} pathset=${PATH:+yes}\""}));
+        assert!(out.contains("secret=unset"), "{out}");
+        assert!(out.contains("allowed=unset"), "{out}");
+        assert!(out.contains("pathset=yes"), "{out}");
+        assert!(!out.contains("must-not-leak"), "{out}");
+
+        std::env::set_var("EMBER_SHELL_ENV_ALLOW", "EMBER_Q6_TEST_ALLOWED");
+        let out = t.do_shell(&serde_json::json!({"command":
+            "echo \"secret=${EMBER_Q6_TEST_SECRET:-unset} allowed=${EMBER_Q6_TEST_ALLOWED:-unset}\""}));
+        assert!(out.contains("secret=unset"), "{out}");
+        assert!(out.contains("allowed=visible-value"), "{out}");
+
+        std::env::remove_var("EMBER_Q6_TEST_SECRET");
+        std::env::remove_var("EMBER_Q6_TEST_ALLOWED");
+        std::env::remove_var("EMBER_SHELL_ENV_ALLOW");
     }
 
     #[cfg(unix)]

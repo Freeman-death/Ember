@@ -91,6 +91,22 @@ pub fn spawn_job_worker(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
+    // T00 Q6: allowlist-only env for the worker too. Path-only config
+    // names are then re-added explicitly (values are paths, not
+    // secrets) so the worker's mode-separation guard resolves the
+    // same personal/security roots as this parent process.
+    crate::sys::env::apply_allowlisted_env(&mut cmd);
+    for name in [
+        "EMBER_DATA_DIR",
+        "EMBER_DB",
+        "XDG_DATA_HOME",
+        "EMBER_SECURITY_DATA_DIR",
+        "EMBER_SECURITY_DB",
+    ] {
+        if let Ok(v) = std::env::var(name) {
+            cmd.env(name, v);
+        }
+    }
     detach(&mut cmd);
     let child = cmd
         .spawn()

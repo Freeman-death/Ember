@@ -96,8 +96,9 @@ Design points that matter:
   Write/edit/shell/background-job require approval, bound to the exact
   tool + arguments, prompted on `/dev/tty`, fail-closed without a terminal,
   and audit-logged to `<data-dir>/approvals.log`. All paths are confined to
-  the workspace root (symlink-aware), and shell children do not inherit
-  secret-looking environment variables.
+  the workspace root (symlink-aware), and shell children inherit only an
+  allowlisted environment (`PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*,
+  TERM, TMPDIR, TZ, PWD`, plus anything named in `EMBER_SHELL_ENV_ALLOW`).
 - **Credentials never enter the repo.** The OpenRouter key is resolved from
   `OPENROUTER_API_KEY`, `EMBER_ENV_FILE`, the existing Hermes profile `.env`
   (`~/.hermes/profiles/software-builder/.env`), `~/.hermes/.env`,
@@ -236,6 +237,7 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_PERMISSION_MODE` | `ask` (default) \| `allow` \| `deny` |
 | `EMBER_FAKE_MODEL=1` | Use the scripted offline model |
 | `EMBER_ENV_FILE` | Extra `.env` file to read the key from |
+| `EMBER_SHELL_ENV_ALLOW` | Comma-separated extra env names (or `PREFIX_*` patterns) inherited by shell/job/workflow child processes; everything not allowlisted is dropped |
 | `EMBER_TURN_TIMEOUT_SECS` | Per-turn deadline (default 900) |
 | `EMBER_MAX_ROUNDS_PER_TURN` / `EMBER_MAX_TOKENS_PER_TURN` | Root-turn budget caps (0 = unlimited) |
 | `EMBER_MAX_SUBAGENT_DEPTH` / `EMBER_MAX_CONCURRENT_SUBAGENTS` | Subagent spawn caps enforced at the store seam (defaults 1 / 4) |
