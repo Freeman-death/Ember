@@ -58,9 +58,16 @@ Key invariants:
 | preview | `<cargo-version>-preview.<shortsha>` e.g. `0.1.0-preview.559d2b8` | prerelease | automatic, every successful `main` build |
 | stable | `<cargo-version>` e.g. `0.2.0` | latest | automatic build, but publication **held** until the exact SHA is approved |
 
-The version is written into the binary at build time (via `Cargo.toml`), the tag
-and the archive names, so all three agree. A generated preview version lives only
-in the build checkout and its manifest — it is never written back to `main`.
+The version is written into the binary at build time, the tag and the archive
+names, so all three agree. `main.rs` reports `env!("CARGO_PKG_VERSION")`, so
+`build.sh` rewrites the isolated checkout's `Cargo.toml` **and the matching
+`ember` entry in `Cargo.lock`** (in lockstep, or `cargo build --locked` rejects
+the manifest) before building, then restores both files on exit — the checkout is
+left pristine and nothing is committed. `build.sh` fails the build if the Linux
+binary's `--version` (executed) or the macOS Mach-O image (string-scanned) does
+not contain the version. A generated preview version therefore lives only in the
+build checkout, its manifest and its artifacts; it is never written back to
+`main`. Stable builds use the committed version unchanged.
 
 Asset contract (must not change — `src/update.rs` and `scripts/install.sh` depend
 on it):
