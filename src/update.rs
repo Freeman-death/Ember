@@ -1147,7 +1147,7 @@ mod tests {
         fn raw_entry(name: &str, typeflag: u8, linkname: &str, data: &[u8]) -> Vec<u8> {
             let mut block = vec![0u8; 512];
             let put = |block: &mut [u8], range: std::ops::Range<usize>, val: &str| {
-                block[range.clone()].copy_from_slice(val.as_bytes());
+                block[range].copy_from_slice(val.as_bytes());
             };
             put(&mut block, 0..name.len(), name);
             put(&mut block, 100..108, "0000755\0");

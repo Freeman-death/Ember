@@ -1,0 +1,27 @@
+# cargo-deny configuration (T00 Q2).
+#
+# Licenses: permissive families only. Dual/multi-licensed crates
+# (e.g. rustls-webpki "MPL-2.0 OR Apache-2.0 OR ISC") are allowed
+# via their permissive branch. Advisories deny (default db source).
+# Duplicate crate versions warn rather than fail.
+
+[advisories]
+version = 2
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+unlicensed = "deny"
+
+[bans]
+multiple-versions = "warn"

@@ -11,6 +11,24 @@
 //! - `--version`          print the ember version and exit
 //! - `__job-worker ...`   detached worker process for `run_delayed_job` (internal)
 
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::dbg_macro,
+    unsafe_op_in_unsafe_fn
+)]
+// T00 Q2 selective pedantic lints (whole pedantic group not enabled).
+// `needless_pass_by_value` is deferred to Q5/Q8: current sites are
+// mostly pub `serve`/tool-constructor signatures those items rewrite.
+#![deny(
+    clippy::redundant_clone,
+    clippy::inefficient_to_string,
+    clippy::semicolon_if_nothing_returned
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use ember::agent::{Session, TurnStats};
 use ember::approver::PolicyApprover;
 use ember::config::{
@@ -1113,9 +1131,7 @@ async fn run_repl(session: &mut Session) -> i32 {
                 println!("provider: {}", s.provider_id);
                 println!(
                     "model: {}",
-                    s.model_id
-                        .clone()
-                        .unwrap_or_else(|| "<first catalog entry>".into())
+                    s.model_id.as_deref().unwrap_or("<first catalog entry>")
                 );
                 println!("thread: {}", session.thread_id());
                 println!("workspace: {}", session.config.workspace.display());
@@ -1194,7 +1210,7 @@ async fn run_repl(session: &mut Session) -> i32 {
                         Ok(true) => {
                             println!(
                                 "skill {name} activated for this thread; applies from next resolve"
-                            )
+                            );
                         }
                         Ok(false) => println!("skill {name} is already active for this thread"),
                         Err(e) => println!("failed to activate skill {name}: {e}"),

@@ -396,7 +396,7 @@ fn p0_restart_resume_delayed_job_exactly_once() {
             "--permission-mode".to_string(),
             "allow".to_string(),
             "--workspace".to_string(),
-            ws_arg.clone(),
+            ws_arg,
             "--resume".to_string(),
         ],
         &resume2_stdout,
