@@ -1,0 +1,24 @@
+› apply the manifest fix
+
+  src/agent.rs
+- let cfg = load().unwrap();
++ let cfg = load().ok_or(eyre!("no config"))?;
+  src/agent.rs
+
+    ┌──────────────────────────────────────────────────────────────────────┐
+    │ approve write?  src/agent.rs                                         │
+    │ tool: write   path: src/agent.rs                                     │
+    │ args: {"path": "src/agent.rs",                                       │
+    │   "content": "let cfg = load().ok_or(eyre!(\"no config\"))?;"}       │
+    │ full args shown — nothing truncated                                  │
+    │ esc deny — fail-closed                                               │
+    │                                                                      │
+    │ y approve      n deny   esc deny                                     │
+    └──────────────────────────────────────────────────────────────────────┘
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+›
+────────────────────────────────────────────────────────────────────────────────
+deepseek/deepseek-chat · ctx ░░░░ 0%

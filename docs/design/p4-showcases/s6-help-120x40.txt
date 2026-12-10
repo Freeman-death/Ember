@@ -1,0 +1,40 @@
+/help
+
+commands                                                shortcuts
+/model                                                  enter send
+/context                                                shift+enter newline
+/usage                                                  ctrl+c stop/exit
+/sessions                                               ctrl+g thinking
+/memory                                                 ctrl+o tool detail
+/tools                                                  ctrl+l clear view
+/skills                                                 alt+m/c/u/s/r overlays
+/status                                                 esc close
+/stop <id>
+/purge <id>
+/new
+/clear
+/help
+/quit, /exit
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+esc close · full tables scroll (§5)

@@ -1,0 +1,24 @@
+/help
+
+commands
+/model
+/context
+/usage
+/sessions
+/memory
+/tools
+/skills
+/status
+/stop <id>
+/purge <id>
+shortcuts
+enter send
+shift+enter newline
+ctrl+c stop/exit
+ctrl+g thinking
+ctrl+o tool detail
+ctrl+l clear view
+
+
+
+esc close · scroll for all commands

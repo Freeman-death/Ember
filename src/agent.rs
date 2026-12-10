@@ -12,6 +12,9 @@ use crate::provider::{
 };
 use crate::store::{now_unix, Db, SqliteConversationStore, SqliteStateStore};
 use crate::tools;
+use crate::tui::events::{UiEvent, UsageExtra};
+use crate::tui::plain_sink::PlainSink;
+use crate::tui::UiSink;
 use infinity_agent_core::message::{
     InputMessage, InputMessageContent, SyntheticKind, TaggedSyntheticKind,
 };
@@ -23,9 +26,10 @@ use infinity_agent_core::traits::ConversationStore as _;
 use infinity_agent_core::ThreadId;
 use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, UserContent};
 use infinity_provider_protocol::Usage;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -83,6 +87,20 @@ pub struct Session {
     /// its recorded requests / root slot through this).
     pub scripted: Option<Arc<ScriptedProvider>>,
     pub config: AppConfig,
+    /// Presentation sink for turn events (P4 M1). Defaults to
+    /// `PlainSink` (legacy byte-identical rendering); the TUI replaces
+    /// it via [`Session::set_ui_sink`] in M2. A field (not a
+    /// `drive_turn` parameter) so existing call sites and the
+    /// timeout-cancel-safe `drive_until_quiet` retry loop are untouched.
+    ui_sink: Box<dyn UiSink>,
+    /// TUI ctrl+c interrupt (P4 M3, §5): set by the host loop, checked
+    /// between events in `drive_turn`. Takes effect only between
+    /// events — in-flight tools are not killed and approvals already
+    /// granted stand; partial assistant text is kept.
+    interrupt: Arc<AtomicBool>,
+    /// Set by `drive_turn` when an interrupt ended the turn, so
+    /// `drive_until_quiet` does not wait for/drain children after it.
+    interrupted_turn: Arc<AtomicBool>,
 }
 
 /// Per-thread tools/prompt resolution (upstream `ThreadConfigSource`):
@@ -102,6 +120,92 @@ pub struct EmberThreadConfigSource {
     pub system_slot: SystemSlot,
 }
 
+/// Byte lengths of the resolve-time prompt sections (P4 §3 `/context`:
+/// measured from the actual assembled strings, never re-derived).
+#[derive(Clone, Debug, Default)]
+pub struct PromptSectionBytes {
+    pub system: usize,
+    pub catalogue: usize,
+    pub activated_skills: usize,
+    pub activated_names: Vec<String>,
+    pub memory: usize,
+    pub memory_rows: usize,
+}
+
+/// Fail closed: only a thread row that provably has no parent is a
+/// root. A lookup error, or a thread with no row yet (e.g. a
+/// harness-spawned compaction child), resolves as a read-only worker —
+/// never as a full-toolset root.
+pub fn is_worker_thread(db: &Db, thread_id: &str) -> bool {
+    match db.thread_parent(thread_id) {
+        Ok(Some(_)) => true,
+        Ok(None) => !db.thread_exists_row(thread_id).unwrap_or(false),
+        Err(_) => true,
+    }
+}
+
+/// Assemble the resolve-time system prompt (the exact string
+/// `EmberThreadConfigSource::resolve` injects), returning it with the
+/// byte length of each appended section. Single source of truth for
+/// both injection and `/context` measurement.
+pub fn assemble_prompt(db: &Db, thread_id: &str, is_worker: bool) -> (String, PromptSectionBytes) {
+    let mut sections = PromptSectionBytes::default();
+    let mut prompt = if is_worker {
+        format!("{SYSTEM_PROMPT}\n\n{WORKER_PREAMBLE}")
+    } else {
+        SYSTEM_PROMPT.to_string()
+    };
+    sections.system = prompt.len();
+    // Root catalogue: names/descriptions only, never bodies (slice 6).
+    if !is_worker {
+        if let Ok(skills) = db.list_skills() {
+            if !skills.is_empty() {
+                let start = prompt.len();
+                prompt.push_str(
+                    "\n\nAvailable skills (activate explicitly with load_skill; bodies are not included until activated):",
+                );
+                for s in &skills {
+                    prompt.push_str(&format!("\n- {}: {}", s.name, s.description));
+                }
+                sections.catalogue = prompt.len() - start;
+            }
+        }
+    }
+    // Activated skill bodies for THIS thread only, hash-verified at
+    // resolve time (slice 6; applies from the next resolve after
+    // activation, per the upstream per-Thread config cache).
+    if let Ok(activated) = db.activated_skills(thread_id) {
+        let start = prompt.len();
+        for rec in &activated {
+            if let Some((name, body)) =
+                crate::skills::verified_skill_body(std::path::Path::new(&rec.path), &rec.body_hash)
+            {
+                sections.activated_names.push(name.clone());
+                prompt.push_str(&format!(
+                    "\n\n<activated_skill name=\"{name}\">\n{}\n</activated_skill>",
+                    body.trim()
+                ));
+            }
+        }
+        sections.activated_skills = prompt.len() - start;
+    }
+    // Scoped memory recall (slice 5): fresh threads see only their
+    // own scope; inherit threads see ancestors up to the spawn
+    // cutoff; tombstoned threads recall nothing.
+    if let Ok(rows) = db.recall_memory(thread_id) {
+        if !rows.is_empty() {
+            let start = prompt.len();
+            sections.memory_rows = rows.len();
+            prompt.push_str("\n\n[scoped memory]");
+            for row in &rows {
+                prompt.push_str(&format!("\n- {}: {}", row.key, row.value));
+            }
+            sections.memory = prompt.len() - start;
+        }
+    }
+    (prompt, sections)
+}
+
 #[async_trait::async_trait(?Send)]
 impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
     async fn resolve(
@@ -109,64 +213,8 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
         thread_id: &ThreadId<str>,
     ) -> Result<ThreadConfig<ChannelSender, NoRapHttp>, Box<dyn std::error::Error + Send + Sync>>
     {
-        // Fail closed: only a thread row that provably has no parent is
-        // a root. A lookup error, or a thread with no row yet (e.g. a
-        // harness-spawned compaction child), resolves as a read-only
-        // worker — never as a full-toolset root.
-        let is_worker = match self.db.thread_parent(thread_id.as_str()) {
-            Ok(Some(_)) => true,
-            Ok(None) => !self
-                .db
-                .thread_exists_row(thread_id.as_str())
-                .unwrap_or(false),
-            Err(_) => true,
-        };
-        let base_prompt = if is_worker {
-            format!("{SYSTEM_PROMPT}\n\n{WORKER_PREAMBLE}")
-        } else {
-            SYSTEM_PROMPT.to_string()
-        };
-        let mut prompt = base_prompt;
-        // Root catalogue: names/descriptions only, never bodies (slice 6).
-        if !is_worker {
-            if let Ok(skills) = self.db.list_skills() {
-                if !skills.is_empty() {
-                    prompt.push_str(
-                        "\n\nAvailable skills (activate explicitly with load_skill; bodies are not included until activated):",
-                    );
-                    for s in &skills {
-                        prompt.push_str(&format!("\n- {}: {}", s.name, s.description));
-                    }
-                }
-            }
-        }
-        // Activated skill bodies for THIS thread only, hash-verified at
-        // resolve time (slice 6; applies from the next resolve after
-        // activation, per the upstream per-Thread config cache).
-        if let Ok(activated) = self.db.activated_skills(thread_id.as_str()) {
-            for rec in &activated {
-                if let Some((name, body)) = crate::skills::verified_skill_body(
-                    std::path::Path::new(&rec.path),
-                    &rec.body_hash,
-                ) {
-                    prompt.push_str(&format!(
-                        "\n\n<activated_skill name=\"{name}\">\n{}\n</activated_skill>",
-                        body.trim()
-                    ));
-                }
-            }
-        }
-        // Scoped memory recall (slice 5): fresh threads see only their
-        // own scope; inherit threads see ancestors up to the spawn
-        // cutoff; tombstoned threads recall nothing.
-        if let Ok(rows) = self.db.recall_memory(thread_id.as_str()) {
-            if !rows.is_empty() {
-                prompt.push_str("\n\n[scoped memory]");
-                for row in &rows {
-                    prompt.push_str(&format!("\n- {}: {}", row.key, row.value));
-                }
-            }
-        }
+        let is_worker = is_worker_thread(&self.db, thread_id.as_str());
+        let (prompt, _sections) = assemble_prompt(&self.db, thread_id.as_str(), is_worker);
         if is_worker {
             let tools = tools::worker_tools(
                 self.workspace.clone(),
@@ -599,12 +647,38 @@ async fn supervisor_loop(system_slot: SystemSlot, db: Db, root_id: String, budge
     }
 }
 
+/// Serialized schema bytes for one resolved tool (name + description +
+/// parameters JSON) — the `/context` tool-definitions measurement.
+fn tools_schema_bytes<M: infinity_agent_core::traits::InputSender>(
+    tool: &dyn infinity_agent_core::tools::Tool<M>,
+) -> usize {
+    serde_json::json!({
+        "name": tool.name(),
+        "description": tool.description(),
+        "parameters": tool.parameters(),
+    })
+    .to_string()
+    .len()
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
     } else {
         format!("{}…", s.chars().take(n).collect::<String>())
     }
+}
+
+/// Presentational success guess for a tool result (P4 §2 `ok` field).
+/// Upstream `AgentEvent::ToolResult` carries only display segments — no
+/// success flag — so this looks for the denial/error wording Ember's own
+/// tools produce (e.g. `Error: user denied … tool execution`). It is a
+/// heuristic, not a protocol fact: a successful result whose payload
+/// merely contains the word "error" would be misread. `PlainSink`
+/// ignores it; M2/M3 should replace it if a real status ever surfaces.
+fn tool_result_ok(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    !(lower.contains("denied") || lower.contains("error"))
 }
 
 /// Pure budget check for a turn so far. A limit of `0` means unlimited for
@@ -805,6 +879,9 @@ impl Session {
             registry,
             scripted,
             config,
+            ui_sink: Box::new(PlainSink::stdout_stderr()),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            interrupted_turn: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -913,6 +990,119 @@ impl Session {
         self.handle.thread_id().as_str().to_string()
     }
 
+    /// Replace the presentation sink (P4: `PlainSink` by default; the
+    /// M2 ratatui TUI installs its own sink here).
+    pub fn set_ui_sink(&mut self, sink: Box<dyn UiSink>) {
+        self.ui_sink = sink;
+    }
+
+    /// Ask `drive_turn` to end the current turn at the next event
+    /// boundary (P4 §5 interrupt semantics): partial assistant text is
+    /// kept, in-flight tools are not killed, granted approvals stand.
+    pub fn request_interrupt(&self) {
+        self.interrupt.store(true, Ordering::SeqCst);
+    }
+
+    /// Shared interrupt flag handle (TUI host sets it from the UI
+    /// thread while the turn task owns `&mut Session`).
+    pub fn interrupt_handle(&self) -> Arc<AtomicBool> {
+        self.interrupt.clone()
+    }
+
+    /// Measured `/context` breakdown (P4 §3) from the actual
+    /// resolve-time sections: prompt sections via [`assemble_prompt`]
+    /// (the same strings `resolve` injects), tool definitions from the
+    /// tool objects this thread resolves to (name/description/
+    /// parameters JSON — the schemas upstream serializes; upstream
+    /// built-ins appended by the runtime are not constructed here and
+    /// are therefore not counted), and history from
+    /// `load_history_with_ancestors` (the history actually injected,
+    /// compaction summary included), serialized per message.
+    pub async fn context_breakdown(&self) -> crate::tui::app::ContextSnapshot {
+        use crate::tui::app::{ContextSegment, ContextSnapshot};
+        let thread_id = self.thread_id();
+        let tid = ThreadId::from(thread_id.clone());
+        let is_worker = is_worker_thread(&self.db, &thread_id);
+        let (_prompt, sections) = assemble_prompt(&self.db, &thread_id, is_worker);
+        // Tool schemas do not depend on the approver/workspace, so a
+        // deny placeholder measures the same bytes `resolve` returns.
+        let placeholder: Arc<dyn Approver> = Arc::new(crate::approver::FixedApprover(
+            crate::approver::Decision::Deny,
+        ));
+        let workspace = Arc::new(tools::local::Workspace::new(self.config.workspace.clone()));
+        let tool_bytes: usize = if is_worker {
+            tools::worker_tools(
+                workspace,
+                placeholder,
+                self.db.clone(),
+                self.config.budget.child_max_tool_calls,
+            )
+            .iter()
+            .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))
+            .sum()
+        } else {
+            tools::all_tools(
+                workspace,
+                placeholder,
+                self.db.clone(),
+                self.config.data_dir.clone(),
+                self.config.budget.child_max_tool_calls,
+                self.system_slot.clone(),
+            )
+            .iter()
+            .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))
+            .sum()
+        };
+        let store = SqliteConversationStore::new(self.db.clone());
+        let (history, _compacted_up_to, _prefix) = store
+            .load_history_with_ancestors(&tid)
+            .await
+            .unwrap_or_default();
+        let msg_bytes = |m: &infinity_agent_core::message::InfinityMessage| {
+            serde_json::to_string(m)
+                .map(|s| s.len())
+                .unwrap_or_else(|_| format!("{m:?}").len())
+        };
+        let history_bytes: usize = history.iter().map(&msg_bytes).sum();
+        let total_bytes: usize = store
+            .load_history_up_to(&tid, None, None)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(&msg_bytes)
+            .sum();
+        let compacted_away = total_bytes.saturating_sub(history_bytes);
+        ContextSnapshot {
+            segments: vec![
+                ContextSegment {
+                    label: "System prompt".into(),
+                    bytes: sections.system,
+                },
+                ContextSegment {
+                    label: format!("Scoped memory ({} rows)", sections.memory_rows),
+                    bytes: sections.memory,
+                },
+                ContextSegment {
+                    label: "Activated skills".into(),
+                    bytes: sections.activated_skills,
+                },
+                ContextSegment {
+                    label: "Skill catalogue".into(),
+                    bytes: sections.catalogue,
+                },
+                ContextSegment {
+                    label: "Tool definitions".into(),
+                    bytes: tool_bytes,
+                },
+                ContextSegment {
+                    label: format!("Conversation history ({} msgs)", history.len()),
+                    bytes: history_bytes,
+                },
+            ],
+            compacted_away_bytes: compacted_away,
+        }
+    }
+
     pub fn current_selection(&self) -> ModelSelection {
         self.selection
             .lock()
@@ -923,7 +1113,10 @@ impl Session {
             })
     }
 
-    /// Drive one user turn to completion, printing streamed text to stdout.
+    /// Drive one user turn to completion, emitting `UiEvent`s to the
+    /// session sink (default `PlainSink`, byte-identical to the legacy
+    /// inline printing; thinking chunks flow to the sink and are
+    /// discarded there).
     ///
     /// Turn-end semantics (verified against upstream infinity-agent-core
     /// 0.2.0): `CompletionFinished` is emitted once per *step*, not per
@@ -939,12 +1132,35 @@ impl Session {
     pub async fn drive_turn(
         &mut self,
     ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
-        use std::io::Write;
         let mut stats = TurnStats::default();
         let mut pending_tool_calls: usize = 0;
+        // Names of still-pending tool calls (oldest first), mirroring
+        // `pending_tool_calls` so a `ToolResult` event can name its call.
+        // `close_thread` is excluded exactly like the counter: it never
+        // produces a result.
+        let mut pending_tool_names: VecDeque<String> = VecDeque::new();
+        // Round timing for `UiEvent::RoundFinished` (P4 §4): round start
+        // at `CompletionStarted`, first content at the first text/tool
+        // event of the round.
+        let mut round_started_at: Option<Instant> = None;
+        let mut first_content_at: Option<Instant> = None;
         let deadline_secs = self.config.budget.turn_timeout_secs;
         let started = now_unix();
+        self.interrupted_turn.store(false, Ordering::SeqCst);
         loop {
+            if self.interrupt.swap(false, Ordering::SeqCst) {
+                // §5 interrupt: stop between events, keep partial text
+                // (already in stats/transcript and persisted per-round
+                // upstream). In-flight tools are not killed; approvals
+                // already granted stand. Remaining upstream events stay
+                // queued for the next drive.
+                self.interrupted_turn.store(true, Ordering::SeqCst);
+                self.ui_sink.emit(UiEvent::Notice(
+                    "· turn interrupted — partial text kept".into(),
+                ));
+                self.ui_sink.emit(UiEvent::TurnFinished);
+                break;
+            }
             if now_unix() - started > deadline_secs {
                 return Err(format!("turn timed out after {deadline_secs}s").into());
             }
@@ -958,24 +1174,34 @@ impl Session {
                     // emitted before CompletionStarted, so a new step
                     // starts with nothing pending.
                     pending_tool_calls = 0;
+                    pending_tool_names.clear();
+                    round_started_at = Some(Instant::now());
+                    first_content_at = None;
                 }
                 AgentEvent::TextChunk { text } => {
+                    if first_content_at.is_none() {
+                        first_content_at = Some(Instant::now());
+                    }
                     stats.text.push_str(&text);
-                    print!("{text}");
-                    let _ = std::io::stdout().flush();
+                    self.ui_sink.emit(UiEvent::TextDelta(text));
                 }
                 AgentEvent::ToolCall { name, args, .. } => {
+                    if first_content_at.is_none() {
+                        first_content_at = Some(Instant::now());
+                    }
                     if name != "close_thread" {
                         pending_tool_calls += 1;
+                        pending_tool_names.push_back(name.clone());
                     }
-                    eprintln!("\n[tool] {} {}", name, truncate(&args.to_string(), 400));
+                    let summary = truncate(&args.to_string(), 400);
+                    self.ui_sink.emit(UiEvent::ToolCall { name, summary });
                 }
                 AgentEvent::ToolResult { segments } => {
                     pending_tool_calls = pending_tool_calls.saturating_sub(1);
-                    eprintln!(
-                        "\n[tool result] {}",
-                        truncate(&format!("{segments:?}"), 400)
-                    );
+                    let name = pending_tool_names.pop_front().unwrap_or_default();
+                    let summary = truncate(&format!("{segments:?}"), 400);
+                    let ok = tool_result_ok(&summary);
+                    self.ui_sink.emit(UiEvent::ToolResult { name, summary, ok });
                 }
                 AgentEvent::CompletionFinished { usage } => {
                     stats.rounds += 1;
@@ -989,8 +1215,25 @@ impl Session {
                     {
                         return Err(e.into());
                     }
+                    // Round metrics for the sink (P4 §4). Emitted after
+                    // the budget check, matching the legacy order in
+                    // which a budget failure printed nothing for the
+                    // round. `PlainSink` renders nothing for this.
+                    let finished_at = Instant::now();
+                    let (ttft, stream) = match (round_started_at, first_content_at) {
+                        (Some(started_at), Some(first_at)) => (
+                            first_at.duration_since(started_at),
+                            finished_at.duration_since(first_at),
+                        ),
+                        _ => (Duration::ZERO, Duration::ZERO),
+                    };
+                    self.ui_sink.emit(UiEvent::RoundFinished {
+                        usage: usage.map(UsageExtra::from),
+                        ttft,
+                        stream,
+                    });
                     if pending_tool_calls == 0 {
-                        println!();
+                        self.ui_sink.emit(UiEvent::TurnFinished);
                         break;
                     }
                     // Async tool still in flight: this step yielded at the
@@ -998,25 +1241,29 @@ impl Session {
                     // starts the next step.
                 }
                 AgentEvent::Info { text } => {
-                    eprintln!("[info] {}", truncate(&text, 400));
+                    let text = truncate(&text, 400);
+                    self.ui_sink.emit(UiEvent::Notice(text));
                 }
                 AgentEvent::SubscriptionEvent { name, text } => {
-                    eprintln!("[event:{name}] {}", truncate(&text, 400));
+                    let text = truncate(&text, 400);
+                    self.ui_sink
+                        .emit(UiEvent::SubscriptionNotice { name, text });
                 }
                 AgentEvent::UserChoiceRequired { choice } => {
-                    eprintln!(
-                        "[user choice needed] {} (v1 CLI cannot answer RAP choices yet)",
-                        choice.prompt
-                    );
+                    self.ui_sink.emit(UiEvent::UserChoiceRequired {
+                        prompt: choice.prompt,
+                    });
                 }
                 AgentEvent::OAuthRequired { auth_url } => {
-                    eprintln!("[oauth required] {auth_url}");
+                    self.ui_sink.emit(UiEvent::OAuthRequired { url: auth_url });
                 }
                 AgentEvent::ThinkingStarted | AgentEvent::ThinkingEnded => {}
-                AgentEvent::ThinkingChunk { .. } => {}
+                AgentEvent::ThinkingChunk { text } => {
+                    self.ui_sink.emit(UiEvent::ThinkingDelta(text));
+                }
                 AgentEvent::UserInput { .. } => {}
                 AgentEvent::CompactionApplied => {
-                    eprintln!("[history compacted]");
+                    self.ui_sink.emit(UiEvent::CompactionApplied);
                 }
                 AgentEvent::UserChoiceDismissed { .. } => {}
             }
@@ -1050,6 +1297,9 @@ impl Session {
         &mut self,
     ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
         let mut merged = self.drive_turn().await?;
+        if self.interrupted_turn.load(Ordering::SeqCst) {
+            return Ok(merged);
+        }
         let wait_bound = Duration::from_secs(self.config.budget.child_timeout_secs.max(0) as u64);
         let deadline = Instant::now() + wait_bound;
         'outer: loop {
@@ -1161,6 +1411,7 @@ impl Session {
             .map(|p| PickerItem {
                 title: p.display_name.clone(),
                 subtitle: format!("({})", p.id),
+                meta: String::new(),
             })
             .collect();
         let provider_initial = self
@@ -1194,6 +1445,7 @@ impl Session {
             .map(|m| PickerItem {
                 title: m.model_id.clone(),
                 subtitle: format!("— {} · {} ctx", m.display_name, m.context_window),
+                meta: format!("{} ctx", crate::tui::format_context_len(m.context_window)),
             })
             .collect();
         let model_initial = models

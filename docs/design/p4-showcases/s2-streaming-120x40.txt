@@ -1,0 +1,40 @@
+› fix the failing test in Cargo.toml
+
+Found it — the lock step reads the manifest twice.
+Reading the manifest and the failing test now.
+✓ read Cargo.toml
+✓ search unwrap() in src/
+Patching the unwrap to a checked lookup, then running tests.
+✗ shell cargo test (fixture) … denied
+ continuing with the patch; tests will run after approval.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+›
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+deepseek/deepseek-chat · 42 tok/s · ctx ▓░░░ 18%
