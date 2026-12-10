@@ -241,6 +241,97 @@ check "Cargo.lock ember entry updated" \
 check "Cargo.lock dependency version untouched" \
   'grep -qx "version = \"1.0.200\"" "$IV/Cargo.lock"'
 
+echo "== osxcross bin dir: packaged/source layouts, missing toolchain =="
+# EMBER_OSXCROSS_DIR is a *root* whose wrapper `bin` dir is layout-dependent:
+#   * packaged image: deploy/releases/Dockerfile copies osxcross's target/ to
+#     $EMBER_OSXCROSS_DIR, so wrappers live in $EMBER_OSXCROSS_DIR/bin;
+#   * raw source checkout built with TARGET_DIR=<root>/target: wrappers live in
+#     $EMBER_OSXCROSS_DIR/target/bin.
+# osxcross_bin_dir must resolve both and print nothing when neither exists.
+OSX="$TMP/osx"; OSX_TRIPLE="aarch64-apple-darwin20.4"
+mkdir -p "$OSX/packaged/bin" "$OSX/source/target/bin" "$OSX/empty" "$OSX/binless/target"
+for d in "$OSX/packaged/bin" "$OSX/source/target/bin"; do
+  printf '#!/bin/sh\n' > "$d/${OSX_TRIPLE}-clang"; chmod +x "$d/${OSX_TRIPLE}-clang"
+done
+resolve_osx() { ( . "$HERE/lib.sh" && osxcross_bin_dir "$1" "$OSX_TRIPLE" ); }
+check "packaged layout resolves to \$DIR/bin" \
+  '[ "$(resolve_osx "$OSX/packaged")" = "$OSX/packaged/bin" ]'
+check "source layout resolves to \$DIR/target/bin" \
+  '[ "$(resolve_osx "$OSX/source")" = "$OSX/source/target/bin" ]'
+check "packaged layout preferred when both exist" \
+  '[ "$(mkdir -p "$OSX/both/bin" "$OSX/both/target/bin" && printf "#!/bin/sh\n" > "$OSX/both/bin/${OSX_TRIPLE}-clang" && chmod +x "$OSX/both/bin/${OSX_TRIPLE}-clang" && printf "#!/bin/sh\n" > "$OSX/both/target/bin/${OSX_TRIPLE}-clang" && chmod +x "$OSX/both/target/bin/${OSX_TRIPLE}-clang" && resolve_osx "$OSX/both")" = "$OSX/both/bin" ]'
+check "missing toolchain resolves to nothing" \
+  '[ -z "$(resolve_osx "$OSX/empty")" ]'
+check "unset dir resolves to nothing" \
+  '[ -z "$(resolve_osx "")" ]'
+check "no-wrapper dir resolves to nothing" \
+  '[ -z "$(resolve_osx "$OSX/binless")" ]'
+check "build.sh resolves the bin dir via osxcross_bin_dir" \
+  'grep -q "osxcross_bin_dir" "$HERE/build.sh"'
+check "build.sh does not hardcode \$DIR/target/bin" \
+  '! grep -q "EMBER_OSXCROSS_DIR}/target/bin" "$HERE/build.sh"'
+
+# End-to-end: drive the REAL build.sh through its macOS toolchain section with
+# stubbed cargo/git/ci/lld, so the reported production failure (packaged image
+# layout) and the supported source layout are both proven, not just the helper.
+OSXE2E="$TMP/osxe2e"; mkdir -p "$OSXE2E/sbox/scripts/release" "$OSXE2E/src/.git" "$OSXE2E/src/scripts"
+SBOX="$OSXE2E/sbox"
+cp "$HERE/build.sh" "$HERE/lib.sh" "$SBOX/scripts/release/"; chmod +x "$SBOX/scripts/release/build.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$SBOX/scripts/ci.sh"; chmod +x "$SBOX/scripts/ci.sh"
+printf '[package]\nname = "ember"\nversion = "0.1.0"\n' > "$OSXE2E/src/Cargo.toml"
+printf 'ember\n' > "$OSXE2E/src/Cargo.lock"
+printf 'readme\n' > "$OSXE2E/src/README.md"
+printf '#!/bin/sh\n' > "$OSXE2E/src/scripts/install.sh"; chmod +x "$OSXE2E/src/scripts/install.sh"
+printf '%s' "$FAKE_MAIN_SHA_S1" > "$OSXE2E/src/HEAD_SHA"
+cat > "$BIN/rustc" <<'RUSTC'
+#!/usr/bin/env bash
+echo "rustc 1.100.1 (stub)"
+RUSTC
+cat > "$BIN/cargo" <<'CARGO'
+#!/usr/bin/env bash
+case "$*" in *"--version"*) echo "cargo 1.100.1 (stub)"; exit 0 ;; esac
+case "$*" in *clean*) exit 0 ;; esac
+tgt=""
+while [ "$#" -gt 0 ]; do [ "$1" = "--target" ] && { tgt="$2"; shift 2; } || shift; done
+v="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+case "$tgt" in
+  x86_64-unknown-linux-gnu) d="target/$tgt/release"; mkdir -p "$d"
+    printf '#!/bin/sh\necho "ember %s"\n' "$v" > "$d/ember"; chmod +x "$d/ember" ;;
+  aarch64-apple-darwin) d="target/$tgt/release"; mkdir -p "$d"
+    printf '\xcf\xfa\xed\xfeember %s' "$v" > "$d/ember" ;;
+esac
+exit 0
+CARGO
+cat > "$BIN/llvm-otool" <<'OTOOL'
+#!/usr/bin/env bash
+printf '      cmd LC_BUILD_VERSION\n  platform 1\n      minos 11.0\n'
+OTOOL
+cat > "$BIN/llvm-objdump" <<'OBJDUMP'
+#!/usr/bin/env bash
+printf 'Mach header\n  cputype CPU_TYPE_ARM64\n'
+OBJDUMP
+chmod +x "$BIN/rustc" "$BIN/cargo" "$BIN/llvm-otool" "$BIN/llvm-objdump"
+
+run_osx_build() { # $1=root $2=label -> writes $OSXE2E/out-$2.log, echoes rc
+  EMBER_OSXCROSS_DIR="$1" EMBER_ALLOW_ANY_TOOLCHAIN=1 EMBER_BUILD_JOBS=1 \
+  EMBER_WORK_DIR="$OSXE2E/work-$2" EMBER_DIST_DIR="$OSXE2E/dist-$2" EMBER_STATE_DIR="$OSXE2E/state-$2" \
+    "$SBOX/scripts/release/build.sh" --sha "$FAKE_MAIN_SHA_S1" --src-dir "$OSXE2E/src" \
+      --channel preview --out-dir "$OSXE2E/dist-$2" >"$OSXE2E/out-$2.log" 2>&1
+  printf '%s' "$?"
+}
+mkdir -p "$OSXE2E/pkg/bin" "$OSXE2E/src_osx/target/bin" "$OSXE2E/miss"
+for d in "$OSXE2E/pkg/bin" "$OSXE2E/src_osx/target/bin"; do
+  printf '#!/bin/sh\n' > "$d/$OSX_TRIPLE-clang"; chmod +x "$d/$OSX_TRIPLE-clang"
+done
+RC_PKG="$(run_osx_build "$OSXE2E/pkg" packaged)"
+check "build.sh: packaged layout (image COPY target -> dir) builds (rc=0)" '[ "$RC_PKG" -eq 0 ]'
+RC_SRC="$(run_osx_build "$OSXE2E/src_osx" source)"
+check "build.sh: source layout (<dir>/target/bin) builds (rc=0)" '[ "$RC_SRC" -eq 0 ]'
+RC_MISS="$(run_osx_build "$OSXE2E/miss" missing)"
+check "build.sh: missing toolchain fails closed (rc!=0)" '[ "$RC_MISS" -ne 0 ]'
+check "build.sh: missing toolchain names both layouts" \
+  'grep -q "looked for bin/ and target/bin/" "$OSXE2E/out-missing.log"'
+
 echo "== ci.sh resolves a relative EMBER_CI_SRC to an absolute path =="
 CIROOT="$TMP/cisrc"; mkdir -p "$CIROOT/subrepo/.git" "$TMP/cibin"
 cat > "$TMP/cibin/cargo" <<'CARGOSTUB'

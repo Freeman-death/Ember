@@ -138,6 +138,33 @@ require_full_sha() {
 
 short_sha() { printf '%s' "${1:0:7}"; }
 
+# Resolve the osxcross wrapper `bin` directory from a toolchain *root*, where
+# the root is either:
+#   * a packaged install: deploy/releases/Dockerfile copies osxcross's `target/`
+#     to $EMBER_OSXCROSS_DIR, so the wrappers live in $EMBER_OSXCROSS_DIR/bin;
+#   * a raw osxcross source checkout built with TARGET_DIR=<root>/target, so the
+#     wrappers live in $EMBER_OSXCROSS_DIR/target/bin.
+# Prints the directory containing the requested triple's clang wrapper, else the
+# first layout dir that merely exists (so the caller's own wrapper check gives
+# the sharper reason), else nothing when no layout dir exists at all.
+# $1 = root (default: $EMBER_OSXCROSS_DIR); $2 = triple (default:
+# $EMBER_OSXCROSS_TRIPLE, then aarch64-apple-darwin20.4).
+osxcross_bin_dir() {
+  local root="${1:-${EMBER_OSXCROSS_DIR:-}}"
+  local triple="${2:-${EMBER_OSXCROSS_TRIPLE:-aarch64-apple-darwin20.4}}"
+  [ -n "$root" ] || return 0
+  local cand
+  # Prefer a layout whose `bin` actually holds the requested cross wrapper.
+  for cand in "${root}/bin" "${root}/target/bin"; do
+    [ -x "${cand}/${triple}-clang" ] && { printf '%s' "$cand"; return 0; }
+  done
+  # Otherwise fall back to the first layout dir that exists.
+  for cand in "${root}/bin" "${root}/target/bin"; do
+    [ -d "$cand" ] && { printf '%s' "$cand"; return 0; }
+  done
+  return 0
+}
+
 # Resolve the publisher token, failing closed when absent. Prints the token.
 # Only publish.sh calls this; builders must never hold the credential.
 read_publish_token() {

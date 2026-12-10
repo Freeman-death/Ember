@@ -111,7 +111,7 @@ Set in the Dokploy project environment (never in git). Defaults in
 | `EMBER_RUST_TOOLCHAIN` | `1.100.1` | pinned rustc |
 | `EMBER_BUILD_JOBS` | `3` | cargo job cap |
 | `EMBER_MACOS_FLOOR` | `11.0` | minimum macOS version (do not raise) |
-| `EMBER_OSXCROSS_DIR` | – | osxcross install (requ. for macOS build) |
+| `EMBER_OSXCROSS_DIR` | – | osxcross install **root** (requ. for macOS build); wrappers resolved from `<root>/bin` (packaged image) or `<root>/target/bin` (raw source checkout) |
 | `EMBER_OSXCROSS_TRIPLE` | `aarch64-apple-darwin20.4` | osxcross wrapper prefix |
 | `EMBER_PUBLISH_ENABLED` | `0` | `1` enables the publisher |
 | `EMBER_PUBLISH_TOKEN_FILE` | – | path to the 0600 token file |
