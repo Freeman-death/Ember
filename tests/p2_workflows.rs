@@ -69,6 +69,39 @@ fn sha256_known_vectors() {
         workflow::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
     );
+    // NIST multi-block vector: 1,000,000 x 'a' (T00 Q3).
+    assert_eq!(
+        workflow::sha256_hex(&vec![b'a'; 1_000_000]),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
+/// T00 Q3 golden: the revision hash of a fixed manifest must be
+/// byte-identical before/after replacing the hand-rolled SHA-256 with
+/// the `sha2` crate. Value computed from the pre-refactor canonical
+/// encoding `path \0 size \0 sha256 \n` (verified against hashlib).
+#[test]
+fn revision_hash_golden_unchanged() {
+    let entries = vec![
+        workflow::ManifestEntry {
+            path: "a.txt".into(),
+            size: 6,
+            sha256: workflow::sha256_hex(b"hello\n"),
+        },
+        workflow::ManifestEntry {
+            path: "dir/b.txt".into(),
+            size: 5,
+            sha256: workflow::sha256_hex(b"world"),
+        },
+    ];
+    assert_eq!(
+        entries[0].sha256,
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+    );
+    assert_eq!(
+        workflow::revision_hash(&entries),
+        "e111c20d475b24eb6a398cb56670f42c7ba8558f18409c3281dbf71acf714355"
+    );
 }
 
 // Exit evidence (1): one pilot end-to-end
