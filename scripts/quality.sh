@@ -42,7 +42,7 @@ for p in sorted(pathlib.Path("src").rglob("*.rs")):
     text = p.read_text()
     lines = text.splitlines()
     # production code only: stop at the trailing #[cfg(test)] module
-    lines = lines[: next((i for i, l in enumerate(lines) if "#[cfg(test)]" in l), len(lines))]
+    lines = lines[: next((i for i, l in enumerate(lines) if re.search(r"#\[cfg\([^\]]*\btest\b", l)), len(lines))]
     # find fn starts; track brace depth ignoring nothing (heuristic)
     for i, line in enumerate(lines):
         m = re.search(r'\bfn\s+([A-Za-z_][A-Za-z0-9_]*)', line)
@@ -85,7 +85,7 @@ pat = re.compile(r'\.(unwrap|expect)\(|panic!|todo!|unimplemented!|dbg!')
 total = 0
 for p in sorted(pathlib.Path("src").rglob("*.rs")):
     lines = p.read_text().splitlines()
-    cut = next((i for i, l in enumerate(lines) if "#[cfg(test)]" in l), len(lines))
+    cut = next((i for i, l in enumerate(lines) if re.search(r"#\[cfg\([^\]]*\btest\b", l)), len(lines))
     hits = [(i + 1, l.strip()) for i, l in enumerate(lines[:cut]) if pat.search(l)]
     if hits:
         total += len(hits)
