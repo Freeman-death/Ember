@@ -595,8 +595,7 @@ async fn supervisor_loop(system_slot: SystemSlot, db: Db, root_id: String, budge
             // events continuously, and an unbounded drain would chase them
             // forever without ever reaching the budget check below.
             let mut channel_closed = false;
-            {
-                let track = trackers.get_mut(child_id).expect("tracker inserted");
+            if let Some(track) = trackers.get_mut(child_id) {
                 let mut drained: u32 = 0;
                 loop {
                     if drained >= 128 {
@@ -624,10 +623,10 @@ async fn supervisor_loop(system_slot: SystemSlot, db: Db, root_id: String, budge
             // Rounds and tokens are counted authoritatively by
             // CountingProvider at invoke time and persisted into
             // thread_scopes; event-tracked counts are only fallbacks.
-            let (tracked_rounds, tracked_tokens) = {
-                let track = trackers.get(child_id).expect("tracker inserted");
-                (track.rounds, track.total_tokens)
-            };
+            let (tracked_rounds, tracked_tokens) = trackers
+                .get(child_id)
+                .map(|track| (track.rounds, track.total_tokens))
+                .unwrap_or((0, 0));
             let rounds = db_rounds.max(tracked_rounds);
             let total_tokens = db_tokens.max(tracked_tokens);
             let elapsed_secs = now_unix().saturating_sub(spawned_at);

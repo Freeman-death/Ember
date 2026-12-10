@@ -724,15 +724,16 @@ impl CompletionModel for ScriptedProvider {
             && read_path.is_some()
         {
             // (1) LOOP marker: read every round, never close.
-            let path = read_path.clone().unwrap();
-            Some(vec![
-                Ok(StreamChunk::ToolCall(ToolCall::new(
-                    format!("scripted-call-{call_no}"),
-                    "read",
-                    serde_json::json!({"path": path}),
-                ))),
-                final_chunk(),
-            ])
+            read_path.clone().map(|path| {
+                vec![
+                    Ok(StreamChunk::ToolCall(ToolCall::new(
+                        format!("scripted-call-{call_no}"),
+                        "read",
+                        serde_json::json!({"path": path}),
+                    ))),
+                    final_chunk(),
+                ]
+            })
         } else if last_is_seed {
             // (2) Child-seed round: write / edit / shell / job / read per
             // instructions, else text. The ATTEMPT_* variants are the T2
@@ -768,25 +769,27 @@ impl CompletionModel for ScriptedProvider {
                     final_chunk(),
                 ])
             } else if flat.contains("ATTEMPT_WRITE") && write_path.is_some() {
-                let path = write_path.clone().unwrap();
-                Some(vec![
-                    Ok(StreamChunk::ToolCall(ToolCall::new(
-                        format!("scripted-call-{call_no}"),
-                        "write",
-                        serde_json::json!({"path": path, "content": "scripted worker write"}),
-                    ))),
-                    final_chunk(),
-                ])
+                write_path.clone().map(|path| {
+                    vec![
+                        Ok(StreamChunk::ToolCall(ToolCall::new(
+                            format!("scripted-call-{call_no}"),
+                            "write",
+                            serde_json::json!({"path": path, "content": "scripted worker write"}),
+                        ))),
+                        final_chunk(),
+                    ]
+                })
             } else if read_path.is_some() {
-                let path = read_path.clone().unwrap();
-                Some(vec![
-                    Ok(StreamChunk::ToolCall(ToolCall::new(
-                        format!("scripted-call-{call_no}"),
-                        "read",
-                        serde_json::json!({"path": path}),
-                    ))),
-                    final_chunk(),
-                ])
+                read_path.clone().map(|path| {
+                    vec![
+                        Ok(StreamChunk::ToolCall(ToolCall::new(
+                            format!("scripted-call-{call_no}"),
+                            "read",
+                            serde_json::json!({"path": path}),
+                        ))),
+                        final_chunk(),
+                    ]
+                })
             } else {
                 Some(vec![
                     Ok(StreamChunk::Text(
@@ -805,7 +808,7 @@ impl CompletionModel for ScriptedProvider {
                 Ok(StreamChunk::ToolCall(ToolCall::new(
                     format!("scripted-call-{call_no}"),
                     "close_thread",
-                    serde_json::json!({"thread_id": own_id.clone().unwrap(), "report_to_parent": report}),
+                    serde_json::json!({"thread_id": own_id.clone().unwrap_or_default(), "report_to_parent": report}),
                 ))),
                 final_chunk(),
             ])
@@ -815,30 +818,32 @@ impl CompletionModel for ScriptedProvider {
             && parse_remember(&last_user).is_some()
         {
             // Remember trigger (slice 5): `remember <key>=<value>`.
-            let (key, value) = parse_remember(&last_user).unwrap();
-            Some(vec![
-                Ok(StreamChunk::ToolCall(ToolCall::new(
-                    format!("scripted-call-{call_no}"),
-                    "remember",
-                    serde_json::json!({"key": key, "value": value}),
-                ))),
-                final_chunk(),
-            ])
+            parse_remember(&last_user).map(|(key, value)| {
+                vec![
+                    Ok(StreamChunk::ToolCall(ToolCall::new(
+                        format!("scripted-call-{call_no}"),
+                        "remember",
+                        serde_json::json!({"key": key, "value": value}),
+                    ))),
+                    final_chunk(),
+                ]
+            })
         } else if !saw_seed
             && !last_result_text.contains(SPAWN_SUCCESS_MARKER)
             && !has_tool_call_named(&history, "load_skill")
             && parse_path_after(&last_user, "load skill").is_some()
         {
             // Load-skill trigger (slice 6): `load skill <name>`.
-            let name = parse_path_after(&last_user, "load skill").unwrap();
-            Some(vec![
-                Ok(StreamChunk::ToolCall(ToolCall::new(
-                    format!("scripted-call-{call_no}"),
-                    "load_skill",
-                    serde_json::json!({"name": name}),
-                ))),
-                final_chunk(),
-            ])
+            parse_path_after(&last_user, "load skill").map(|name| {
+                vec![
+                    Ok(StreamChunk::ToolCall(ToolCall::new(
+                        format!("scripted-call-{call_no}"),
+                        "load_skill",
+                        serde_json::json!({"name": name}),
+                    ))),
+                    final_chunk(),
+                ]
+            })
         } else if flat.contains(SHUTDOWN_REPORT_MARKER) {
             // (4) Parent-reported: final text echoing the child report.
             let report = shutdown_report_text(&history, &flat).unwrap_or_default();
@@ -885,7 +890,7 @@ impl CompletionModel for ScriptedProvider {
             let child_of = if instructions.contains("BAD_CHILD_OF") {
                 vec!["bogus-missing-thread".to_string()]
             } else {
-                vec![root_clone.unwrap()]
+                root_clone.iter().cloned().collect()
             };
             Some(vec![
                 Ok(StreamChunk::ToolCall(ToolCall::new(
@@ -920,7 +925,7 @@ impl CompletionModel for ScriptedProvider {
             let call_no = tool_call_count(&history) + 1;
             if user.contains("edit file ") {
                 // F3: diff-producing tool for approval-over-diff captures.
-                let path = user[user.find("edit file ").unwrap() + "edit file ".len()..]
+                let path = user[user.find("edit file ").unwrap_or(0) + "edit file ".len()..]
                     .trim()
                     .trim_matches('"')
                     .to_string();
@@ -933,7 +938,7 @@ impl CompletionModel for ScriptedProvider {
                     final_chunk(),
                 ]
             } else if user.contains("write file ") {
-                let path = user[user.find("write file ").unwrap() + "write file ".len()..]
+                let path = user[user.find("write file ").unwrap_or(0) + "write file ".len()..]
                     .trim()
                     .trim_matches('"')
                     .to_string();

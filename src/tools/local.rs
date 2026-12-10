@@ -460,7 +460,9 @@ impl LocalTools {
                 }
             }
             let Some(child) = child_opt else {
-                let _ = tx.send(Err(last_err.expect("at least one shell candidate tried")));
+                let err = last_err
+                    .unwrap_or_else(|| std::io::Error::other("no shell candidate available"));
+                let _ = tx.send(Err(err));
                 return;
             };
             // Publish the pid before waiting so the waiting thread can
