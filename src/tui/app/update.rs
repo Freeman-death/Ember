@@ -81,6 +81,11 @@ impl super::App {
     }
 
     fn push_notice(&mut self, text: String) {
+        // Host turn-failure report (cli/tui_host `spawn_turn_task`):
+        // arms the Error glyph at TurnFinished instead of Done.
+        if text.starts_with("turn failed:") {
+            self.turn_failed = true;
+        }
         self.transcript.push(TranscriptLine::Notice(text));
     }
 
@@ -121,6 +126,17 @@ impl super::App {
     fn on_turn_finished(&mut self) {
         self.busy = false;
         self.awaiting_first = false;
+        // Done/Error glyph stamps (consumed by the bottom line via
+        // `state_segment`); cleared on the next prompt submit.
+        let now = self.clock.now();
+        if self.turn_failed {
+            self.error_at = Some(now);
+            self.done_at = None;
+        } else {
+            self.done_at = Some(now);
+            self.error_at = None;
+        }
+        self.turn_failed = false;
         // Assistant segment closed: next TextDelta starts fresh.
         if matches!(self.transcript.last(), Some(TranscriptLine::Assistant(_))) {
             // keep as-is; render separates segments by entry

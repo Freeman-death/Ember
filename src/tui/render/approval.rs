@@ -76,13 +76,20 @@ fn approval_diff_lines(view: &crate::tui::app::ApprovalView) -> Vec<String> {
     out
 }
 
-fn approval_rows(view: &ApprovalView, pal: Palette, inner_w: usize) -> Vec<Line<'static>> {
+fn approval_rows(
+    view: &ApprovalView,
+    pal: Palette,
+    inner_w: usize,
+    unicode: bool,
+) -> Vec<Line<'static>> {
     let hint = approval_first_token(&view.summary);
     let mut rows: Vec<Line<'static>> = Vec::new();
+    // Title carries the Approval glyph (crate::ascii).
+    let glyph = crate::ascii::Glyph::Approval.as_str(unicode);
     let line1 = if hint.is_empty() {
-        format!("approve {}?", view.tool)
+        format!("{glyph} approve {}?", view.tool)
     } else {
-        format!("approve {}?  {hint}", view.tool)
+        format!("{glyph} approve {}?  {hint}", view.tool)
     };
     rows.push(Line::from(Span::styled(line1, pal.white())));
     let line2 = if hint.is_empty() {
@@ -219,7 +226,7 @@ pub(super) fn render_approval(
     let outer_w = (area.width as usize).saturating_sub(8).max(8);
     let x = area.x + 4;
     let inner_w = outer_w.saturating_sub(4).max(1);
-    let rows = approval_rows(view, pal, inner_w);
+    let rows = approval_rows(view, pal, inner_w, app.unicode);
     let dlg_h = rows.len() as u16 + 2;
     let top = area.y + transcript_h.saturating_sub(dlg_h + 1);
     draw_approval_diff(buf, area, pal, view, top);

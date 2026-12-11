@@ -22,6 +22,7 @@
 
 pub mod agent;
 pub mod approver;
+pub mod ascii;
 pub mod backup;
 pub mod config;
 pub mod dispatcher;
@@ -40,6 +41,7 @@ pub mod security_skills;
 pub mod skills;
 pub mod store;
 pub mod sys;
+pub mod theme;
 pub mod tools;
 pub mod tui;
 pub mod update;

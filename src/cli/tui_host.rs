@@ -76,6 +76,9 @@ struct UiFrameCtx {
     interrupt: Arc<std::sync::atomic::AtomicBool>,
     slot: Option<Arc<ember::tui::ApprovalSlot>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// `--fake` (scripted provider): splash disabled (see
+    /// `ember::ascii::splash_enabled`).
+    fake_model: bool,
 }
 
 fn forward_ui_effect(eff: ember::tui::Effect, ctx: &UiFrameCtx, quit: &mut bool) {
@@ -164,6 +167,53 @@ fn run_ui_frame(
     }
 }
 
+/// Play the coal-ignite-smoke splash once, before the first draw of
+/// the main layout. Driven by the UI thread's key-wait tick (one
+/// frame per `frame_duration`, never a blocking sleep on any other
+/// slice); any key skips it and is consumed. Rebuilt on resize so
+/// frames always fit the current terminal size.
+fn play_splash(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    key_rx: &std::sync::mpsc::Receiver<crossterm::event::KeyEvent>,
+    unicode: bool,
+) {
+    use ember::ascii::{splash, AsciiArt};
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0xC0A1_5EED);
+    let start = std::time::Instant::now();
+    let mut anim: Option<ember::ascii::Animation> = None;
+    let mut last_size: Option<(u16, u16)> = None;
+    while let Ok(size) = terminal.size() {
+        if last_size != Some((size.width, size.height)) {
+            anim = Some(splash(size.width, size.height, unicode, seed));
+            last_size = Some((size.width, size.height));
+        }
+        let Some(anim_ref) = &anim else { break };
+        let Some(frame) = anim_ref.frame_at(start.elapsed()) else {
+            break;
+        };
+        let wait = anim_ref.frame_duration();
+        if terminal
+            .draw(|f| {
+                let area = f.area();
+                f.render_widget(AsciiArt::new(frame), area);
+            })
+            .is_err()
+        {
+            break;
+        }
+        // Tick-wait for the next frame; any key skips the splash.
+        match key_rx.recv_timeout(wait) {
+            Ok(_) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = terminal.clear();
+}
+
 fn spawn_ui_thread(ctx: UiFrameCtx) -> std::thread::JoinHandle<()> {
     use crossterm::event::{self, Event, KeyEvent};
     use crossterm::terminal::{
@@ -196,6 +246,12 @@ fn spawn_ui_thread(ctx: UiFrameCtx) -> std::thread::JoinHandle<()> {
             }
         };
         let _ = terminal.clear();
+        // One-time brand splash before the first main-layout draw.
+        // Skipped for --fake, non-TTY stdout, and EMBER_NO_SPLASH=1
+        // (tests/pipes/--once never reach this host at all).
+        if ember::ascii::splash_enabled(ctx.fake_model) {
+            play_splash(&mut terminal, &key_rx, ember::ascii::unicode_supported());
+        }
         let mut quit = false;
         while !quit && !ctx.shutdown.load(Ordering::SeqCst) {
             run_ui_frame(&mut terminal, &ctx, &key_rx, &mut quit);
@@ -392,6 +448,7 @@ pub(crate) async fn run_tui(
         no_color,
     );
     app.set_model_items(model_items);
+    app.set_unicode(ember::ascii::unicode_supported());
     let app = Arc::new(Mutex::new(app));
     refresh_tui_snapshots(&session, &app).await;
 
@@ -404,6 +461,7 @@ pub(crate) async fn run_tui(
         interrupt: interrupt.clone(),
         slot: approval_slot.clone(),
         shutdown: ui_shutdown.clone(),
+        fake_model: config_handle.fake_model,
     });
 
     let session_opt = run_tui_event_loop(

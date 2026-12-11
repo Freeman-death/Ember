@@ -87,10 +87,17 @@ pub(super) fn bottom_line(app: &App, pal: Palette) -> Line<'static> {
             pal.white_bold(),
         )]);
     }
-    // §4 waiting TTFT timer (absent once first content arrives).
+    // Post-turn state glyph segment: Done flicker/glyph, or Error
+    // after a failed turn (thinking spinner rides the segment below).
+    if let Some(state) = app.state_segment() {
+        segments.push(vec![Span::styled(state, pal.white())]);
+    }
+    // §4 waiting TTFT timer (absent once first content arrives),
+    // led by the Thinking spinner glyph next to the active turn.
     if let Some(wait) = app.waiting_elapsed() {
+        let glyph = crate::ascii::Glyph::thinking_at(wait, app.unicode);
         segments.push(vec![Span::styled(
-            format!("thinking {}", fmt_waiting(wait)),
+            format!("{glyph} thinking {}", fmt_waiting(wait)),
             pal.muted(),
         )]);
     }

@@ -47,6 +47,16 @@ pub struct AppConfig {
 pub struct App {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) no_color: bool,
+    /// Unicode-capable terminal (host-set from locale; glyphs in
+    /// `crate::ascii` fall back to ASCII twins when false).
+    pub(crate) unicode: bool,
+    /// Turn-completion stamp for the Done glyph / task-done flicker.
+    pub(crate) done_at: Option<Instant>,
+    /// Failed-turn stamp for the Error glyph (sticky until the next
+    /// prompt is submitted).
+    pub(crate) error_at: Option<Instant>,
+    /// Set when the host reports `turn failed: …` during this turn.
+    pub(crate) turn_failed: bool,
     pub(crate) model_label: String,
     pub(crate) context_limit: Option<usize>,
     /// Approx used tokens for the ctx meter (0 at session start).
@@ -92,6 +102,10 @@ impl App {
         Self {
             clock,
             no_color,
+            unicode: true,
+            done_at: None,
+            error_at: None,
+            turn_failed: false,
             model_label: config.model_label,
             suppress_tps: config.suppress_tps,
             context_limit: config.context_limit.filter(|&n| n > 0),
@@ -174,6 +188,33 @@ impl App {
 
     pub fn rounds(&self) -> &[RoundRecord] {
         &self.rounds
+    }
+
+    /// Host-set unicode capability (locale detection lives host-side).
+    pub fn set_unicode(&mut self, unicode: bool) {
+        self.unicode = unicode;
+    }
+
+    /// Bottom-line state segment after a turn completes: the
+    /// task-done flicker/Done glyph, or the Error glyph after a
+    /// failed turn. While a turn is waiting for first content the
+    /// Thinking spinner rides the `thinking mm:ss` segment instead
+    /// (see render); streaming turns keep their existing bottom
+    /// line. `None` before the first turn.
+    pub(crate) fn state_segment(&self) -> Option<String> {
+        use crate::ascii::{task_done_flicker, Glyph};
+        if self.busy {
+            return None;
+        }
+        if self.error_at.is_some() {
+            return Some(format!("{} error", Glyph::Error.as_str(self.unicode)));
+        }
+        let done_at = self.done_at?;
+        let elapsed = self.clock.now().saturating_duration_since(done_at);
+        match task_done_flicker(elapsed, self.unicode) {
+            Some(frame) => Some(frame.trim().to_string()),
+            None => Some(format!("{} done", Glyph::Done.as_str(self.unicode))),
+        }
     }
 
     /// Elapsed waiting-for-first-content time (the §4 ticking TTFT

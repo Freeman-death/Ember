@@ -163,6 +163,9 @@ impl super::App {
     fn send_prompt(&mut self, text: String) -> Vec<Effect> {
         self.transcript.push(TranscriptLine::User(text.clone()));
         self.busy = true;
+        self.done_at = None;
+        self.error_at = None;
+        self.turn_failed = false;
         self.thinking.clear();
         self.turn_started_at = Some(self.clock.now());
         self.awaiting_first = true;
