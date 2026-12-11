@@ -920,3 +920,56 @@ fn daemon_state_roundtrip_upserts() {
         Some("4242")
     );
 }
+
+#[test]
+fn event_release_claimed_returns_row_untouched_and_reclaimable() {
+    let (_dir, db) = open_test_db();
+    let mut ev = new_test_event("release-1", 100);
+    ev.available_at = Some(90);
+    let id = enqueue_inserted(&db, &ev);
+    assert!(!db.release_claimed_event(id).expect("release pending"));
+    db.claim_batch(10, 100, 300).expect("claim");
+    assert!(db.release_claimed_event(id).expect("release claimed"));
+    let row = db.get_event(id).expect("get").expect("row");
+    assert_eq!(row.status, EVENT_STATUS_PENDING);
+    assert_eq!(row.attempts, 0, "release is not an attempt");
+    assert_eq!(
+        row.available_at, 90,
+        "release leaves available_at unchanged"
+    );
+    assert_eq!(row.claimed_at, None);
+    assert_eq!(row.lease_until, None);
+    assert!(!db.release_claimed_event(id).expect("release again"));
+    // Immediately re-claimable.
+    let claimed = db.claim_batch(10, 100, 300).expect("reclaim");
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, id);
+}
+
+#[test]
+fn event_pause_flags_default_off_and_are_per_run() {
+    let (_dir, db) = open_test_db();
+    assert!(!db.is_global_paused().expect("global default"));
+    assert!(!db.is_run_paused("run-9").expect("run default"));
+    db.set_global_paused(true).expect("pause global");
+    assert!(db.is_global_paused().expect("global paused"));
+    assert_eq!(
+        db.get_daemon_state("global_paused")
+            .expect("raw global")
+            .as_deref(),
+        Some("1")
+    );
+    db.set_run_paused("run-9", true).expect("pause run-9");
+    assert!(db.is_run_paused("run-9").expect("run-9 paused"));
+    assert!(!db.is_run_paused("run-10").expect("run-10 untouched"));
+    assert_eq!(
+        db.get_daemon_state("run_paused:run-9")
+            .expect("raw run flag")
+            .as_deref(),
+        Some("1")
+    );
+    db.set_run_paused("run-9", false).expect("resume run-9");
+    assert!(!db.is_run_paused("run-9").expect("run-9 resumed"));
+    db.set_global_paused(false).expect("resume global");
+    assert!(!db.is_global_paused().expect("global resumed"));
+}
