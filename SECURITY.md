@@ -53,6 +53,47 @@ covers the default build.
    compare, then `--version` smoke check on the new binary
    with an allowlisted env.
 
+## Child-process environment allowlist
+
+Shell commands, background-job workers, workflow test commands and the
+self-update smoke probe run with a cleared environment plus an explicit
+allowlist (`src/sys/env.rs`):
+
+* `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TERM`, `TMPDIR`,
+  `TZ`, `PWD`, and any `LC_*` locale variable;
+* exact names and `PREFIX_*` patterns listed in
+  `EMBER_SHELL_ENV_ALLOW` (comma-separated).
+
+**Behaviour change (T00):** this replaces the former denylist (strip
+names containing `API_KEY`/`SECRET`/`TOKEN`/…). The denylist leaked any
+secret whose name did not match the pattern; the allowlist is
+deny-by-default, so `MY_WEIRD_KEY` and tomorrow's provider-key name cannot
+leak. The cost is that build-tool variables which are not listed —
+`CARGO_HOME`, `RUSTUP_HOME`, `NODE_ENV`, `NPM_CONFIG_*`, `GOPATH`,
+`JAVA_HOME`, `VIRTUAL_ENV`, `PYTHONPATH` — are unset for child processes
+even if the parent shell exported them. Extend the allowlist explicitly:
+
+```sh
+# Rust: cargo/rustup need their home dirs
+export CARGO_HOME="$HOME/.cargo"
+export RUSTUP_HOME="$HOME/.rustup"
+export EMBER_SHELL_ENV_ALLOW="CARGO_HOME,RUSTUP_HOME"
+
+# Node: pass NODE_ENV and every NPM_CONFIG_* variable
+export NODE_ENV=test
+export EMBER_SHELL_ENV_ALLOW="NODE_ENV,NPM_CONFIG_*"
+```
+
+Names are matched case-sensitively; `EMBER_SHELL_ENV_ALLOW` itself is not
+inherited unless listed. Because the child environment is the model's
+write target for `shell`, the allowlist is also the boundary for what a
+prompt-injected command can read: keep it minimal.
+
+Workflow test commands have an additional wall-clock guard
+(`EMBER_WORKFLOW_TEST_TIMEOUT_SECS`, default 1800s): on timeout the whole
+process group is terminated and failed evidence with exit code `-1` and a
+`timed out after Ns` log line is recorded.
+
 ## Mitigations by file
 
 | Threat | Mitigation | Where |
