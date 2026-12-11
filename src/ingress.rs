@@ -658,16 +658,13 @@ pub fn serve_with_limits(
     stop: Arc<AtomicBool>,
     limits: ServeLimits,
 ) {
-    use axum::extract::DefaultBodyLimit;
-    use tower::ServiceExt as _;
-    use tower_http::timeout::TimeoutLayer;
-
     let header_timeout = if limits.header_timeout.is_zero() {
         Duration::from_secs(DEFAULT_HEADER_TIMEOUT_SECS)
     } else {
         limits.header_timeout
     };
     let max_connections = limits.max_connections.max(1);
+    let app = build_ingress_app(store, config, limits.request_timeout);
 
     let _ = listener.set_nonblocking(true);
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -680,116 +677,175 @@ pub fn serve_with_limits(
             return;
         }
     };
-    let app = axum::Router::new()
+    runtime.block_on(run_ingress_loop(
+        listener,
+        app,
+        header_timeout,
+        max_connections,
+        stop,
+    ));
+}
+
+/// The axum router: fallback handler, body limit, per-request
+/// timeout layer, ledger state. Extracted verbatim from
+/// `serve_with_limits`.
+fn build_ingress_app(
+    store: Arc<CallbackStore>,
+    config: Arc<IngressConfig>,
+    request_timeout: Duration,
+) -> axum::Router<()> {
+    use axum::extract::DefaultBodyLimit;
+    use tower_http::timeout::TimeoutLayer;
+
+    axum::Router::new()
         .fallback(axum_handler)
         .layer(DefaultBodyLimit::max(MAX_BODY_LEN))
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
-            limits.request_timeout,
+            request_timeout,
         ))
-        .with_state(AppState { store, config });
-    runtime.block_on(async move {
-        let tokio_listener = match tokio::net::TcpListener::from_std(listener) {
-            Ok(l) => l,
+        .with_state(AppState { store, config })
+}
+
+/// Accept loop + graceful drain. Extracted verbatim from
+/// `serve_with_limits`.
+async fn run_ingress_loop(
+    listener: TcpListener,
+    app: axum::Router<()>,
+    header_timeout: Duration,
+    max_connections: usize,
+    stop: Arc<AtomicBool>,
+) {
+    let tokio_listener = match tokio::net::TcpListener::from_std(listener) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ember-ingress: cannot convert listener: {e}");
+            return;
+        }
+    };
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    // Shutdown signal: the watcher task drops its receiver when
+    // `stop` flips, which closes every `signal_tx.closed()` future
+    // (accept loop and per-connection tasks), as in axum::serve.
+    let (signal_tx, signal_rx) = tokio::sync::watch::channel(());
+    spawn_stop_watcher(stop, signal_rx);
+    // Completion signal: each connection task holds a clone of
+    // `close_rx`; the accept loop waits on `close_tx.closed()`
+    // once it stops accepting.
+    let (close_tx, close_rx) = tokio::sync::watch::channel(());
+    let mut last_rejection_log: Option<std::time::Instant> = None;
+
+    loop {
+        let accepted = tokio::select! {
+            conn = tokio_listener.accept() => conn,
+            _ = signal_tx.closed() => break,
+        };
+        let (socket, _remote_addr) = match accepted {
+            Ok(pair) => pair,
             Err(e) => {
-                eprintln!("ember-ingress: cannot convert listener: {e}");
-                return;
+                eprintln!("ember-ingress: accept error: {e}");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = signal_tx.closed() => break,
+                }
+                continue;
             }
         };
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections));
-        // Shutdown signal: the watcher task drops its receiver when
-        // `stop` flips, which closes every `signal_tx.closed()` future
-        // (accept loop and per-connection tasks), as in axum::serve.
-        let (signal_tx, signal_rx) = tokio::sync::watch::channel(());
-        let stop_watcher = Arc::clone(&stop);
-        tokio::spawn(async move {
-            while !stop_watcher.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            drop(signal_rx);
-        });
-        // Completion signal: each connection task holds a clone of
-        // `close_rx`; the accept loop waits on `close_tx.closed()`
-        // once it stops accepting.
-        let (close_tx, close_rx) = tokio::sync::watch::channel(());
-        let mut last_rejection_log: Option<std::time::Instant> = None;
+        // Connection cap: excess connections are closed at once,
+        // logged at most once per minute. The permit is held by
+        // the connection task for the connection's lifetime.
+        let permit = match try_acquire_permit(&semaphore, max_connections, &mut last_rejection_log)
+        {
+            Some(permit) => permit,
+            None => continue,
+        };
+        tokio::spawn(serve_one_connection(
+            socket,
+            app.clone(),
+            header_timeout,
+            permit,
+            signal_tx.clone(),
+            close_rx.clone(),
+        ));
+    }
 
-        loop {
-            let accepted = tokio::select! {
-                conn = tokio_listener.accept() => conn,
-                _ = signal_tx.closed() => break,
-            };
-            let (socket, _remote_addr) = match accepted {
-                Ok(pair) => pair,
-                Err(e) => {
-                    eprintln!("ember-ingress: accept error: {e}");
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                        _ = signal_tx.closed() => break,
-                    }
-                    continue;
-                }
-            };
-            // Connection cap: excess connections are closed at once,
-            // logged at most once per minute. The permit is held by
-            // the connection task for the connection's lifetime.
-            let permit = match semaphore.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    let now = std::time::Instant::now();
-                    if rejection_log_due(last_rejection_log, now) {
-                        eprintln!(
-                            "ember-ingress: connection cap {max_connections} reached; closing excess connection"
-                        );
-                        last_rejection_log = Some(now);
-                    }
-                    drop(socket);
-                    continue;
-                }
-            };
-            let hyper_service = hyper_util::service::TowerToHyperService::new(
-                app.clone().map_request(
-                    |req: axum::http::Request<hyper::body::Incoming>| {
-                        req.map(axum::body::Body::new)
-                    },
-                ),
-            );
-            let signal_tx_conn = signal_tx.clone();
-            let close_rx_conn = close_rx.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let mut builder =
-                    hyper_util::server::conn::auto::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    );
-                builder
-                    .http1()
-                    .timer(hyper_util::rt::TokioTimer::new())
-                    .header_read_timeout(header_timeout);
-                let builder = builder.http1_only();
-                let io = hyper_util::rt::TokioIo::new(socket);
-                let mut conn =
-                    std::pin::pin!(builder.serve_connection_with_upgrades(io, hyper_service));
-                tokio::select! {
-                    result = conn.as_mut() => {
-                        // Connection errors (incl. header timeouts) are
-                        // client faults; axum::serve likewise only
-                        // traces them. Nothing to do but move on.
-                        let _ = result;
-                    }
-                    _ = signal_tx_conn.closed() => {
-                        conn.as_mut().graceful_shutdown();
-                        let _ = conn.await;
-                    }
-                }
-                drop(close_rx_conn);
-            });
+    drop(close_rx);
+    drop(tokio_listener);
+    close_tx.closed().await;
+}
+
+/// Poll `stop` and drop the shutdown receiver when it flips.
+/// Extracted verbatim from `serve_with_limits`.
+fn spawn_stop_watcher(stop: Arc<AtomicBool>, signal_rx: tokio::sync::watch::Receiver<()>) {
+    tokio::spawn(async move {
+        while !stop.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-
-        drop(close_rx);
-        drop(tokio_listener);
-        close_tx.closed().await;
+        drop(signal_rx);
     });
+}
+
+/// Acquire one connection permit, logging (throttled) when the cap
+/// is reached. Extracted verbatim from `serve_with_limits`.
+fn try_acquire_permit(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    max_connections: usize,
+    last_rejection_log: &mut Option<std::time::Instant>,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    match semaphore.clone().try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            let now = std::time::Instant::now();
+            if rejection_log_due(*last_rejection_log, now) {
+                eprintln!(
+                    "ember-ingress: connection cap {max_connections} reached; closing excess connection"
+                );
+                *last_rejection_log = Some(now);
+            }
+            None
+        }
+    }
+}
+
+/// Serve one accepted connection through hyper with the header-read
+/// timeout, holding its semaphore permit until the connection ends.
+/// Extracted verbatim from `serve_with_limits`.
+async fn serve_one_connection(
+    socket: tokio::net::TcpStream,
+    app: axum::Router<()>,
+    header_timeout: Duration,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    signal_tx: tokio::sync::watch::Sender<()>,
+    close_rx: tokio::sync::watch::Receiver<()>,
+) {
+    use tower::ServiceExt as _;
+
+    let _permit = permit;
+    let hyper_service = hyper_util::service::TowerToHyperService::new(app.clone().map_request(
+        |req: axum::http::Request<hyper::body::Incoming>| req.map(axum::body::Body::new),
+    ));
+    let mut builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder
+        .http1()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(header_timeout);
+    let builder = builder.http1_only();
+    let io = hyper_util::rt::TokioIo::new(socket);
+    let mut conn = std::pin::pin!(builder.serve_connection_with_upgrades(io, hyper_service));
+    tokio::select! {
+        result = conn.as_mut() => {
+            // Connection errors (incl. header timeouts) are
+            // client faults; axum::serve likewise only
+            // traces them. Nothing to do but move on.
+            let _ = result;
+        }
+        _ = signal_tx.closed() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
+    drop(close_rx);
 }
 
 #[cfg(test)]
