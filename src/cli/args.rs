@@ -69,80 +69,68 @@ pub(crate) fn print_help() {
     println!("  (rounds/tokens 0 = unlimited; defaults: timeout 900s, depth 1, concurrent 4)");
 }
 
-pub(crate) fn parse_cli(args: &[String]) -> Result<Cli, String> {
-    // Flags may appear before or after `--once "<prompt>"`: known flags are
-    // extracted wherever they occur and every remaining bare token joins
-    // the prompt. (Previously `--once` swallowed all trailing flags as
-    // prompt text.)
-    let mut cli = Cli {
-        models_limit: 50,
-        ..Default::default()
-    };
-    let mut prompt_words: Vec<String> = Vec::new();
-    let mut want_once = false;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].clone();
-        match a.as_str() {
-            "-h" | "--help" | "help" => cli.help = true,
-            "--once" => want_once = true,
-            "--resume" => cli.resume = true,
-            "--doctor" => cli.doctor = true,
-            "--models" => cli.list_models = true,
-            "--fake" => cli.fake = true,
-            "--update" => cli.update = true,
-            "--check" => cli.update_check = true,
-            "--force" => cli.update_force = true,
-            "--version" => cli.version = true,
-            "--limit" => {
-                i += 1;
-                cli.models_limit = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(50);
-            }
-            "--workspace" => {
-                i += 1;
-                cli.workspace = args.get(i).map(PathBuf::from);
-            }
-            "--provider" => {
-                i += 1;
-                cli.provider = args.get(i).cloned();
-            }
-            "--model" => {
-                i += 1;
-                cli.model = args.get(i).cloned();
-            }
-            "--permission-mode" => {
-                i += 1;
-                cli.permission_mode = args.get(i).cloned();
-            }
-            other if other.starts_with("--limit=") => {
-                cli.models_limit = other.trim_start_matches("--limit=").parse().unwrap_or(50);
-            }
-            other if other.starts_with("--workspace=") => {
-                cli.workspace = Some(PathBuf::from(other.trim_start_matches("--workspace=")));
-            }
-            other if other.starts_with("--provider=") => {
-                cli.provider = Some(other.trim_start_matches("--provider=").to_string());
-            }
-            other if other.starts_with("--model=") => {
-                cli.model = Some(other.trim_start_matches("--model=").to_string());
-            }
-            other if other.starts_with("--permission-mode=") => {
-                cli.permission_mode =
-                    Some(other.trim_start_matches("--permission-mode=").to_string());
-            }
-            other if other.starts_with("--") => return Err(format!("unknown argument: {other}")),
-            other => {
-                // `update` subcommand: only as the first bare token and not
-                // after `--once` (so `--once update the code` stays a prompt).
-                if other == "update" && !cli.update && !want_once && prompt_words.is_empty() {
-                    cli.update = true;
-                } else {
-                    prompt_words.push(other.to_string());
-                }
-            }
+enum FlagStep {
+    ConsumedOne,
+    ConsumedTwo,
+    UnknownFlag(String),
+    Bare(String),
+}
+
+fn step_cli_flag(args: &[String], i: usize, cli: &mut Cli, want_once: &mut bool) -> FlagStep {
+    let a = args[i].as_str();
+    match a {
+        "-h" | "--help" | "help" => cli.help = true,
+        "--once" => *want_once = true,
+        "--resume" => cli.resume = true,
+        "--doctor" => cli.doctor = true,
+        "--models" => cli.list_models = true,
+        "--fake" => cli.fake = true,
+        "--update" => cli.update = true,
+        "--check" => cli.update_check = true,
+        "--force" => cli.update_force = true,
+        "--version" => cli.version = true,
+        "--limit" => {
+            cli.models_limit = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(50);
+            return FlagStep::ConsumedTwo;
         }
-        i += 1;
+        "--workspace" => {
+            cli.workspace = args.get(i + 1).map(PathBuf::from);
+            return FlagStep::ConsumedTwo;
+        }
+        "--provider" => {
+            cli.provider = args.get(i + 1).cloned();
+            return FlagStep::ConsumedTwo;
+        }
+        "--model" => {
+            cli.model = args.get(i + 1).cloned();
+            return FlagStep::ConsumedTwo;
+        }
+        "--permission-mode" => {
+            cli.permission_mode = args.get(i + 1).cloned();
+            return FlagStep::ConsumedTwo;
+        }
+        other if other.starts_with("--limit=") => {
+            cli.models_limit = other.trim_start_matches("--limit=").parse().unwrap_or(50);
+        }
+        other if other.starts_with("--workspace=") => {
+            cli.workspace = Some(PathBuf::from(other.trim_start_matches("--workspace=")));
+        }
+        other if other.starts_with("--provider=") => {
+            cli.provider = Some(other.trim_start_matches("--provider=").to_string());
+        }
+        other if other.starts_with("--model=") => {
+            cli.model = Some(other.trim_start_matches("--model=").to_string());
+        }
+        other if other.starts_with("--permission-mode=") => {
+            cli.permission_mode = Some(other.trim_start_matches("--permission-mode=").to_string());
+        }
+        other if other.starts_with("--") => return FlagStep::UnknownFlag(other.to_string()),
+        other => return FlagStep::Bare(other.to_string()),
     }
+    FlagStep::ConsumedOne
+}
+
+fn finalize_cli(mut cli: Cli, want_once: bool, prompt_words: Vec<String>) -> Result<Cli, String> {
     if (cli.update_check || cli.update_force) && !cli.update {
         return Err("--check/--force are only valid with the `update` subcommand".into());
     }
@@ -167,6 +155,38 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Cli, String> {
         ));
     }
     Ok(cli)
+}
+
+pub(crate) fn parse_cli(args: &[String]) -> Result<Cli, String> {
+    // Flags may appear before or after `--once "<prompt>"`: known flags are
+    // extracted wherever they occur and every remaining bare token joins
+    // the prompt. (Previously `--once` swallowed all trailing flags as
+    // prompt text.)
+    let mut cli = Cli {
+        models_limit: 50,
+        ..Default::default()
+    };
+    let mut prompt_words: Vec<String> = Vec::new();
+    let mut want_once = false;
+    let mut i = 0;
+    while i < args.len() {
+        match step_cli_flag(args, i, &mut cli, &mut want_once) {
+            FlagStep::ConsumedOne => i += 1,
+            FlagStep::ConsumedTwo => i += 2,
+            FlagStep::UnknownFlag(other) => return Err(format!("unknown argument: {other}")),
+            FlagStep::Bare(other) => {
+                // `update` subcommand: only as the first bare token and not
+                // after `--once` (so `--once update the code` stays a prompt).
+                if other == "update" && !cli.update && !want_once && prompt_words.is_empty() {
+                    cli.update = true;
+                } else {
+                    prompt_words.push(other);
+                }
+                i += 1;
+            }
+        }
+    }
+    finalize_cli(cli, want_once, prompt_words)
 }
 
 pub(crate) fn workflow_flag(args: &[String], name: &str) -> Option<String> {

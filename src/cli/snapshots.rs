@@ -1,17 +1,9 @@
 use ember::agent::Session;
 use std::sync::{Arc, Mutex};
 
-/// Build the host-supplied overlay snapshots (context/usage/sessions/
-/// memory/tools/skills) from the live session. Called at startup and
-/// after every turn so overlays always show measured, current data.
-pub(crate) async fn refresh_tui_snapshots(session: &Session, app: &Arc<Mutex<ember::tui::App>>) {
-    use ember::tui::{MemoryItem, SessionItem};
-    let snapshot = session.context_breakdown().await;
-    // Usage lines from persisted provider-reported rows (exact; NULL
-    // cost shown as `—` here only, per P4 S5 — this is a report).
+fn collect_usage_lines(session: &Session, thread_id: &str) -> Vec<String> {
     let mut usage_lines: Vec<String> = Vec::new();
-    let thread_id = session.thread_id();
-    if let Ok(t) = session.db.usage_for_thread(&thread_id) {
+    if let Ok(t) = session.db.usage_for_thread(thread_id) {
         usage_lines.push(format!(
             "this thread: {} calls · in {} tok · out {} tok · cache-read {} · reasoning {} · cost {}",
             t.api_calls,
@@ -49,35 +41,10 @@ pub(crate) async fn refresh_tui_snapshots(session: &Session, app: &Arc<Mutex<emb
             ));
         }
     }
-    // Sessions: root threads, most recently active first.
-    let mut sessions: Vec<SessionItem> = Vec::new();
-    if let Ok(rows) = session.db.list_root_threads() {
-        for r in rows {
-            let snippet = snippet_from_message_json(&r.first_message_json);
-            sessions.push(SessionItem {
-                is_current: r.thread_id == thread_id,
-                id: r.thread_id,
-                title: snippet,
-                updated_label: format!("{} msgs", r.msg_count),
-                msg_count: r.msg_count as usize,
-            });
-        }
-    }
-    // Memory: live recalled rows for this thread (the resolve set).
-    let now = ember::store::now_unix();
-    let memory_items: Vec<MemoryItem> = session
-        .db
-        .recall_memory(&thread_id)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|row| MemoryItem {
-            id: row.id,
-            key: row.key,
-            value: row.value,
-            age_label: age_label(now - row.created_at),
-        })
-        .collect();
-    // Tools + skills lines for the /tools, /skills overlays.
+    usage_lines
+}
+
+fn collect_tools_lines() -> Vec<String> {
     let mut tools_lines: Vec<String> = Vec::new();
     for name in ember::tools::TOOL_NAMES {
         let perm = match *name {
@@ -96,6 +63,48 @@ pub(crate) async fn refresh_tui_snapshots(session: &Session, app: &Arc<Mutex<emb
     ] {
         tools_lines.push(format!("{name}  ·  upstream built-in · auto"));
     }
+    tools_lines
+}
+
+/// Build the host-supplied overlay snapshots (context/usage/sessions/
+/// memory/tools/skills) from the live session. Called at startup and
+/// after every turn so overlays always show measured, current data.
+pub(crate) async fn refresh_tui_snapshots(session: &Session, app: &Arc<Mutex<ember::tui::App>>) {
+    use ember::tui::{MemoryItem, SessionItem};
+    let snapshot = session.context_breakdown().await;
+    // Usage lines from persisted provider-reported rows (exact; NULL
+    // cost shown as `—` here only, per P4 S5 — this is a report).
+    let thread_id = session.thread_id();
+    let usage_lines = collect_usage_lines(session, &thread_id);
+    // Sessions: root threads, most recently active first.
+    let sessions: Vec<SessionItem> = session
+        .db
+        .list_root_threads()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| SessionItem {
+            is_current: r.thread_id == thread_id,
+            id: r.thread_id,
+            title: snippet_from_message_json(&r.first_message_json),
+            updated_label: format!("{} msgs", r.msg_count),
+            msg_count: r.msg_count as usize,
+        })
+        .collect();
+    // Memory: live recalled rows for this thread (the resolve set).
+    let now = ember::store::now_unix();
+    let memory_items: Vec<MemoryItem> = session
+        .db
+        .recall_memory(&thread_id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| MemoryItem {
+            id: row.id,
+            key: row.key,
+            value: row.value,
+            age_label: age_label(now - row.created_at),
+        })
+        .collect();
+    let tools_lines = collect_tools_lines();
     let _ = session.refresh_skill_registry();
     let skills_lines: Vec<String> = session
         .db

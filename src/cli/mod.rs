@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use args::Cli;
 use doctor::run_doctor;
 use models::run_list_models;
-use once::print_stats;
+use once::{run_once, run_resume};
 use repl::run_repl;
 use tui_host::{run_tui, tui_tty_available};
 
@@ -141,39 +141,10 @@ pub(crate) async fn run_async(cli: Cli) -> i32 {
         }
     };
 
-    let code = if let Some(prompt) = cli.once.clone() {
-        // Resume first (continuation output precedes the new prompt's reply).
-        if let Ok(Some(stats)) = session.resume_pending_jobs().await {
-            print_stats("resumed", &stats);
-        }
-        match session.send_and_drive(&prompt).await {
-            Ok(stats) => {
-                print_stats("turn", &stats);
-                0
-            }
-            Err(e) => {
-                eprintln!("turn failed: {e}");
-                1
-            }
-        }
+    let code = if let Some(prompt) = cli.once.as_deref() {
+        run_once(&mut session, prompt).await
     } else if cli.resume {
-        match session.resume_pending_jobs().await {
-            Ok(Some(stats)) => {
-                print_stats("resumed", &stats);
-                0
-            }
-            Ok(None) => {
-                println!(
-                    "Nothing to resume: no pending jobs for thread {}.",
-                    session.thread_id()
-                );
-                0
-            }
-            Err(e) => {
-                eprintln!("resume failed: {e}");
-                1
-            }
-        }
+        run_resume(&mut session).await
     } else if !tui_tty_available() {
         // Non-TTY stdin/stdout: legacy rustyline REPL, bytes unchanged
         // (T7 parity). The transitional escape-hatch flag was removed
