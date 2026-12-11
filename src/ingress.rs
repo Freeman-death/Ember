@@ -575,3 +575,74 @@ pub fn serve_with_request_timeout(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    fn pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = std::net::TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    #[test]
+    fn read_request_parses_content_length_body() {
+        let (mut client, mut server) = pair();
+        client
+            .write_all(b"POST /v1/callbacks HTTP/1.1\r\nhost: x\r\nContent-Length: 5\r\nx-custom: AbC\r\n\r\nhello")
+            .expect("write");
+        let req = read_request(&mut server).expect("parsed");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/v1/callbacks");
+        assert_eq!(req.body, "hello");
+        assert_eq!(req.header("X-CUSTOM"), Some("AbC"));
+        assert_eq!(req.header("content-length"), Some("5"));
+    }
+
+    #[test]
+    fn read_request_oversized_content_length_is_capped() {
+        let (mut client, mut server) = pair();
+        client
+            .write_all(
+                b"POST /v1/callbacks HTTP/1.1\r\nhost: x\r\ncontent-length: 70000\r\n\r\nshort",
+            )
+            .expect("write");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown");
+        let req = read_request(&mut server).expect("parsed");
+        assert_eq!(req.body, "short");
+    }
+
+    #[test]
+    fn read_request_garbage_is_none() {
+        let (mut client, mut server) = pair();
+        client.write_all(b"garbage\r\n\r\n").expect("write");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown");
+        assert!(read_request(&mut server).is_none());
+    }
+
+    #[test]
+    fn read_request_oversized_headers_rejected() {
+        let (mut client, mut server) = pair();
+        let writer = std::thread::spawn(move || {
+            let _ = client.write_all(&vec![b'a'; 200_000]);
+        });
+        assert!(read_request(&mut server).is_none());
+        let _ = writer.join();
+    }
+
+    #[test]
+    fn read_request_eof_is_none() {
+        let (client, mut server) = pair();
+        drop(client);
+        assert!(read_request(&mut server).is_none());
+    }
+}
