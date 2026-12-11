@@ -17,8 +17,26 @@
 > changes extend `src/migrate.rs` / `src/migrations/` (new
 > numbered migration; conditional `ADD COLUMN` is allowlisted
 > only to version 3, see `src/migrations/README.md`).
-> Slices 2–7 (event store, dispatcher, daemon process, control
-> socket/CLI, TUI client mode, ingress merge) are **not started**.
+> **Slice 2 (event store) DONE.** Migration
+> `0004_daemon_event_queue.sql` adds `events` (incl. `claimed_at`
+> per D4, alongside `lease_until`; `run_id` with no FK — `runs` is
+> T03) and `daemon_state`, with `idx_events_ready` /
+> `idx_events_run`; all timestamps are unix epoch seconds, matching
+> `store::now_unix`. The store API lives in `src/store/events.rs`
+> (re-exported from `src/store/mod.rs`), on the same `Db`/WAL/typed
+> errors as the job ledger: `enqueue_event` (`Inserted`/`Duplicate`
+> on `dedup_key UNIQUE`), one-transaction `claim_batch`
+> (`UPDATE … RETURNING`, due `pending` only, stamps
+> `claimed_at`/`lease_until`), `complete_event`, `retry_event`
+> (dead at `max_attempts`), `fail_event`, `reclaim_expired_leases`,
+> plus the pure backoff/setting helpers
+> (`min(2^attempt × 5s, 10min)`, `EMBER_EVENT_LEASE_SECS` default
+> 300, `EMBER_EVENT_MAX_ATTEMPTS` default 5). Status transitions are
+> documented on the module; covered by the `store::tests` event
+> tests and the 0004 cases in the `migrate` tests (fresh shape,
+> pre-0004 DB migrated in place).
+> Slices 3–7 (dispatcher, daemon process, control socket/CLI, TUI
+> client mode, ingress merge) are **not started**.
 
 ## Summary
 
@@ -88,7 +106,7 @@ Workflow semantics (T02/T03), channels (T12), multi-host clustering.
 
 ## Technical requirements
 
-### Schema (migration 0002)
+### Schema (migration 0002 on the card; shipped as 0004 — see Status)
 
 ```sql
 CREATE TABLE events (
@@ -101,6 +119,7 @@ CREATE TABLE events (
   attempts      INTEGER NOT NULL DEFAULT 0,
   max_attempts  INTEGER NOT NULL DEFAULT 5,
   available_at  INTEGER NOT NULL,     -- for backoff / scheduled events
+  claimed_at    INTEGER,              -- set with lease_until on claim (D4)
   lease_until   INTEGER,
   last_error    TEXT,
   created_at    INTEGER NOT NULL,
@@ -158,8 +177,10 @@ check (`flock` on `<data-dir>/ember.lock`), structured logs to
    0001 = existing DDL (plus 0002 rebuild and 0003 legacy columns);
    tests: fresh DB, existing P0–P4 DB, re-run idempotence, checksum mismatch
    refuses to start. Do not rebuild this; extend it (see Status above).
-2. **Event store.** `src/events.rs`: enqueue (dedup), claim batch (one
-   transaction, `UPDATE … RETURNING`), complete, retry with backoff,
+2. **Event store — ✅ DONE (slice 2).** `src/store/events.rs`
+   (not a parallel `src/events.rs`: same `Db` as the job ledger):
+   enqueue (dedup), claim batch (one transaction,
+   `UPDATE … RETURNING`), complete, retry with backoff,
    dead-letter, reclaim expired leases.
 3. **Dispatcher loop.** Bounded concurrency; skips events whose run is paused
    or when `global_paused`; handler registry by `kind`.

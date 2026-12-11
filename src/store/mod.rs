@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod errors;
+pub mod events;
 pub mod jobs;
 pub mod memory;
 pub mod messages;
@@ -30,6 +31,13 @@ pub mod workflow;
 mod tests;
 
 pub use errors::SqliteStoreError;
+pub use events::{
+    configured_event_lease_secs, configured_event_max_attempts, event_lease_secs_setting,
+    event_max_attempts_setting, event_retry_available_at, event_retry_backoff_secs, EnqueueResult,
+    EventRecord, NewEvent, DEFAULT_EVENT_LEASE_SECS, DEFAULT_EVENT_MAX_ATTEMPTS,
+    EVENT_BACKOFF_BASE_SECS, EVENT_BACKOFF_MAX_SECS, EVENT_STATUS_CLAIMED, EVENT_STATUS_DEAD,
+    EVENT_STATUS_DONE, EVENT_STATUS_FAILED, EVENT_STATUS_PENDING,
+};
 pub use messages::{SqliteConversationStore, SqliteStateStore};
 
 pub fn now_unix() -> i64 {
