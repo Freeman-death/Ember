@@ -166,9 +166,11 @@ pub(crate) fn run_workflow_cli(args: &[String]) -> i32 {
         &db_path,
         &ember::security::SecurityConfig::resolve(),
     ) {
+        // Sanitized boundary (T00b B4): the raw separation error embeds
+        // configured absolute paths; print only the static code/next
+        // guidance, matching the Db::open failure text below.
         eprintln!(
-            "workflow: {} code={} next: {}",
-            e,
+            "workflow: cannot open db: mode separation violated code={} next: {}",
             e.code(),
             e.next_action()
         );
