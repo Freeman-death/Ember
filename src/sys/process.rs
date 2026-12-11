@@ -270,6 +270,70 @@ pub fn output_with_timeout(
     }
 }
 
+/// Advisory exclusive lock held on an open file for this guard's
+/// lifetime (`flock(2)` with `LOCK_EX | LOCK_NB`, T01 slice 4).
+///
+/// Flock — not the existence of a lock file — is what decides
+/// liveness (T01 D1): the kernel drops the lock when the last
+/// descriptor closes, including on `SIGKILL`, so a stale
+/// `<data-dir>/ember.lock` file left behind by a crashed daemon never
+/// blocks a restart.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct FileLock {
+    /// The locked descriptor; dropping it releases the lock.
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl FileLock {
+    /// Open (create if missing) `path` and try to take the exclusive
+    /// lock without blocking. `Ok(None)` means another process holds
+    /// it; `Err` means the file could not be opened or a real
+    /// `flock` error occurred.
+    pub fn try_acquire(path: &std::path::Path) -> std::io::Result<Option<FileLock>> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        // SAFETY: `flock` only acts on the valid fd owned by `file`
+        // for this call; it dereferences no pointers and takes no
+        // borrowed memory. `file` stays alive (moved into the guard
+        // below) so the fd cannot be closed and reused while the
+        // lock is held.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(FileLock { _file: file }));
+        }
+        let err = std::io::Error::last_os_error();
+        // EWOULDBLOCK/EAGAIN is the documented "held elsewhere" answer;
+        // anything else (EBADF, EINTR, …) is a real error the caller
+        // must not mistake for "another instance is running".
+        match err.raw_os_error() {
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(None),
+            _ => Err(err),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub struct FileLock;
+
+#[cfg(not(unix))]
+impl FileLock {
+    /// No portable equivalent without a platform crate; the daemon
+    /// refuses to start rather than pretend it holds a lock.
+    pub fn try_acquire(_path: &std::path::Path) -> std::io::Result<Option<FileLock>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "single-instance flock is only implemented on unix",
+        ))
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -406,5 +470,45 @@ mod tests {
             );
         }
         assert_eq!(keep_alive.len(), 20);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod file_lock_tests {
+    use super::FileLock;
+
+    /// A second descriptor is refused while the first guard lives,
+    /// and dropping the guard releases the lock even though the
+    /// lock *file* still exists (T01 D1: flock, not file presence).
+    #[test]
+    fn flock_excludes_second_open_and_releases_on_drop() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let path = td.path().join("ember.lock");
+        let first = FileLock::try_acquire(&path)
+            .expect("first acquire")
+            .expect("first acquire must lock");
+        assert!(
+            FileLock::try_acquire(&path)
+                .expect("second acquire")
+                .is_none(),
+            "a second open must be refused while the lock is held"
+        );
+        drop(first);
+        assert!(
+            FileLock::try_acquire(&path)
+                .expect("third acquire")
+                .is_some(),
+            "a persistent lock file must not block after the guard is dropped"
+        );
+    }
+
+    #[test]
+    fn flock_reports_real_errors_not_contention() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let missing_parent = td.path().join("no-such-dir").join("ember.lock");
+        assert!(
+            FileLock::try_acquire(&missing_parent).is_err(),
+            "an unopenable path is an error, never 'another instance is running'"
+        );
     }
 }

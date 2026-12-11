@@ -53,6 +53,11 @@ fn main() {
         eprintln!("ember: security mode is not compiled in (build with --features security)");
         std::process::exit(2);
     }
+    // T01 slice 4: `ember daemon` owns its own runtimes (D2) and must not
+    // go through the CLI agent-runtime startup below.
+    if args.get(1).map(|s| s.as_str()) == Some("daemon") {
+        std::process::exit(cli::daemon_cmd::run_daemon_cli(&args[2..]));
+    }
     // P2 workflow mode: must not start the agent runtime.
     if args.get(1).map(|s| s.as_str()) == Some("workflow") {
         std::process::exit(cli::workflow_cmd::run_workflow_cli(&args[2..]));
