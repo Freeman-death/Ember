@@ -3,7 +3,11 @@
 //! usage reporting). This is Ember's provider seam — a future provider
 //! implements the same trait and registers alongside this one.
 
+use super::stream::accumulator::ToolAccumulator;
+use super::stream::assembly::{classify_status, truncate};
 use super::{ProviderUsageExtra, UsageExtraSink};
+
+pub use super::stream::accumulator::{parse_usage_chunk, ParsedUsage};
 use async_trait::async_trait;
 use infinity_provider_protocol::message::{AssistantContent, Message, UserContent};
 use infinity_provider_protocol::{
@@ -114,14 +118,6 @@ impl OpenRouterProvider {
     }
 }
 
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(n).collect::<String>())
-    }
-}
-
 /// Parse OpenRouter `/models` JSON into Infinity `ModelEntry`s, keeping only
 /// tool-capable models (Ember is a coding agent; non-tool models are noise
 /// in the picker). Falls back to all models if the filter yields nothing.
@@ -175,64 +171,6 @@ pub fn parse_catalog(value: &serde_json::Value) -> Vec<ModelEntry> {
         all
     } else {
         tool_capable
-    }
-}
-
-/// Provider-reported usage parsed from one streamed chunk's `usage` object.
-/// Every field is `Option`: a field the provider did not report stays
-/// `None` (stored as SQL NULL downstream) — never estimated. Returns
-/// `None` when the chunk carries no (non-null) `usage` object.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ParsedUsage {
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub total_tokens: Option<u64>,
-    pub cache_read_tokens: Option<u64>,
-    pub cache_write_tokens: Option<u64>,
-    pub reasoning_tokens: Option<u64>,
-    pub cost: Option<f64>,
-}
-
-pub fn parse_usage_chunk(value: &serde_json::Value) -> Option<ParsedUsage> {
-    let u = value.get("usage")?;
-    if u.is_null() {
-        return None;
-    }
-    let num = |v: &serde_json::Value| v.as_u64();
-    let details = u.get("prompt_tokens_details");
-    let cache_write = details
-        .and_then(|d| d.get("cache_write_tokens"))
-        .or_else(|| details.and_then(|d| d.get("cache_creation_tokens")));
-    Some(ParsedUsage {
-        input_tokens: u.get("prompt_tokens").and_then(num),
-        output_tokens: u.get("completion_tokens").and_then(num),
-        total_tokens: u.get("total_tokens").and_then(num),
-        cache_read_tokens: details.and_then(|d| d.get("cached_tokens")).and_then(num),
-        cache_write_tokens: cache_write.and_then(num),
-        reasoning_tokens: u
-            .get("completion_tokens_details")
-            .and_then(|d| d.get("reasoning_tokens"))
-            .and_then(num),
-        cost: u
-            .get("cost")
-            .or_else(|| u.get("total_cost"))
-            .and_then(|v| v.as_f64()),
-    })
-}
-
-fn classify_status(status: reqwest::StatusCode, body: &str) -> CompletionError {
-    let msg = format!("OpenRouter HTTP {status}: {}", truncate(body, 400));
-    let lower = body.to_lowercase();
-    if status.as_u16() == 429 {
-        CompletionError::provider(ErrorClass::Throttled, msg)
-    } else if status.as_u16() >= 500 {
-        CompletionError::provider(ErrorClass::Transient, msg)
-    } else if status.as_u16() == 400
-        && (lower.contains("context") || lower.contains("too long") || lower.contains("max tokens"))
-    {
-        CompletionError::provider(ErrorClass::ContextOverflow, msg)
-    } else {
-        CompletionError::provider(ErrorClass::Fatal, msg)
     }
 }
 
@@ -362,13 +300,6 @@ pub fn request_to_openai_body(model_id: &str, request: &CompletionRequest) -> se
         }
     }
     body
-}
-
-#[derive(Default)]
-struct ToolAccumulator {
-    id: String,
-    name: String,
-    arguments: String,
 }
 
 #[async_trait]
