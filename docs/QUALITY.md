@@ -8,16 +8,16 @@ measured, not estimated: coverage / cargo-deny / cargo-audit say
 
 ## Summary
 
-| Metric | Before (ff571e3) | After (T00 in progress) |
+| Metric | Before (ff571e3) | After (T00b B5) |
 |---|---|---|
-| Files > 800 lines (src/) | 12 | 8 (main.rs, agent.rs, tui/render.rs, tui/app.rs, provider/mod.rs, update.rs + 2 frozen-feature files security.rs/security_service.rs) — Q5 splits done for store/, workflow/, tools/local, provider/openrouter, update tests; rest deferred (see Deferred) |
-| Functions > 80 lines (brace scan, advisory) | see before block | 36 remain (see after block) — extraction into named helpers deferred with Q5 file splits |
-| unwrap/expect/panic! outside tests | 25 | 0 |
+| Files > 800 lines (src/) | 12 | 3 production files (lines before the first `#[cfg(test)]`): `security.rs` 1459 + `security_service.rs` 1283 (both frozen-feature) and `workflow/mod.rs` 888 (non-frozen residual — see B5 block); raw `wc -l` also lists test-heavy `ingress.rs` 1548 / `tools/local.rs` 921 (tests included) |
+| Functions > 80 lines (brace scan, advisory) | see before block | 12 remain: 4 frozen-feature + 8 non-frozen, each listed with a one-line reason in the B5 block (`scripts/quality.sh` brace scan) |
+| unwrap/expect/panic! outside tests | 25 | 0 (deny lints in lib/main/bin crates) |
 | unsafe sites | see before block (9 real + 2 string/comment mentions) | only `src/sys/process.rs` (4 blocks, each `// SAFETY:` + tested) + 1 string literal |
-| cargo clippy -D warnings | PASS | PASS (Q2 deny lints; selective pedantic deny redundant_clone/inefficient_to_string/semicolon_if_nothing_returned; `needless_pass_by_value` deferred) |
-| cargo deny / audit | not measured (not installed) | PASS / PASS (exit 0 both; installed locally for this run) |
-| coverage | not measured (cargo-llvm-cov not installed) | overall 73.1% lines (default features; binary/TTY files drag: main.rs 34.9%, picker/bin 0% — subprocess coverage not instrumented). Targets: store 87.7%, workflow 89.3%, approver 87.5%, migrate 98.4% ✓; ingress 83.0%, tools/local 83.0% (85% target missed by ~2pts: fault-injection branches / shell-candidate fallback — see Deferred) |
-| Tests listed | 260 | 206 default features / 289 with `--features security` (p5/p6/p7 are feature-gated; available pool grew) |
+| cargo clippy -D warnings | PASS | PASS (`cargo clippy --all-targets --locked` and `--all-features`, both `-D warnings` clean); selective pedantic deny now includes `clippy::needless_pass_by_value` (enabled in lib/main/bin crates, 0 sites allowed exceptions — see B5 block) |
+| cargo deny / audit | not measured (not installed) | PASS / PASS (`cargo deny check` exit 0; `cargo audit` exit 0 with 5 allowed warnings) |
+| coverage | not measured (cargo-llvm-cov not installed) | overall 75.97% lines merged (12,641 lines; default features). ingress 86.18% → **95.74%**, tools/local 86.39% → **95.50%** (85% targets met at `d1dedcb` already; B5 fault-injection tests widened the margin; T00 was 83.0%/83.0%). Binary crate measured by merged subprocess profiles: main.rs 91.30%, cli/ aggregate 39.88% (9 files; tui_host/models/snapshots ≈0% — TTY/live-provider paths, see B5 block), main+cli 41.84%, bin/ember-ingress 37.89% |
+| Tests listed | 260 | 256 default features / 339 with `--all-features` (231/314 before B5; +25 B5 fault-injection tests) |
 
 ## Before — ff571e3 baseline (`scripts/quality.sh` output)
 
@@ -322,3 +322,155 @@ tests listed: 206
   instrumentation (`LLVM_PROFILE_FILE` merge) to measure honestly.
 * `read_request` hand parser removal (retained for frozen
   `security_service`; goes with unfreezing or deleting that mode).
+
+## After — T00b B5 (`t00b-b1-q5-splits`; lint + coverage, measured this session)
+
+Commits: lint enablement/fixes, then fault-injection coverage tests
+(test counts 231 → 256 default features; 314 → 339 `--all-features`).
+
+### `clippy::needless_pass_by_value` — enabled, 0 allowed exceptions
+
+Enabled `deny` in `src/lib.rs`, `src/main.rs`,
+`src/bin/ember-ingress.rs`, `src/bin/ember-security-service.rs`.
+21 flagged argument sites fixed (15 under default features, +5 in
+`security_service.rs` under `--features security`, +1 in
+`tests/p6_catalog_skills.rs`); **0 sites kept with `#[allow]`**:
+
+* Borrowed: `TurnStats::merge(&TurnStats)`,
+  `prompt_on_tty_with_text(&str)`, `continuation_chunks(&str)`,
+  `finalize_cli(&[String])`, `HttpResponse::json(&Value)`,
+  `json_response(&Value)`, `put_line(&Line)` (32 callsites),
+  `local_tools`/`worker_tools`/`all_tools` (`&Arc<…>`/`&Db`;
+  `all_tools`' workspace/db also borrowed — they would have been
+  flagged after the cascade), `serve_security(&TcpListener, &Arc<_>, …)`.
+* Marked `Copy` (clippy's own suggestion; all fields are scalars or
+  borrows, so nothing is cloned): `ExecuteParams`, `ApprovalBoxLayout`.
+
+`cargo clippy --all-targets --locked -- -D warnings` and the
+`--all-features` variant are both clean; `cargo fmt --check` clean.
+
+### Coverage (cargo-llvm-cov 0.9.4, default features)
+
+Before = at `d1dedcb` (start of B5), after = B5 tests, both measured
+with `cargo llvm-cov --locked --summary-only`:
+
+| File | Before (`d1dedcb`) | After (B5) |
+|---|---|---|
+| `ingress.rs` lines | 86.18% (709 lines) | **95.74%** (1034) |
+| `tools/local.rs` lines | 86.39% (485 lines) | **95.50%** (489) |
+| TOTAL lines (suite only) | 73.51% (12,317) | 75.10% (12,641) |
+
+(Both targets were already ≥85% at `d1dedcb` thanks to the B2/B3
+tests; the T00 figures were 83.0%/83.0%. B5 added fault-injection
+tests — dropped-table/poisoned-lock store errors, tenant conflict,
+telegram branches, env fail-closed parsing, missing-root and
+read-only-file tools errors, shell-candidate fallback via the
+extracted `spawn_shell_child` — to widen the margin.)
+
+Binary crate, measured honestly by merging subprocess profiles.
+Exact commands run:
+
+```
+cargo llvm-cov clean --workspace
+LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/Ember-subprocess-%p-%m.profraw" \
+  cargo llvm-cov --locked --no-report
+# manual instrumented-binary runs (target/llvm-cov-target/debug/{ember,ember-ingress})
+# with LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/Ember-manual-%p-%m.profraw",
+# isolated temp data/workspace dirs and scrubbed API-key env:
+#   ember --help | --version | --bogus (exit 2) | security (exit 2, uncompiled)
+#   ember --doctor (EMBER_FAKE_MODEL=1, exit 0)
+#   ember --fake --once hello (exit 0)
+#   printf '/help\n/exit\n' | ember --fake (piped REPL, exit 0)
+#   ember workflow (no args, usage exit 2)
+#   ember-ingress (no token, exit 2) | --backup (missing operands, exit 2)
+#   ember-ingress --healthcheck to 127.0.0.1:9 (exit 1)
+#   ember-ingress --backup/--restore on a temp sqlite db (exit 0), --backup missing src (exit 1)
+cargo llvm-cov report --summary-only
+```
+
+(The suite run itself also sets `LLVM_PROFILE_FILE` for the test
+binaries, and subprocesses spawned by tests such as `p4_parity`,
+`p0_restart`, `q9_redaction` inherit it — verified: `p4_parity`
+alone yields main.rs coverage.) Merged result
+(`cargo llvm-cov report`, 33 suite + 14 manual profraws):
+
+| Binary-crate file | Lines |
+|---|---|
+| `main.rs` | 91.30% (46 lines, 4 missed) |
+| `cli/args.rs` | 86.47% |
+| `cli/doctor.rs` | 88.24% |
+| `cli/workflow_cmd.rs` | 83.06% |
+| `cli/once.rs` | 81.48% |
+| `cli/mod.rs` | 75.86% |
+| `cli/repl.rs` | 34.06% (piped `/help`+`/exit` run only) |
+| `cli/models.rs` | 0.00% — needs a live provider |
+| `cli/snapshots.rs` | 0.00% — TUI snapshot refresh (TTY host) |
+| `cli/tui_host.rs` | 0.83% — interactive TTY host loop |
+| **cli/ aggregate** | **39.88%** (1161 lines, 463 covered) |
+| **main.rs + cli/** | **41.84%** (1207 lines) |
+| `bin/ember-ingress.rs` | 37.89% (95 lines) |
+| `picker.rs` (lib, TTY picker) | 0.00% |
+
+Still unmeasured (honest zeros above, not estimates): TTY-only paths
+(`cli/tui_host.rs`, `cli/snapshots.rs`, `picker.rs`, most of
+`cli/repl.rs`), live-provider paths (`cli/models.rs`, the `update`
+branch of `main.rs` which needs network), `ember-ingress` successful
+serve/bind path (a signal-killed server would not flush its profile;
+bad-config/backup/healthcheck-refused exits are measured), and
+`main.rs` lines 42 (job-worker dispatch), 87–88 (tokio runtime
+build failure).
+
+### Files > 800 lines and functions > 80 lines (B5 measurement)
+
+Raw `wc -l` >800: `security.rs` 1694, `ingress.rs` 1548,
+`security_service.rs` 1283, `tools/local.rs` 921, `workflow/mod.rs`
+888. Production lines (cut at first `#[cfg(test)]`): `security.rs`
+1459, `security_service.rs` 1283, `workflow/mod.rs` 888 are the only
+three >800; the first two are frozen-feature files, `workflow/mod.rs`
+is a non-frozen residual (contra earlier assumptions; B1 splits did
+not include it).
+
+Functions >80 (`scripts/quality.sh` brace scan): 12 total.
+
+* Frozen-feature: `security.rs:789 validate_parsed_manifest ~157`,
+  `security_catalog.rs:283 validate_entry ~113`,
+  `security_catalog.rs:400 parse_catalog_bytes ~92`,
+  `bin/ember-security-service.rs:101 main ~84` — frozen behind the
+  `security` feature; untouched by design.
+* `bin/ember-ingress.rs:95 main ~115` — binary entrypoint: flag
+  dispatch + env config + bind + serve wiring in one `main`.
+* `ingress.rs:654 serve_with_limits ~140` — the accept loop itself
+  (runtime, shutdown watcher, connection-cap semaphore, per-conn
+  tasks); extracting helpers would scatter loop state.
+* `picker.rs:94 pick_terminal ~84` — one interactive raw-mode TTY
+  read loop with a non-TTY fallback.
+* `store/memory.rs:39 recall_memory ~98` — one cohesive scoped SQL
+  recall (scope resolution + newest-row selection).
+* `store/messages.rs:87 append_messages ~85` — one transactional
+  append with pending-usage queue consumption on commit.
+* `tools/job.rs:237 execute ~96`, `tools/skill.rs:39 execute ~96`,
+  `tools/subagent.rs:55 execute ~104` — upstream `Tool::execute`
+  trait methods (worker gate → approval → effect → tool result are
+  one call flow each).
+
+### Deferred (current, superseding the T00 list above)
+
+* `src/workflow/mod.rs` (888 production lines) still exceeds 800;
+  frozen `security.rs`/`security_service.rs` splits go with
+  unfreezing/deleting the security feature.
+* Shell-tool `cwd` still goes through `resolve_inside` +
+  process `current_dir` in `do_shell` (`tools/local.rs`) — B3 scope
+  excluded the shell (a child process cwd cannot be a `cap-std`
+  handle); a symlink swap of the cwd between resolution and spawn
+  remains the documented residual.
+* 6 upstream `Tool::execute` source sites still return
+  `Box<dyn Error>` (`tools/{job,memory,skill,subagent}.rs`,
+  `tools/local.rs` `sync_impl!` macro, `tools/workflow.rs`
+  `workflow_tool!` macro) — the trait signature is fixed upstream;
+  B4 typed errors convert to the boxed form once at that boundary.
+* Binary/TTY coverage residuals listed under Coverage above
+  (`cli/tui_host.rs`, `cli/snapshots.rs`, `cli/models.rs`,
+  `picker.rs`, `ember-ingress` serve path) need a TTY/live-provider
+  harness to measure.
+* `read_request` hand parser retained for frozen `security_service`;
+  goes with unfreezing or deleting that mode (unchanged from T00).
