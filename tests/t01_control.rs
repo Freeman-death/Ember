@@ -168,14 +168,24 @@ fn status_of(path: &Path) -> StatusResult {
 }
 
 /// Open a raw connection, write `line`, read one response line back.
+///
+/// A `BrokenPipe` on write is tolerated: for an oversized line the
+/// server stops reading at the bound, writes its `payload_too_large`
+/// frame and closes, so it may close while a large client write is
+/// still in flight. That race must not hide the response — the
+/// assertions on the returned frame are unchanged, and a missing or
+/// wrong frame still fails the read/assert below. (QA regression fix:
+/// this helper previously panicked with BrokenPipe ~1 in 7 runs.)
 fn raw_roundtrip(path: &Path, line: &str) -> String {
     rt().block_on(async {
         let mut stream = UnixStream::connect(path).await.expect("connect");
-        stream
-            .write_all(line.as_bytes())
-            .await
-            .expect("write request");
-        stream.flush().await.expect("flush");
+        match stream.write_all(line.as_bytes()).await {
+            Ok(()) => {
+                let _ = stream.flush().await;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("write request: {e}"),
+        }
         let mut reader = BufReader::new(stream);
         let mut text = String::new();
         reader.read_line(&mut text).await.expect("read response");
@@ -631,6 +641,91 @@ fn socket_override_and_stale_socket_recovery() {
     assert!(
         !custom.exists(),
         "the owned socket is removed on clean shutdown"
+    );
+}
+
+// ---------------------------------------------- QA regression tests (#24 C2)
+
+/// QA regression: a non-UTF-8 line is answered `bad_request` and the
+/// SAME connection stays usable afterwards (server must not drop or
+/// desync on hostile bytes).
+#[test]
+fn non_utf8_line_gets_bad_request_and_connection_survives() {
+    let dir = short_data_dir("utf8");
+    let child = spawn_shipped_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let mut stream = UnixStream::connect(&path).await.expect("connect");
+        stream
+            .write_all(&[0xff, 0xfe, b'\n'])
+            .await
+            .expect("write non-utf8");
+        stream.flush().await.expect("flush");
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let mut text = String::new();
+        reader.read_line(&mut text).await.expect("read error");
+        assert!(
+            text.contains("\"code\":\"bad_request\""),
+            "non-UTF8 line must answer bad_request, got {text}"
+        );
+        // Same connection: a valid request is still served.
+        write_half
+            .write_all(b"{\"v\":1,\"id\":\"after-utf8\",\"cmd\":\"status\"}\n")
+            .await
+            .expect("write valid after bad");
+        write_half.flush().await.expect("flush valid");
+        let mut text = String::new();
+        reader.read_line(&mut text).await.expect("read reply");
+        assert!(
+            text.contains("\"id\":\"after-utf8\"") && text.contains("\"kind\":\"reply\""),
+            "connection must survive a non-UTF8 line, got {text}"
+        );
+    });
+    stop_daemon(child);
+}
+
+/// QA regression: `runs.list` over the real socket returns the stable
+/// empty shape until the `runs` table lands (#28) — never an error.
+#[test]
+fn runs_list_is_stably_empty_over_socket() {
+    let dir = short_data_dir("runslist");
+    let child = spawn_shipped_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    let frame = call(&path, "runs-1", Request::RunsList);
+    match &frame.body {
+        protocol::Response::Reply { result } => {
+            assert_eq!(result, &serde_json::json!({ "runs": [] }));
+        }
+        other => panic!("runs.list must reply, got {other:?}"),
+    }
+    stop_daemon(child);
+}
+
+/// QA regression: `ember status` with no daemon running fails
+/// distinctly ("no daemon is running"), exits non-zero, and never
+/// opens/creates the database (operational commands are socket-only).
+#[test]
+fn status_cli_without_daemon_is_distinct_and_opens_no_db() {
+    let dir = short_data_dir("nocli");
+    let output = Command::new(ember_bin())
+        .arg("status")
+        .env("EMBER_DATA_DIR", dir.path())
+        .env("EMBER_DB", dir.path().join("ember.db"))
+        .output()
+        .expect("run ember status");
+    assert!(
+        !output.status.success(),
+        "status with no daemon must exit non-zero, got {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no daemon is running"),
+        "expected distinct not-running error, got: {stderr}"
+    );
+    assert!(
+        !dir.path().join("ember.db").exists(),
+        "operational CLI must never open/create the database"
     );
 }
 
