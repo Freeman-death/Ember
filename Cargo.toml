@@ -24,6 +24,11 @@ rap-protocol = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util", "net"] }
 # P3 ingress HTTP stack (T00 Q8): replaces the hand-written HTTP/1.1 parser.
 axum = "0.8"
+# T00b B2: direct hyper/hyper-util/tower so ingress owns its accept loop
+# (axum::serve cannot set the HTTP/1 header-read timeout or a connection cap).
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["timeout"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
