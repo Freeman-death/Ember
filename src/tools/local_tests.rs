@@ -410,3 +410,351 @@ fn shell_timeout_kills_grandchild() {
     assert_pid_dead(leader, "leader");
     assert_pid_dead(grandchild, "grandchild");
 }
+
+/// B5: `approve_bound` binds and returns the approver's decision verbatim.
+#[test]
+fn approve_bound_allow_and_deny() {
+    let dir = tempfile::tempdir().expect("td");
+    let allow = tools(dir.path());
+    assert!(allow.approve_bound(
+        "write",
+        &serde_json::json!({"path": "x.txt", "content": "y"}),
+        "thread-1",
+        "call-1",
+    ));
+    let mut deny = tools(dir.path());
+    deny.approver = Arc::new(FixedApprover(Decision::Deny));
+    assert!(!deny.approve_bound(
+        "write",
+        &serde_json::json!({"path": "x.txt", "content": "y"}),
+        "thread-1",
+        "call-1",
+    ));
+}
+
+/// B5 fault injection: a workspace root that does not exist (never
+/// created, so no pinned `Dir` handle) makes every file tool fail at
+/// `root_dir()` with its tool-specific "cannot …" prefix, and creates
+/// nothing on disk.
+#[test]
+fn missing_workspace_root_errors_each_tool_by_name() {
+    let dir = tempfile::tempdir().expect("td");
+    // Canonical prefix: macOS tempdirs sit behind a `/var` symlink, and
+    // `resolve_inside` canonicalizes existing components, so a missing
+    // root under a non-canonical prefix would (correctly) read as an
+    // escape rather than reaching `root_dir()`.
+    let missing = std::fs::canonicalize(dir.path())
+        .expect("canonical tempdir")
+        .join("missing-root");
+    let t = LocalTools {
+        workspace: Arc::new(Workspace::new(missing.clone())),
+        approver: Arc::new(FixedApprover(Decision::Allow)),
+        db: Db::open(&dir.path().join("t.db")).expect("open test db"),
+        child_max_tool_calls: 40,
+    };
+    let root_err = t.workspace.root_dir().expect_err("missing root must fail");
+    assert!(
+        root_err.to_string().contains("cannot open workspace root"),
+        "{root_err}"
+    );
+
+    let r = t.do_read(&serde_json::json!({"path": "x.txt"}));
+    assert!(r.starts_with("Error: cannot read "), "{r}");
+    assert!(r.contains("cannot open workspace root"), "{r}");
+
+    let l = t.do_list(&serde_json::json!({}));
+    assert!(l.starts_with("Error: cannot open workspace root"), "{l}");
+
+    let s = t.do_search(&serde_json::json!({"query": "needle"}));
+    assert!(s.starts_with("Error: cannot open workspace root"), "{s}");
+
+    let w = t.do_write(&serde_json::json!({"path": "x.txt", "content": "y"}));
+    assert!(w.starts_with("Error: cannot write "), "{w}");
+    assert!(w.contains("cannot open workspace root"), "{w}");
+
+    let e = t.do_edit(&serde_json::json!({"path": "x.txt", "old_string": "y", "new_string": "z"}));
+    assert!(e.starts_with("Error: cannot read "), "{e}");
+    assert!(e.contains("cannot open workspace root"), "{e}");
+
+    assert!(!missing.exists(), "no tool may create the missing root");
+}
+
+/// B5: mutating the public `root` field after construction must not
+/// silently keep serving the originally pinned directory: `root_dir`
+/// detects the mismatch and reopens the new root.
+#[test]
+fn workspace_root_dir_reopens_when_root_field_mutated() {
+    let base = tempfile::tempdir().expect("td");
+    let real1 = base.path().join("real1");
+    let real2 = base.path().join("real2");
+    std::fs::create_dir_all(&real1).expect("real1");
+    std::fs::create_dir_all(&real2).expect("real2");
+    std::fs::write(real1.join("f.txt"), "in-real1").expect("real1 file");
+    std::fs::write(real2.join("f.txt"), "in-real2").expect("real2 file");
+
+    let mut ws = Workspace::new(real1);
+    ws.root = real2;
+    let dir = ws.root_dir().expect("mutated root reopens");
+    assert_eq!(
+        dir.read_to_string("f.txt").expect("read via reopened root"),
+        "in-real2"
+    );
+    assert_eq!(
+        ws.confined_relative_path("f.txt").expect("confined"),
+        PathBuf::from("f.txt")
+    );
+}
+
+/// B5: a symlink loop inside the workspace is refused with the
+/// too-many-symlinks error instead of looping forever.
+#[cfg(unix)]
+#[test]
+fn symlink_loop_reports_too_many_symlinks() {
+    let base = tempfile::tempdir().expect("td");
+    let ws_root = base.path().join("ws");
+    std::fs::create_dir_all(&ws_root).expect("ws");
+    std::os::unix::fs::symlink("loop2", ws_root.join("loop1")).expect("loop1 link");
+    std::os::unix::fs::symlink("loop1", ws_root.join("loop2")).expect("loop2 link");
+    let t = tools(&ws_root);
+
+    let e = t
+        .workspace
+        .resolve_inside("loop1/x.txt")
+        .expect_err("symlink loop must be refused");
+    assert_eq!(
+        e.to_string(),
+        "path 'loop1/x.txt' has too many symlinks (possible loop)"
+    );
+    let r = t.do_read(&serde_json::json!({"path": "loop1/x.txt"}));
+    assert!(
+        r.starts_with("Error: path 'loop1/x.txt' has too many symlinks"),
+        "{r}"
+    );
+}
+
+/// B5: `truncate`'s long branch — a read larger than the 60k display
+/// cap ends with the exact truncated-char count.
+#[test]
+fn read_truncates_long_single_line_with_char_count() {
+    let dir = tempfile::tempdir().expect("td");
+    std::fs::write(dir.path().join("long.txt"), "a".repeat(70_000)).expect("long file");
+    let t = tools(dir.path());
+    let r = t.do_read(&serde_json::json!({"path": "long.txt"}));
+    assert!(r.starts_with("1|aaa"), "line-numbered head kept");
+    assert!(r.contains("…[truncated 10002 chars]"), "tail: {r:.80}…");
+    assert!(
+        r.chars().count() <= 60_030,
+        "capped output, got {} chars",
+        r.chars().count()
+    );
+}
+
+/// B5: search argument validation, the >1MB file skip, and the
+/// skip-directory set (`.git` covered in `tool_edge_paths`; here
+/// `target`/`node_modules`).
+#[test]
+fn search_requires_query_and_skips_large_files_and_skip_dirs() {
+    let dir = tempfile::tempdir().expect("td");
+    let t = tools(dir.path());
+    assert_eq!(
+        t.do_search(&serde_json::json!({})),
+        "Error: search requires string arg 'query'"
+    );
+
+    // >1MB file whose first token matches: skipped by size, not searched.
+    std::fs::write(
+        dir.path().join("big.txt"),
+        format!("needle{}", "x".repeat(1_000_005)),
+    )
+    .expect("big file");
+    std::fs::create_dir_all(dir.path().join("target")).expect("target dir");
+    std::fs::write(dir.path().join("target/t.txt"), "needle-target").expect("target file");
+    std::fs::create_dir_all(dir.path().join("node_modules")).expect("nm dir");
+    std::fs::write(dir.path().join("node_modules/n.txt"), "needle-modules").expect("nm file");
+    std::fs::write(dir.path().join("keep.txt"), "needle-keep\n").expect("keep file");
+
+    let s = t.do_search(&serde_json::json!({"query": "needle"}));
+    assert!(s.contains("keep.txt:1:"), "kept file searched: {s}");
+    assert!(!s.contains("big.txt"), "oversized file skipped: {s}");
+    assert!(!s.contains("needle-target"), "target/ skipped: {s}");
+    assert!(!s.contains("needle-modules"), "node_modules/ skipped: {s}");
+}
+
+/// B5: the search hit cap stops collection at exactly 201 hits
+/// (collect-then-break semantics) even with more matching files queued.
+#[test]
+fn search_hit_cap_stops_at_201_hits() {
+    let dir = tempfile::tempdir().expect("td");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        let content = (0..150)
+            .map(|i| format!("needle-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join(name), content).expect("match file");
+    }
+    let t = tools(dir.path());
+    let s = t.do_search(&serde_json::json!({"query": "needle"}));
+    assert_eq!(
+        s.lines().count(),
+        201,
+        "hit-cap output: {:?}",
+        &s[..s.len().min(200)]
+    );
+    assert!(s.lines().all(|l| l.contains("needle")), "{s:.200}");
+}
+
+/// B5: write failures are named distinctly — parent-is-a-file fails
+/// at parent creation, target-is-a-directory fails at the write —
+/// and neither mutates what was already on disk.
+#[test]
+fn write_parent_is_file_and_target_is_dir_error_by_name() {
+    let dir = tempfile::tempdir().expect("td");
+    std::fs::write(dir.path().join("blocker"), "blocker-content").expect("blocker file");
+    std::fs::create_dir_all(dir.path().join("adir")).expect("adir");
+    let t = tools(dir.path());
+
+    let w = t.do_write(&serde_json::json!({"path": "blocker/inner.txt", "content": "x"}));
+    assert!(w.contains("Error: cannot create parent dir:"), "{w}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("blocker")).expect("blocker intact"),
+        "blocker-content"
+    );
+
+    let w = t.do_write(&serde_json::json!({"path": "adir", "content": "x"}));
+    assert!(w.starts_with("Error: cannot write "), "{w}");
+    assert!(w.contains("adir"), "{w}");
+    assert!(dir.path().join("adir").is_dir(), "adir untouched");
+}
+
+/// B5: editing a read-only file reads fine, then fails at the write
+/// with the file's content unchanged.
+#[cfg(unix)]
+#[test]
+fn edit_on_readonly_file_fails_cannot_write_and_preserves_content() {
+    // Root ignores mode bits, so there is no failure to assert.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("td");
+    let target = dir.path().join("ro.txt");
+    std::fs::write(&target, "hello world").expect("ro file");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444))
+        .expect("make readonly");
+    let t = tools(dir.path());
+    let e = t.do_edit(
+        &serde_json::json!({"path": "ro.txt", "old_string": "hello", "new_string": "bye"}),
+    );
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+        .expect("restore writable");
+    assert!(e.starts_with("Error: cannot write "), "{e}");
+    assert!(e.contains("ro.txt"), "{e}");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("ro file intact"),
+        "hello world"
+    );
+}
+
+/// B5: `max_depth=0` lists names without descending, and an
+/// unreadable subdirectory is still listed by name (its `read_dir`
+/// failure ends that branch of the walk, not the whole listing).
+#[cfg(unix)]
+#[test]
+fn list_depth_zero_stops_and_unreadable_subdir_listed_by_name_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("td");
+    std::fs::create_dir_all(dir.path().join("sub")).expect("sub");
+    std::fs::write(dir.path().join("sub/nested-deep.txt"), "deep").expect("nested file");
+    std::fs::create_dir_all(dir.path().join("locked")).expect("locked");
+    std::fs::write(dir.path().join("locked/locked-inner.txt"), "locked-content")
+        .expect("locked file");
+    let t = tools(dir.path());
+
+    let l = t.do_list(&serde_json::json!({"path": ".", "max_depth": 0}));
+    assert!(l.contains("sub/"), "depth-0 listing: {l}");
+    assert!(
+        !l.contains("nested-deep.txt"),
+        "depth-0 must not descend: {l}"
+    );
+
+    let locked = dir.path().join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("lock dir");
+    let l = t.do_list(&serde_json::json!({}));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("unlock dir");
+    assert!(l.contains("locked/"), "unreadable dir named: {l}");
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(
+            !l.contains("locked-inner.txt"),
+            "unreadable dir not descended into: {l}"
+        );
+    }
+}
+
+/// B5 fault injection for the shell-candidate loop: a missing first
+/// candidate falls through to the next one.
+#[cfg(unix)]
+#[test]
+fn shell_child_falls_back_when_first_candidate_missing() {
+    let dir = tempfile::tempdir().expect("td");
+    let child = spawn_shell_child(
+        &["/nonexistent-ember-shell/zsh", "/bin/sh"],
+        "printf shell-fallback-ok",
+        dir.path(),
+    )
+    .expect("second candidate spawns");
+    let out = child.wait_with_output().expect("wait");
+    assert!(out.status.success(), "status: {:?}", out.status);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "shell-fallback-ok"
+    );
+}
+
+/// B5: when every candidate is missing the last `NotFound` surfaces.
+#[cfg(unix)]
+#[test]
+fn shell_child_all_candidates_missing_reports_not_found() {
+    let dir = tempfile::tempdir().expect("td");
+    let e = spawn_shell_child(
+        &["/nonexistent-ember-shell/a", "/nonexistent-ember-shell/b"],
+        "true",
+        dir.path(),
+    )
+    .expect_err("no candidate exists");
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+}
+
+/// B5: an empty candidate list is the "no shell candidate available"
+/// error, not a panic or a silent success.
+#[test]
+fn shell_child_empty_candidates_reports_no_candidate() {
+    let dir = tempfile::tempdir().expect("td");
+    let e = spawn_shell_child(&[], "true", dir.path()).expect_err("empty list must fail");
+    assert!(
+        e.to_string().contains("no shell candidate available"),
+        "{e}"
+    );
+}
+
+/// B5: a non-`NotFound` spawn error (candidate is a directory)
+/// aborts immediately instead of falling through to a later,
+/// working candidate.
+#[cfg(unix)]
+#[test]
+fn shell_child_non_notfound_error_stops_without_fallback() {
+    let dir = tempfile::tempdir().expect("td");
+    let dir_as_prog = dir.path().to_str().expect("utf8 tempdir");
+    let e = spawn_shell_child(&[dir_as_prog, "/bin/sh"], "true", dir.path())
+        .expect_err("directory candidate must not spawn");
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+}
+
+/// B5: a shell killed by a signal has no exit code; the tool reports
+/// the literal `signal` marker instead of a number.
+#[test]
+fn shell_self_kill_reports_signal_exit_code() {
+    let dir = tempfile::tempdir().expect("td");
+    let t = tools(dir.path());
+    let out = t.do_shell(&serde_json::json!({"command": "kill -9 $$"}));
+    assert!(out.starts_with("exit_code=signal\n--- stdout ---"), "{out}");
+}

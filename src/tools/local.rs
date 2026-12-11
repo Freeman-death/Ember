@@ -322,6 +322,47 @@ pub fn worker_gate_error(
 #[cfg(unix)]
 use crate::sys::process::terminate_process_group;
 
+/// Try each shell candidate in order and return the spawned child.
+///
+/// A `NotFound` spawn error (candidate binary absent) records the
+/// error and falls through to the next candidate; any other spawn
+/// error is returned immediately without trying further candidates.
+/// If every candidate is missing, the last `NotFound` error is
+/// returned; an empty candidate list yields "no shell candidate
+/// available". Extracted from `do_shell` so the fallback/error
+/// branches are unit-testable with fault-injected candidate lists
+/// (production always passes zsh/bash/sh).
+fn spawn_shell_child(
+    candidates: &[&str],
+    command: &str,
+    cwd: &Path,
+) -> std::io::Result<std::process::Child> {
+    let mut last_err: Option<std::io::Error> = None;
+    for shell in candidates {
+        let mut cmd = Command::new(shell);
+        cmd.arg("-lc").arg(command).current_dir(cwd);
+        // Allowlist-only child env (T00 Q6): clears the
+        // inherited env, then re-adds PATH/HOME/LC_*/… plus
+        // any EMBER_SHELL_ENV_ALLOW names. A denylist leaked
+        // e.g. MY_WEIRD_KEY; the allowlist cannot.
+        crate::sys::env::apply_allowlisted_env(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        crate::sys::process::detach(&mut cmd);
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("no shell candidate available")))
+}
+
 pub struct LocalTools {
     pub workspace: Arc<Workspace>,
     pub approver: Arc<dyn Approver>,
@@ -631,41 +672,12 @@ impl LocalTools {
             // shell tool also works on stock Linux (e.g. minimal containers
             // without zsh installed).
             const SHELL_CANDIDATES: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
-            let mut last_err: Option<std::io::Error> = None;
-            let mut child_opt = None;
-            for shell in SHELL_CANDIDATES {
-                let mut cmd = Command::new(shell);
-                cmd.arg("-lc").arg(&command_owned).current_dir(&cwd_owned);
-                // Allowlist-only child env (T00 Q6): clears the
-                // inherited env, then re-adds PATH/HOME/LC_*/… plus
-                // any EMBER_SHELL_ENV_ALLOW names. A denylist leaked
-                // e.g. MY_WEIRD_KEY; the allowlist cannot.
-                crate::sys::env::apply_allowlisted_env(&mut cmd);
-                cmd.stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                #[cfg(unix)]
-                crate::sys::process::detach(&mut cmd);
-                match cmd.spawn() {
-                    Ok(child) => {
-                        child_opt = Some(child);
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        last_err = Some(e);
-                        continue;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        break;
-                    }
+            let child = match spawn_shell_child(&SHELL_CANDIDATES, &command_owned, &cwd_owned) {
+                Ok(child) => child,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
                 }
-            }
-            let Some(child) = child_opt else {
-                let err = last_err
-                    .unwrap_or_else(|| std::io::Error::other("no shell candidate available"));
-                let _ = tx.send(Err(err));
-                return;
             };
             // Publish the pid before waiting so the waiting thread can
             // signal the whole process group on timeout.
