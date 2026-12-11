@@ -141,6 +141,12 @@ Infinity 0.2 runtime. Its differentiators, in priority order:
 6. **Stop at acceptance.** Gold-plating (extra abstractions, settings,
    UI chrome, "while I'm here" cleanups) is a defect, not a bonus.
    Deferred items already have T-cards — don't fix them incidentally.
+7. **Verify APIs against source, not memory.** Read the function/trait
+   signature in this checkout (or the vendored crate source) before
+   calling it. If the same gate fails twice after two different fix
+   attempts, stop and post the failing output plus what you tried —
+   do not churn a third speculative fix. Record non-obvious decisions
+   as issue comments so the next agent (or human) can resume cold.
 
 ## 4. Decision heuristics
 
@@ -163,7 +169,24 @@ Infinity 0.2 runtime. Its differentiators, in priority order:
   reuses the existing seam. Record the rejected option in one line in the
   PR rather than building both.
 
-## 5. Verification command reference
+## 5. PR evidence format
+
+Use this structure (copy into the PR body; no section may be empty):
+
+```
+Item: <T-card/issue — title>
+Changed: <files with +/- lines>
+Behaviour change: none | <describe and link the doc updated>
+Safety properties touched: <list> → proof: <test names>
+CI: <paste real scripts/ci.sh summary; --full for gate work>
+Scorecard delta: <metric before → after, measured>
+Deferred: <anything explicitly left to another T-card>
+Unverified: <anything not run or measured, and why>
+```
+
+"Unverified: none" is a claim you must be able to back with output.
+
+## 6. Verification command reference
 
 ```sh
 cargo fmt --all --check
@@ -180,7 +203,7 @@ cargo llvm-cov --locked --summary-only        # coverage measurement
 ./scripts/quality.sh                          # metrics only — NOT a gate (always exits 0)
 ```
 
-## 6. Code-trumps-docs notes (known stale references)
+## 7. Code-trumps-docs notes (known stale references)
 
 - `docs/ARCHITECTURE.md` predates splits: actual code uses `src/agent/`,
   `src/store/`, `src/cli/`, `src/provider/`, `src/update/`,
