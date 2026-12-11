@@ -15,11 +15,20 @@ Hermes-style `/model` picker.
 > P2 (app/service workflows, bounded rework, staging pilot) merged
 > via PR #2; see [docs/P2.md](docs/P2.md).
 > P3 (Dokploy staging service: authenticated ingress, replay-safe
-> callbacks, backup/restore) is implemented on branch
-> `p3-vps-service`; see [docs/P3.md](docs/P3.md). The CLI,
-> providers, tools, and restart/resume machinery are implemented; see
-> "Verified behaviour" below for what has actually been exercised end
-> to end, and "Known limitations" for what has not.
+> callbacks, backup/restore) is implemented; see [docs/P3.md](docs/P3.md).
+> P4 (ratatui TUI) is merged. The CLI, providers, tools, and
+> restart/resume machinery are implemented; see "Verified
+> behaviour" below for what has actually been exercised end to
+> end, and "Known limitations" for what has not.
+>
+> Current work: **T00 quality hardening** (no behaviour changes)
+> on branch `t00-quality-hardening` — scorecard in
+> [docs/QUALITY.md](docs/QUALITY.md), architecture in
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), threat model in
+> [SECURITY.md](SECURITY.md). The T-card roadmap index is
+> [docs/tasks/00-INDEX.md](docs/tasks/00-INDEX.md); the P5–P7
+> security mode is **FROZEN** behind the `security` cargo
+> feature (default off).
 
 ## Install / update
 

@@ -27,9 +27,13 @@ pub mod ingress;
 pub mod migrate;
 pub mod picker;
 pub mod provider;
+#[cfg(feature = "security")]
 pub mod security;
+#[cfg(feature = "security")]
 pub mod security_catalog;
+#[cfg(feature = "security")]
 pub mod security_service;
+#[cfg(feature = "security")]
 pub mod security_skills;
 pub mod skills;
 pub mod store;

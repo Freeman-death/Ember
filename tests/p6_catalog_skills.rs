@@ -2,6 +2,8 @@
 //! (P6-02) and first-party skills pack foundations (P6-01).
 //! Fixtures only — no installs, no downloads, no network.
 
+#![cfg(feature = "security")]
+
 use std::path::Path;
 
 use ember::security::{ExpectedScope, FixedClock, SecurityDb};

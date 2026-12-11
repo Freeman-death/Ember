@@ -14,6 +14,8 @@
 //! (7) bind-address validation: loopback/private literals only, wildcard/
 //! public refused fail-closed at the library and in the binary.
 
+#![cfg(feature = "security")]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;

@@ -215,13 +215,22 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     Ok(cli)
 }
 
-fn build_config(cli: &Cli) -> Result<AppConfig, ember::security::ScopeError> {
+/// `build_config` error type: the security `ScopeError` when the
+/// `security` feature is compiled in, an infallible `String` when
+/// it is not (the mode-separation guard below is compiled out).
+#[cfg(feature = "security")]
+type BuildConfigError = ember::security::ScopeError;
+#[cfg(not(feature = "security"))]
+type BuildConfigError = String;
+
+fn build_config(cli: &Cli) -> Result<AppConfig, BuildConfigError> {
     let data_dir = resolve_data_dir();
     let db_path = resolve_db_path(&data_dir);
     // Reciprocal mode-separation guard (P5 M1 B2): personal entrypoints
     // refuse before reading personal settings or creating the data dir
     // when the configured personal roots overlap the security roots.
     // A no-op when security mode is unused (disjoint sibling defaults).
+    #[cfg(feature = "security")]
     ember::security::assert_mode_separation(
         &data_dir,
         &db_path,
@@ -1253,12 +1262,15 @@ async fn run_async(cli: Cli) -> i32 {
     let config = match build_config(&cli) {
         Ok(c) => c,
         Err(e) => {
+            #[cfg(feature = "security")]
             eprintln!(
                 "personal: {} code={} next: {}",
                 e,
                 e.code(),
                 e.next_action()
             );
+            #[cfg(not(feature = "security"))]
+            eprintln!("personal: {e}");
             return 1;
         }
     };
@@ -1385,6 +1397,8 @@ fn run_workflow_cli(args: &[String]) -> i32 {
     let db_path = resolve_db_path(&data_dir);
     // Reciprocal mode-separation guard (P5 M1 B2): workflow bypasses
     // build_config, so refuse here before Db::open creates anything.
+    // (Compiled out without the `security` feature, T00 Q11.)
+    #[cfg(feature = "security")]
     if let Err(e) = ember::security::assert_mode_separation(
         &data_dir,
         &db_path,
@@ -1526,6 +1540,7 @@ fn run_workflow_cli(args: &[String]) -> i32 {
 /// content) to the separate security database. In M1 it never opens
 /// evidence bytes: `validate-scope` proves the gate and the reference to
 /// the authorized path, and opens nothing.
+#[cfg(feature = "security")]
 fn run_security_cli(args: &[String]) -> i32 {
     use ember::security::{
         assert_mode_separation, load_security_settings, Clock, ExpectedScope, FixedClock,
@@ -1782,8 +1797,15 @@ fn main() {
     }
     // P5 security mode (M1): intercepted before parse_cli/agent runtime,
     // like `workflow`. Never resolves personal credentials or personal Db.
+    // T00 Q11: frozen behind the `security` cargo feature (default off).
+    #[cfg(feature = "security")]
     if args.get(1).map(|s| s.as_str()) == Some("security") {
         std::process::exit(run_security_cli(&args[2..]));
+    }
+    #[cfg(not(feature = "security"))]
+    if args.get(1).map(|s| s.as_str()) == Some("security") {
+        eprintln!("ember: security mode is not compiled in (build with --features security)");
+        std::process::exit(2);
     }
     // P2 workflow mode: must not start the agent runtime.
     if args.get(1).map(|s| s.as_str()) == Some("workflow") {

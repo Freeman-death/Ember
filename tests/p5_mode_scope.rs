@@ -6,6 +6,8 @@
 //! it. All fixtures are synthetic local files; no network, no evidence
 //! leaves the tempdir.
 
+#![cfg(feature = "security")]
+
 use ember::security::{
     assert_mode_separation, gate_evidence_access, load_and_validate, load_and_validate_detailed,
     load_security_settings, save_security_settings, ExpectedScope, FixedClock, SecurityConfig,

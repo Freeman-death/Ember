@@ -106,7 +106,9 @@ fn main() -> ExitCode {
             // Reciprocal mode-separation guard (same as serve path):
             // backup/restore operands must never touch security-mode
             // state, as source or destination.
+            #[cfg(feature = "security")]
             let sec_cfg = ember::security::SecurityConfig::resolve();
+            #[cfg(feature = "security")]
             for operand in [src, dst] {
                 if let Err(e) = ember::security::assert_path_outside_security_roots(
                     Path::new(operand),
@@ -145,6 +147,8 @@ fn main() -> ExitCode {
     let db_path = ingress_db_path();
     // Reciprocal mode-separation guard: never open a ledger inside the
     // security-mode roots as personal state.
+    // (Compiled out without the `security` feature, T00 Q11.)
+    #[cfg(feature = "security")]
     if let Err(e) = ember::security::assert_mode_separation(
         &resolve_data_dir(),
         &db_path,

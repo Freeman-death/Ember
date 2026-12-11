@@ -113,6 +113,8 @@ pub fn run_job_worker(args: &[String]) -> i32 {
     }
     // Reciprocal mode-separation guard: a directly invoked worker must
     // not open a security-mode database as personal state.
+    // (Compiled out without the `security` feature, T00 Q11.)
+    #[cfg(feature = "security")]
     {
         let db_path_buf = std::path::PathBuf::from(&db_path);
         let personal_dir = crate::config::resolve_data_dir();
