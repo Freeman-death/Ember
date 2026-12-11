@@ -28,19 +28,23 @@
 //! slices 5–7 and T02/T03. The daemon runs a registry it is given, so
 //! slice 5 can add handlers without changing this process shell.
 
+pub mod client;
+pub mod control;
 pub mod lock;
 pub mod logging;
+pub mod protocol;
 pub mod runtime;
 
 use crate::approver::Approver;
 use crate::config::AppConfig;
 use crate::dispatcher::{DispatchReport, Dispatcher, DispatcherConfig, HandlerRegistry};
 use crate::store::{now_unix, Db, SqliteStoreError};
+use control::{ControlConfig, ControlError, ControlServer, ControlState, TurnRunner};
 use lock::{InstanceLock, LockError};
 use logging::{FieldValue, JsonLogger, Level, LogConfig};
-use runtime::{EngineHandle, DEFAULT_ENGINE_STOP_TIMEOUT};
+use runtime::{EngineHandle, EngineTurnRunner, DEFAULT_ENGINE_STOP_TIMEOUT};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{signal, Signal, SignalKind};
@@ -58,6 +62,11 @@ pub struct DaemonConfig {
     pub drain_timeout: Duration,
     pub dispatcher: DispatcherConfig,
     pub log: LogConfig,
+    pub control: ControlConfig,
+    /// Parsed but not bound: the HTTP ingress listener is #26's concern.
+    /// Stored so `ember daemon --http` is accepted and reported, never
+    /// silently ignored.
+    pub http_bind: Option<String>,
 }
 
 impl DaemonConfig {
@@ -87,6 +96,8 @@ impl DaemonConfig {
         );
         DaemonConfig {
             log: LogConfig::in_data_dir(&data_dir, max_bytes, backups as usize),
+            control: ControlConfig::from_lookup(&data_dir, &mut lookup),
+            http_bind: lookup("EMBER_DAEMON_HTTP").filter(|v| !v.trim().is_empty()),
             data_dir,
             drain_timeout: Duration::from_secs(drain_secs),
             dispatcher,
@@ -110,6 +121,7 @@ pub enum DaemonError {
     Engine(runtime::EngineError),
     Runtime,
     Signals,
+    Control(ControlError),
 }
 
 impl fmt::Display for DaemonError {
@@ -128,6 +140,7 @@ impl fmt::Display for DaemonError {
             DaemonError::Engine(e) => write!(f, "{e}"),
             DaemonError::Runtime => f.write_str("cannot start the daemon I/O runtime"),
             DaemonError::Signals => f.write_str("cannot install the daemon signal handlers"),
+            DaemonError::Control(e) => write!(f, "{e}"),
         }
     }
 }
@@ -155,6 +168,12 @@ impl From<runtime::EngineError> for DaemonError {
     }
 }
 
+impl From<ControlError> for DaemonError {
+    fn from(e: ControlError) -> Self {
+        DaemonError::Control(e)
+    }
+}
+
 /// How the daemon stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaemonExit {
@@ -174,28 +193,49 @@ impl DaemonExit {
     }
 }
 
-/// One running daemon: lock + log + database + engine + dispatcher.
+/// One running daemon: lock + log + database + engine + control socket
+/// + dispatcher.
 pub struct Daemon {
     config: DaemonConfig,
     db: Db,
     registry: HandlerRegistry,
     logger: JsonLogger,
     engine: EngineHandle,
+    /// The bound control socket; served for the daemon's lifetime and
+    /// unlinked when the daemon is dropped ([`ControlServer::drop`]).
+    control: Option<ControlServer>,
     /// Released when the daemon is dropped (flock closes with the fd).
     _lock: InstanceLock,
 }
 
 impl Daemon {
     /// Take ownership of the data dir (flock first), open the log and
-    /// the database, record `instance_pid`/`instance_started_at`, then
-    /// bring up the engine thread. Returns a fail-closed
-    /// [`DaemonError::AlreadyRunning`] if another daemon holds the lock.
+    /// the database, record `instance_pid`/`instance_started_at`, bring
+    /// up the engine thread, then bind the control socket. Returns a
+    /// fail-closed [`DaemonError::AlreadyRunning`] if another daemon
+    /// holds the lock.
     pub fn open(
         config: DaemonConfig,
         app: AppConfig,
         registry: HandlerRegistry,
         approver: Arc<dyn Approver>,
     ) -> Result<Daemon, DaemonError> {
+        Daemon::open_with_runner(config, app, registry, approver, None)
+    }
+
+    /// As [`Daemon::open`], but with an explicit [`TurnRunner`] seam. The
+    /// production daemon passes `None` (the engine-actor runner); tests
+    /// pass a fake that simulates an in-flight tool.
+    pub fn open_with_runner(
+        config: DaemonConfig,
+        app: AppConfig,
+        registry: HandlerRegistry,
+        approver: Arc<dyn Approver>,
+        runner: Option<Arc<dyn TurnRunner>>,
+    ) -> Result<Daemon, DaemonError> {
+        // Flock *before* the database is opened and before the control
+        // socket's stale-cleanup runs (T01 D1): a second instance fails
+        // here and never touches a live daemon's socket or DB.
         let lock = InstanceLock::acquire(&config.data_dir, std::process::id())?;
         let mut logger = JsonLogger::open(config.log.clone()).map_err(|_| DaemonError::Log)?;
         let db = Db::open(&app.db_path)?;
@@ -212,12 +252,27 @@ impl Daemon {
             ],
         );
         let engine = runtime::spawn_engine(app, approver)?;
+        let runner = runner.unwrap_or_else(|| Arc::new(EngineTurnRunner::new(engine.control())));
+        let state = ControlState::new(
+            db.clone(),
+            runner,
+            config.control.socket_path.clone(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        let control = ControlServer::bind(&config.control, state)?;
+        let socket = control.socket_path().display().to_string();
+        logger.log(
+            Level::Info,
+            "daemon.control.listen",
+            &[("socket", FieldValue::Text(&socket))],
+        );
         Ok(Daemon {
             config,
             db,
             registry,
             logger,
             engine,
+            control: Some(control),
             _lock: lock,
         })
     }
@@ -232,6 +287,11 @@ impl Daemon {
         self.logger.path()
     }
 
+    /// Path of the bound control socket (for operator output/tests).
+    pub fn socket_path(&self) -> &Path {
+        &self.config.control.socket_path
+    }
+
     /// Run until SIGTERM/SIGINT (or an engine/store failure). Blocks;
     /// the caller's process is the foreground daemon.
     pub fn run(mut self) -> Result<DaemonExit, DaemonError> {
@@ -242,12 +302,14 @@ impl Daemon {
             .build()
             .map_err(|_| DaemonError::Runtime)?;
         let registry = std::mem::take(&mut self.registry);
+        let control = self.control.take();
         let exit = runtime.block_on(run_loop(
             &self.config,
             &self.db,
             registry,
             &mut self.logger,
             self.engine,
+            control,
         ))?;
         self.logger.log(
             Level::Info,
@@ -264,10 +326,15 @@ async fn run_loop(
     registry: HandlerRegistry,
     logger: &mut JsonLogger,
     engine: EngineHandle,
+    control: Option<ControlServer>,
 ) -> Result<DaemonExit, DaemonError> {
     let dispatcher = Dispatcher::new(db.clone(), registry, config.dispatcher.clone());
     let mut sigterm = signal(SignalKind::terminate()).map_err(|_| DaemonError::Signals)?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(|_| DaemonError::Signals)?;
+    // The control socket is served for the daemon's lifetime; a client
+    // `shutdown` drains exactly like SIGTERM.
+    let control_state = control.as_ref().map(|c| Arc::clone(c.state()));
+    let control_task = control.map(|c| tokio::spawn(c.serve()));
     let root_thread = engine.status().root_thread_id.clone().unwrap_or_default();
     logger.log(
         Level::Info,
@@ -291,7 +358,23 @@ async fn run_loop(
         ),
         Err(_) => logger.log(Level::Error, "startup.reclaim.error", &[]),
     }
-    let exit = claim_loop(config, &dispatcher, logger, &mut sigterm, &mut sigint).await?;
+    let exit = claim_loop(
+        config,
+        &dispatcher,
+        logger,
+        &mut sigterm,
+        &mut sigint,
+        control_state.as_deref(),
+    )
+    .await?;
+    // Stop the control listener (a signal-initiated drain must not leave
+    // it accepting) and let any in-flight connection handler finish.
+    if let Some(state) = &control_state {
+        state.shutdown();
+    }
+    if let Some(task) = control_task {
+        let _ = task.await;
+    }
     let acknowledged = engine.shutdown(DEFAULT_ENGINE_STOP_TIMEOUT).await;
     logger.log(
         if acknowledged {
@@ -322,12 +405,15 @@ async fn claim_loop(
     logger: &mut JsonLogger,
     sigterm: &mut Signal,
     sigint: &mut Signal,
+    control: Option<&ControlState>,
 ) -> Result<DaemonExit, DaemonError> {
     loop {
-        match tick_with_signals(config, dispatcher, logger, sigterm, sigint).await? {
+        match tick_with_signals(config, dispatcher, logger, sigterm, sigint, control).await? {
             TickOutcome::Processed(report) => {
                 log_report(logger, &report);
-                if let Some(exit) = wait_poll_or_signal(config, logger, sigterm, sigint).await {
+                if let Some(exit) =
+                    wait_poll_or_signal(config, logger, sigterm, sigint, control).await
+                {
                     return Ok(exit);
                 }
             }
@@ -351,12 +437,22 @@ async fn claim_loop(
     }
 }
 
+/// Resolve when a control-socket `shutdown` arrives; never when there is
+/// no control socket.
+async fn control_shutdown(control: Option<&ControlState>) {
+    match control {
+        Some(state) => state.wait_for_shutdown().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn tick_with_signals(
     config: &DaemonConfig,
     dispatcher: &Dispatcher,
     logger: &mut JsonLogger,
     sigterm: &mut Signal,
     sigint: &mut Signal,
+    control: Option<&ControlState>,
 ) -> Result<TickOutcome, DaemonError> {
     let tick = dispatcher.tick(now_unix());
     tokio::pin!(tick);
@@ -385,6 +481,12 @@ async fn tick_with_signals(
                     log_signal(logger, "SIGINT");
                 }
             }
+            _ = control_shutdown(control) => {
+                if drain_deadline.is_none() {
+                    drain_deadline = Some(at);
+                    log_signal(logger, "control.shutdown");
+                }
+            }
             _ = tokio::time::sleep_until(at), if drain_deadline.is_some() => {
                 return Ok(TickOutcome::DrainTimeout);
             }
@@ -399,6 +501,7 @@ async fn wait_poll_or_signal(
     logger: &mut JsonLogger,
     sigterm: &mut Signal,
     sigint: &mut Signal,
+    control: Option<&ControlState>,
 ) -> Option<DaemonExit> {
     if config.dispatcher.poll_interval.is_zero() {
         return None;
@@ -411,6 +514,10 @@ async fn wait_poll_or_signal(
         }
         _ = sigint.recv() => {
             log_signal(logger, "SIGINT");
+            Some(DaemonExit::Drained)
+        }
+        _ = control_shutdown(control) => {
+            log_signal(logger, "control.shutdown");
             Some(DaemonExit::Drained)
         }
     }

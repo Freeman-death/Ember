@@ -18,9 +18,18 @@
 //! set a tick claims nothing; an event whose run is paused is
 //! released straight back to `pending` untouched
 //! ([`Db::release_claimed_event`]) and never reaches a handler.
+//! The paused-run set is snapshotted **once at the start of a tick**
+//! ([`Db::paused_runs`]) and applied uniformly to every event in the
+//! batch: a `run.resume` that lands mid-tick cannot split one run's
+//! claimed batch into released-now vs dispatched-now, which would
+//! rotate the resume order away from `id` order (issue #24 acceptance
+//! "resume → processed in `id` order"). Every event of a run therefore
+//! sees the same pause verdict — either the whole batch is released
+//! (and claimed together, in `(available_at, id)` order, on a later
+//! tick) or the whole batch is dispatched.
 //! Run pause is currently the `run_paused:<run_id>` daemon_state
 //! keys (see `store::events`); when T03 lands `runs.status`, the
-//! backing check changes behind [`Db::is_run_paused`] and this
+//! backing check changes behind [`Db::paused_runs`] and this
 //! module does not change.
 //!
 //! A tick is one drain pass: reclaim expired leases, then claim up
@@ -38,7 +47,7 @@ use crate::store::{
 };
 use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -211,10 +220,20 @@ impl Dispatcher {
     }
 
     /// One drain pass at `now` (unix epoch seconds): reclaim expired
-    /// leases, short-circuit while globally paused, claim due
-    /// events, release run-paused ones back to `pending`, and run
-    /// handlers for the rest with at most `config.concurrency` in
-    /// flight. Claimed order is the store's `(available_at, id)`.
+    /// leases, short-circuit while globally paused, snapshot the
+    /// paused-run set, claim due events, release run-paused ones back
+    /// to `pending`, and run handlers for the rest with at most
+    /// `config.concurrency` in flight. Claimed order is the store's
+    /// `(available_at, id)`.
+    ///
+    /// The paused-run set is read **once** here and applied to the
+    /// whole batch, so a `run.resume` landing mid-tick cannot split a
+    /// run's claimed batch into released-now vs dispatched-now (which
+    /// would rotate the resume order away from `id` order — issue #24
+    /// acceptance). A run paused at snapshot time has every event
+    /// released; a run resumed at snapshot time has every event
+    /// dispatched. A pause that lands after the snapshot is treated
+    /// as in-flight (D5 soft pause: the current tick finishes).
     pub async fn tick(&self, now: i64) -> Result<DispatchReport, SqliteStoreError> {
         let mut report = DispatchReport {
             reclaimed: self.db.reclaim_expired_leases(now)?,
@@ -223,22 +242,15 @@ impl Dispatcher {
         if self.db.is_global_paused()? {
             return Ok(report);
         }
+        let paused_runs: HashSet<String> = self.db.paused_runs()?.into_iter().collect();
         let claimed = self
             .db
             .claim_batch(self.config.claim_limit, now, self.config.lease_secs)?;
         report.claimed = claimed.len();
-        let mut to_dispatch = Vec::new();
-        for ev in claimed {
-            let paused = match &ev.run_id {
-                Some(run_id) => self.db.is_run_paused(run_id)?,
-                None => false,
-            };
-            if paused {
-                if self.db.release_claimed_event(ev.id)? {
-                    report.skipped_paused += 1;
-                }
-            } else {
-                to_dispatch.push(ev);
+        let (to_dispatch, paused_events) = partition_claimed(claimed, &paused_runs);
+        for ev in &paused_events {
+            if self.db.release_claimed_event(ev.id)? {
+                report.skipped_paused += 1;
             }
         }
         let ctx = DaemonCtx {
@@ -290,6 +302,33 @@ impl Dispatcher {
             }
         }
     }
+}
+
+/// Split a claimed batch against a **single** pause snapshot: events
+/// whose run is in `paused_runs` are returned as `paused_events` (to
+/// be released back to `pending`), the rest as `to_dispatch` (in the
+/// store's `(available_at, id)` order). Because the snapshot is read
+/// once per tick, every event of a run gets the same verdict — the
+/// property that keeps a mid-tick `run.resume` from rotating the
+/// resume order (issue #24). Pure; no store access.
+fn partition_claimed(
+    claimed: Vec<EventRecord>,
+    paused_runs: &HashSet<String>,
+) -> (Vec<EventRecord>, Vec<EventRecord>) {
+    let mut to_dispatch = Vec::with_capacity(claimed.len());
+    let mut paused_events = Vec::new();
+    for ev in claimed {
+        let paused = ev
+            .run_id
+            .as_deref()
+            .is_some_and(|run_id| paused_runs.contains(run_id));
+        if paused {
+            paused_events.push(ev);
+        } else {
+            to_dispatch.push(ev);
+        }
+    }
+    (to_dispatch, paused_events)
 }
 
 /// Run one event's handler (if any) and apply the outcome.
@@ -518,6 +557,94 @@ mod tests {
         assert_eq!(
             db.get_event(paused_id).expect("get").expect("row").status,
             EVENT_STATUS_DONE
+        );
+    }
+
+    /// Regression (#24 rework): a run's claimed batch is partitioned
+    /// against ONE pause snapshot, so a `run.resume` landing after the
+    /// snapshot cannot split it into released-now vs dispatched-now.
+    /// A paused run's whole batch is released together and, once
+    /// resumed, claimed together and dispatched in `id` order — never
+    /// a cyclic rotation (`3,1,2` / `2,3,1`).
+    #[tokio::test]
+    async fn paused_run_batch_is_released_atomically_then_resumes_in_id_order() {
+        let (_dir, db) = test_db();
+        let handler = Arc::new(RecordingHandler::new(
+            &["node.completed"],
+            HandlerOutcome::Done,
+        ));
+        let calls = Arc::clone(&handler.calls);
+        let id1 = enqueue(&db, Some("run-a"), "node.completed", "a1", 100);
+        let id2 = enqueue(&db, Some("run-a"), "node.completed", "a2", 100);
+        let id3 = enqueue(&db, Some("run-a"), "node.completed", "a3", 100);
+        db.set_run_paused("run-a", true).expect("pause run-a");
+        let dispatcher = dispatcher_with(db.clone(), vec![handler], DispatcherConfig::default());
+
+        // Paused tick: the whole batch is released, nothing dispatched.
+        let report = dispatcher.tick(100).await.expect("paused tick");
+        assert_eq!(report.claimed, 3);
+        assert_eq!(
+            report.skipped_paused, 3,
+            "every event of the paused run is released together"
+        );
+        assert_eq!(report.completed, 0);
+        assert!(calls.lock().expect("calls lock").is_empty());
+        for id in [id1, id2, id3] {
+            assert_eq!(
+                db.get_event(id).expect("get").expect("row").status,
+                EVENT_STATUS_PENDING
+            );
+        }
+
+        // Resume: the whole batch is claimed together and dispatched in
+        // `id` order.
+        db.set_run_paused("run-a", false).expect("resume run-a");
+        let report = dispatcher.tick(100).await.expect("resumed tick");
+        assert_eq!(report.claimed, 3);
+        assert_eq!(report.skipped_paused, 0);
+        assert_eq!(report.completed, 3);
+        assert_eq!(
+            *calls.lock().expect("calls lock"),
+            [id1, id2, id3],
+            "resume must process in id order, never a rotation"
+        );
+    }
+
+    /// `partition_claimed` applies one snapshot uniformly: the same
+    /// snapshot always yields the same partition (no per-event live
+    /// reads), and a run's events are all-or-nothing.
+    #[test]
+    fn partition_claimed_applies_one_snapshot_uniformly() {
+        let (_dir, db) = test_db();
+        let id1 = enqueue(&db, Some("run-a"), "node.completed", "p1", 100);
+        let id2 = enqueue(&db, Some("run-a"), "node.completed", "p2", 100);
+        let id3 = enqueue(&db, Some("run-b"), "node.completed", "p3", 100);
+        let claimed: Vec<EventRecord> = [id1, id2, id3]
+            .iter()
+            .map(|id| db.get_event(*id).expect("get").expect("row"))
+            .collect();
+
+        let mut paused = HashSet::new();
+        paused.insert("run-a".to_string());
+        let (to_dispatch, released) = partition_claimed(claimed.clone(), &paused);
+        assert_eq!(
+            released.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [id1, id2]
+        );
+        assert_eq!(to_dispatch.iter().map(|e| e.id).collect::<Vec<_>>(), [id3]);
+
+        // Re-partitioning with the same snapshot is identical: a resume
+        // that lands after the snapshot cannot change the verdict.
+        let (to_dispatch2, released2) = partition_claimed(claimed.clone(), &paused);
+        assert_eq!(released2.len(), 2);
+        assert_eq!(to_dispatch2.len(), 1);
+
+        // Nothing paused: the whole batch dispatches in `id` order.
+        let (to_dispatch, released) = partition_claimed(claimed, &HashSet::new());
+        assert!(released.is_empty());
+        assert_eq!(
+            to_dispatch.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [id1, id2, id3]
         );
     }
 

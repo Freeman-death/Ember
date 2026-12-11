@@ -84,6 +84,7 @@ reduced to a single JSON-safe line so a crafted value cannot forge a record.
 | --- | --- | --- |
 | `EMBER_DATA_DIR` | `~/.ember` | data dir; lock, db, `logs/` live here |
 | `EMBER_DB` | `<data-dir>/ember.db` | database override |
+| `EMBER_DAEMON_SOCKET` | `<data-dir>/ember.sock` | control socket path override |
 | `EMBER_DAEMON_DRAIN_SECS` | `30` | SIGTERM drain budget |
 | `EMBER_DAEMON_LOG_MAX_BYTES` | `4194304` | rotation threshold |
 | `EMBER_DAEMON_LOG_BACKUPS` | `3` | rotated files kept |
@@ -91,10 +92,51 @@ reduced to a single JSON-safe line so a crafted value cannot forge a record.
 | `EMBER_EVENT_LEASE_SECS` | `300` | claim lease (reclaim after a crash) |
 | `EMBER_EVENT_MAX_ATTEMPTS` | `5` | retries before `dead` |
 
+## Control socket and operational commands (T01 slice 5)
+
+The daemon is the single writer of queue state, so operational commands do
+not open the database: they talk to the daemon over a Unix domain socket.
+
+* Path: `<data-dir>/ember.sock`, overridable with `EMBER_DAEMON_SOCKET`.
+  The file is `chmod 0600` after bind; **ownership is the authentication**
+  (no token/password in the payload), so a non-owner cannot connect. It is
+  bound only after the instance flock is held, so any pre-existing socket
+  file is stale and safe to replace; only the socket this process bound
+  (matched by device + inode) is removed on exit.
+* Framing: JSON Lines — one JSON object per `\n`-terminated line, e.g.
+  `printf '{"v":1,"id":"a1","cmd":"status"}\n' | nc -U <data-dir>/ember.sock`.
+  Every request carries `v` (protocol version, currently 1) and a
+  caller-supplied `id`, echoed verbatim on every response/stream frame for
+  that request. Request lines are bounded (64 KiB) and connections are
+  capped; malformed, oversized and version-mismatched lines get typed
+  `error` frames (`bad_request`, `payload_too_large`, `version_mismatch`)
+  and the connection stays usable.
+* Commands: `status`, `runs.list` (stable `{"runs": []}` until the `runs`
+  table lands in #28), `run.pause {run_id, now}`, `run.resume {run_id}`,
+  `global.pause`, `global.resume`, `events.tail {run_id?, follow}`,
+  `shutdown`.
+* CLI: `ember status`, `ember pause [<run>|--all] [--now]`,
+  `ember resume [<run>|--all]`, `ember events [--run <id>] [--follow]`.
+  `ember daemon --http <host:port>` is parsed and stored only; binding the
+  HTTP listener is #26. First-token dispatch means
+  `ember --once "status of this repo"` still treats the text as a prompt.
+* Pause semantics (D5): pause is queue filtering (`run_paused:<run_id>` /
+  `global_paused`), never an event status `paused` — paused events stay
+  `pending` and resume keeps `(available_at, id)` ordering. A soft pause
+  lets the in-flight tool call finish, then interrupts; `pause --now`
+  interrupts immediately and persists the interruption.
+* `events --follow`: streams `stream` frames under one request `id` as new
+  rows appear, then an `end` frame on daemon shutdown. Disconnecting the
+  client ends that stream only; the daemon keeps serving. A non-`--follow`
+  tail is a single `events.tail` reply.
+* Errors: no daemon listening (missing/refused socket) reports
+  `no daemon is running (start one with 'ember daemon')`; a daemon speaking
+  an unsupported protocol version reports the mismatch and asks for an
+  upgrade of one side — the two are never conflated.
+
 ## Not in this slice
 
-Control socket (#24), HTTP ingress listener (#26), the `runs` table (#28) and
-the `ember status/pause/resume/events` client commands are later T01 slices.
+HTTP ingress listener (#26) and the `runs` table (#28) are later T01 work.
 Slice 4 registers no event handlers yet — handlers arrive with slices 5–7 and
 T02/T03 — so events of unregistered kinds follow the dispatcher's existing
 contract (`failed` with `last_error = "no handler registered for kind …"`).
@@ -103,6 +145,7 @@ contract (`failed` with `last_error = "no handler registered for kind …"`).
 
 ```sh
 cargo test --locked --test t01_daemon          # six subprocess acceptance tests
+cargo test --locked --test t01_control         # control-socket round-trip acceptance tests
 cargo test --locked --lib daemon::             # lock/runtime/log/daemon units
 EMBER_CI_MODE=native ./scripts/ci.sh --full
 ```

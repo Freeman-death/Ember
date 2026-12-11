@@ -42,6 +42,13 @@ enum EngineCommand {
     Status {
         reply: oneshot::Sender<EngineStatus>,
     },
+    /// Interrupt the active turn (T01 D5 pause strengths). `now = true`
+    /// is the hard strength (`pause --now`): cancel immediately rather
+    /// than waiting for the in-flight tool call to finish.
+    Interrupt {
+        now: bool,
+        reply: oneshot::Sender<()>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -70,21 +77,15 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-/// Handle to the dedicated engine thread. Dropping it (without
-/// [`EngineHandle::shutdown`]) still asks the engine to stop; the thread
-/// is detached rather than joined in that case.
-pub struct EngineHandle {
+/// A cloneable control handle to the dedicated engine thread: hand one
+/// to the control socket so `pause` can interrupt the active turn (D5)
+/// without owning the thread's join handle.
+#[derive(Clone)]
+pub struct EngineControl {
     tx: mpsc::UnboundedSender<EngineCommand>,
-    join: Option<std::thread::JoinHandle<Result<(), String>>>,
-    status: EngineStatus,
 }
 
-impl EngineHandle {
-    /// Root thread the engine's session owns (known since startup).
-    pub fn status(&self) -> &EngineStatus {
-        &self.status
-    }
-
+impl EngineControl {
     /// Ask the engine for its live status through the channel — proves
     /// the `!Send` session is still owned by, and answering from, its
     /// own thread rather than having leaked across the split.
@@ -96,12 +97,63 @@ impl EngineHandle {
         rx.await.map_err(|_| EngineError::Unavailable)
     }
 
+    /// Interrupt the active turn (T01 D5). Soft (`now = false`) delivers
+    /// `Session::request_interrupt`, which the turn driver honours at the
+    /// next event boundary — i.e. after the in-flight tool call finishes.
+    /// Hard (`now = true`) is the same actor call minus that wait (the
+    /// turn-task cancellation it fronts arrives with the T02/T03 turn
+    /// executor).
+    pub async fn request_interrupt(&self, now: bool) -> Result<(), EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCommand::Interrupt { now, reply })
+            .map_err(|_| EngineError::Unavailable)?;
+        rx.await.map_err(|_| EngineError::Unavailable)
+    }
+
+    fn send_shutdown(&self) {
+        let _ = self.tx.send(EngineCommand::Shutdown {
+            reply: oneshot::channel().0,
+        });
+    }
+}
+
+/// Handle to the dedicated engine thread. Dropping it (without
+/// [`EngineHandle::shutdown`]) still asks the engine to stop; the thread
+/// is detached rather than joined in that case.
+pub struct EngineHandle {
+    control: EngineControl,
+    join: Option<std::thread::JoinHandle<Result<(), String>>>,
+    status: EngineStatus,
+}
+
+impl EngineHandle {
+    /// Root thread the engine's session owns (known since startup).
+    pub fn status(&self) -> &EngineStatus {
+        &self.status
+    }
+
+    /// A cloneable control handle for the control socket.
+    pub fn control(&self) -> EngineControl {
+        self.control.clone()
+    }
+
+    /// Ask the engine for its live status through the channel.
+    pub async fn request_status(&self) -> Result<EngineStatus, EngineError> {
+        self.control.request_status().await
+    }
+
     /// Send the shutdown command, wait at most `timeout` for the engine
     /// to wind the session down, then join the thread. Returns whether
     /// the engine acknowledged in time.
     pub async fn shutdown(mut self, timeout: Duration) -> bool {
         let (reply, rx) = oneshot::channel();
-        let acknowledged = if self.tx.send(EngineCommand::Shutdown { reply }).is_err() {
+        let acknowledged = if self
+            .control
+            .tx
+            .send(EngineCommand::Shutdown { reply })
+            .is_err()
+        {
             false
         } else {
             tokio::time::timeout(timeout, rx).await.is_ok()
@@ -124,9 +176,44 @@ impl Drop for EngineHandle {
     fn drop(&mut self) {
         // Best effort: a daemon that returns early must not leave the
         // engine thread running with a live Infinity session.
-        let _ = self.tx.send(EngineCommand::Shutdown {
-            reply: oneshot::channel().0,
-        });
+        self.control.send_shutdown();
+    }
+}
+
+/// Production [`super::control::TurnRunner`]: forwards the control
+/// socket's pause strengths to the D2 engine actor, which owns the
+/// `!Send` session. Nothing here touches the session directly — every
+/// interrupt crosses the same `mpsc` boundary as status/shutdown.
+pub struct EngineTurnRunner {
+    control: EngineControl,
+}
+
+impl EngineTurnRunner {
+    pub fn new(control: EngineControl) -> Self {
+        EngineTurnRunner { control }
+    }
+}
+
+#[async_trait::async_trait]
+impl super::control::TurnRunner for EngineTurnRunner {
+    fn turn_active(&self) -> bool {
+        // The T02/T03 turn executor is what makes a turn observable; the
+        // slice-5 shell never has one running.
+        false
+    }
+
+    async fn interrupt_soft(&self) -> Result<(), String> {
+        self.control
+            .request_interrupt(false)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn interrupt_now(&self) -> Result<(), String> {
+        self.control
+            .request_interrupt(true)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -143,7 +230,7 @@ pub fn spawn_engine(
         .map_err(|_| EngineError::Spawn)?;
     match ready_rx.recv_timeout(ENGINE_READY_TIMEOUT) {
         Ok(Ok(root_thread_id)) => Ok(EngineHandle {
-            tx: cmd_tx,
+            control: EngineControl { tx: cmd_tx },
             join: Some(join),
             status: EngineStatus {
                 root_thread_id: Some(root_thread_id),
@@ -195,6 +282,14 @@ fn engine_main(
                     let _ = reply.send(EngineStatus {
                         root_thread_id: Some(root_thread_id.clone()),
                     });
+                }
+                EngineCommand::Interrupt { now, reply } => {
+                    // Both strengths go through the D2 actor, which owns
+                    // the `!Send` session; `now` selects the hard strength
+                    // at the control layer (see `EngineControl`).
+                    let _ = now;
+                    session.request_interrupt();
+                    let _ = reply.send(());
                 }
                 EngineCommand::Shutdown { reply } => {
                     session.shutdown().await;

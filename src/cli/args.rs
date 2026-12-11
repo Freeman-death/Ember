@@ -27,7 +27,13 @@ pub(crate) fn print_help() {
     println!("  ember                          interactive REPL");
     println!("  ember --once \"<prompt>\"        send one prompt and exit");
     println!("  ember --resume                 deliver pending job results for the saved thread, then exit");
-    println!("  ember daemon [--foreground]   run the durable event-queue worker (single instance, SIGTERM drains <=30s)");
+    println!("  ember daemon [--foreground] [--http <host:port>]  run the durable event-queue worker (control socket <data-dir>/ember.sock, SIGTERM drains <=30s)");
+    println!("  ember status                  daemon health, pause state and event tallies");
+    println!(
+        "  ember pause [<run>|--all] [--now]  pause a run's queue (--now = interrupt immediately)"
+    );
+    println!("  ember resume [<run>|--all]    resume a paused run's queue");
+    println!("  ember events [--run <id>] [--follow]  list/stream queued events");
     println!("  ember workflow <cmd> ...       P2 app/service workflow (create|snapshot|test|review|approve|promote|preview|external|status|verify-staging)");
     println!("  ember import hermes [--skills] [--env]  copy Hermes skills/key into ~/.config/ember (explicit, one-time)");
     println!("  ember security <cmd> ...       P5 security mode (status|validate-scope); separate state, fail-closed scope gate");
