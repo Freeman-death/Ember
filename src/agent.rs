@@ -26,7 +26,7 @@ use infinity_agent_core::traits::ConversationStore as _;
 use infinity_agent_core::ThreadId;
 use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, UserContent};
 use infinity_provider_protocol::Usage;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1317,6 +1317,16 @@ impl Session {
     /// `child_timeout_secs`), wait for them to finish, then drive
     /// continuation turn(s) for their reports.
     ///
+    /// A child can finish *inside* the parent's turn (spawned and closed
+    /// before this function's first post-turn check), in which case the
+    /// open-children poll would see nothing even though the child's
+    /// report is queued for the parent. Closing the child is not the
+    /// observable end state — the report reaching the parent's persisted
+    /// history is. Each child first observed by this call is therefore
+    /// drained by one continuation turn after it closes, so the report is
+    /// consumed before returning (T00b A2; regression:
+    /// `spawn_worker_closed_before_parent_turn_end_still_delivers_report`).
+    ///
     /// Continuation attempts use a short timeout around `drive_turn`.
     /// That is safe here because `ThreadHandle::recv` is
     /// timeout-cancel-safe: upstream `handle.rs:100-102`
@@ -1337,6 +1347,16 @@ impl Session {
     pub async fn drive_until_quiet(
         &mut self,
     ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
+        // All child IDs (open + closed) before the first drive. A child
+        // spawned during the drive can close *and* complete its report
+        // round before the parent's turn ends, leaving that round's events
+        // buffered on the parent handle when `drive_turn` returns at the
+        // ack round. Neither the open-children poll nor `system_is_idle`
+        // observes buffered events, so a child first seen by this call is
+        // owed exactly one drain turn even when nothing looks live (T00b
+        // A2; regression:
+        // `spawn_worker_closed_before_parent_turn_end_still_delivers_report`).
+        let mut seen: HashSet<String> = self.all_child_ids();
         let mut merged = self.drive_turn().await?;
         if self.interrupted_turn.load(Ordering::SeqCst) {
             return Ok(merged);
@@ -1344,34 +1364,61 @@ impl Session {
         let wait_bound = Duration::from_secs(self.config.budget.child_timeout_secs.max(0) as u64);
         let deadline = Instant::now() + wait_bound;
         'outer: loop {
-            let mut waited_for_children = false;
+            // Wait for every open child to close.
             while !self.open_children_of_root().is_empty() && Instant::now() < deadline {
-                waited_for_children = true;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            if !waited_for_children {
-                break;
-            }
-            loop {
+            let children_now = self.all_child_ids();
+            let fresh: Vec<String> = children_now.difference(&seen).cloned().collect();
+            if self.system_is_idle() && self.open_children_of_root().is_empty() {
+                if fresh.is_empty() {
+                    break;
+                }
+                // Drain the report round(s) of children first observed by
+                // this call. When the round is still buffered this returns
+                // immediately; a genuine timeout means nothing is queued.
                 match tokio::time::timeout(Duration::from_secs(2), self.drive_turn()).await {
                     Ok(Ok(stats)) => {
                         merged.merge(stats);
-                        break;
+                        seen.extend(fresh);
+                        continue;
                     }
                     Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        if self.system_is_idle() && self.open_children_of_root().is_empty() {
-                            break 'outer;
-                        }
-                        if Instant::now() >= deadline {
-                            break 'outer;
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    Err(_) => break 'outer,
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_secs(2), self.drive_turn()).await {
+                Ok(Ok(stats)) => {
+                    merged.merge(stats);
+                    seen.extend(children_now);
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    if self.system_is_idle() && self.open_children_of_root().is_empty() {
+                        break 'outer;
                     }
+                    if Instant::now() >= deadline {
+                        break 'outer;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         }
         Ok(merged)
+    }
+
+    /// Every child of this session's root, open or closed (tombstoned
+    /// children excluded by the store query). Used to detect children
+    /// spawned during one `drive_until_quiet` call.
+    fn all_child_ids(&self) -> HashSet<String> {
+        let mut ids: Vec<String> = self.open_children_of_root();
+        if let Ok(closed) = self.db.closed_children_of_root(&self.thread_id()) {
+            ids.extend(closed.into_iter().map(|(child, _)| child));
+        }
+        ids.into_iter().collect()
     }
 
     pub async fn send_and_drive(
