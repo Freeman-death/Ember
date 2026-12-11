@@ -229,6 +229,168 @@ fn shell_timeout_kills_leader() {
 }
 
 #[cfg(unix)]
+fn tools_with_after_resolve_hook<F>(dir: &Path, hook: F) -> LocalTools
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let mut ws = Workspace::new(dir.to_path_buf());
+    ws.set_after_resolve_hook_for_test(Arc::new(hook));
+    LocalTools {
+        workspace: Arc::new(ws),
+        approver: Arc::new(FixedApprover(Decision::Allow)),
+        db: Db::open(&dir.join("ember-local-test.db")).expect("open test db"),
+        child_max_tool_calls: 40,
+    }
+}
+
+/// T00b B3: a directory swapped for an escaping symlink between
+/// `resolve_inside` and the open must not let a write land outside the
+/// workspace. The swap is forced deterministically by the test hook
+/// fired in `Workspace::confine` — exactly in the resolve/open window —
+/// and the subsequent open goes through the root `Dir` handle, which
+/// revalidates confinement and refuses the escaping symlink.
+#[cfg(unix)]
+#[test]
+fn write_after_resolve_symlink_swap_cannot_escape() {
+    let base = tempfile::tempdir().expect("td");
+    let ws_root = base.path().join("ws");
+    let sub = ws_root.join("sub");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&sub).expect("real subdir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(outside.join("secret.txt"), "outside-sentinel").expect("outside file");
+
+    let outside_hook = outside.clone();
+    let t = tools_with_after_resolve_hook(&ws_root, move || {
+        let _ = std::fs::remove_dir_all(&sub);
+        let _ = std::os::unix::fs::symlink(&outside_hook, &sub);
+    });
+
+    // `sub` is a real in-workspace directory when the path resolves;
+    // the hook replaces it with a symlink to `outside` before any I/O.
+    let out = t.do_write(&serde_json::json!({"path": "sub/pwned.txt", "content": "pwned"}));
+    assert!(out.starts_with("Error:"), "swapped write must fail: {out}");
+    assert!(
+        !outside.join("pwned.txt").exists(),
+        "nothing may be written outside the workspace"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("secret.txt")).expect("outside file intact"),
+        "outside-sentinel"
+    );
+}
+
+/// T00b B3: same forced swap on the read side — the outside content
+/// must neither be returned nor leaked into the error text.
+#[cfg(unix)]
+#[test]
+fn read_after_resolve_symlink_swap_cannot_escape() {
+    let base = tempfile::tempdir().expect("td");
+    let ws_root = base.path().join("ws");
+    let sub = ws_root.join("sub");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&sub).expect("real subdir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE-SENTINEL").expect("outside file");
+
+    let t = tools_with_after_resolve_hook(&ws_root, move || {
+        let _ = std::fs::remove_dir_all(&sub);
+        let _ = std::os::unix::fs::symlink(&outside, &sub);
+    });
+
+    let out = t.do_read(&serde_json::json!({"path": "sub/secret.txt"}));
+    assert!(out.starts_with("Error:"), "swapped read must fail: {out}");
+    assert!(
+        !out.contains("OUTSIDE-SENTINEL"),
+        "outside content must not leak: {out}"
+    );
+}
+
+/// T00b B3: legitimate in-workspace symlinks keep working through the
+/// `Dir`-handle I/O path (behaviour identical to the pre-B3 tools),
+/// while escaping symlinks are rejected by every file tool and nested
+/// escaping links are not descended into by list/search.
+#[cfg(unix)]
+#[test]
+fn tools_follow_in_workspace_symlinks_and_reject_escaping_ones() {
+    let base = tempfile::tempdir().expect("td");
+    let ws_root = base.path().join("ws");
+    let outside = base.path().join("outside");
+    let real = ws_root.join("real");
+    std::fs::create_dir_all(&real).expect("real dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(real.join("f.txt"), "inside-content\nsecond\n").expect("inside file");
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE-SENTINEL").expect("outside file");
+    std::os::unix::fs::symlink(&real, ws_root.join("inlink")).expect("in-workspace dir link");
+    std::os::unix::fs::symlink(real.join("f.txt"), ws_root.join("flink"))
+        .expect("in-workspace file link");
+    std::os::unix::fs::symlink(&outside, ws_root.join("link")).expect("escaping dir link");
+    std::os::unix::fs::symlink(outside.join("secret.txt"), ws_root.join("escfile"))
+        .expect("escaping file link");
+    let t = tools(&ws_root);
+
+    // Reads/writes/edits through in-workspace symlinks behave as before.
+    let r = t.do_read(&serde_json::json!({"path": "flink"}));
+    assert!(r.contains("inside-content"), "read via file link: {r}");
+    let r = t.do_read(&serde_json::json!({"path": "inlink/f.txt"}));
+    assert!(r.contains("inside-content"), "read via dir link: {r}");
+    let w = t.do_write(&serde_json::json!({"path": "inlink/new.txt", "content": "fresh"}));
+    assert!(w.starts_with("Wrote"), "write via dir link: {w}");
+    assert_eq!(
+        std::fs::read_to_string(real.join("new.txt")).expect("written via link"),
+        "fresh"
+    );
+    let e = t.do_edit(
+        &serde_json::json!({"path": "flink", "old_string": "second", "new_string": "third"}),
+    );
+    assert!(e.starts_with("Edited"), "edit via file link: {e}");
+    assert!(std::fs::read_to_string(real.join("f.txt"))
+        .expect("edited via link")
+        .contains("third"));
+
+    // List/search descend into in-workspace links, never into escaping ones.
+    let l = t.do_list(&serde_json::json!({"path": "inlink"}));
+    assert!(l.contains("f.txt"), "list via dir link: {l}");
+    let l = t.do_list(&serde_json::json!({}));
+    assert!(l.contains("inlink"), "root listing names the link: {l}");
+    assert!(
+        !l.contains("secret.txt"),
+        "root listing must not descend into escaping link: {l}"
+    );
+    let s = t.do_search(&serde_json::json!({"query": "inside-content"}));
+    assert!(s.contains("f.txt"), "search finds inside content: {s}");
+    let s = t.do_search(&serde_json::json!({"query": "OUTSIDE-SENTINEL"}));
+    assert!(
+        s.starts_with("No matches"),
+        "search must not read outside the workspace: {s}"
+    );
+
+    // Escaping symlinks are refused by every file tool.
+    let w = t.do_write(&serde_json::json!({"path": "link/evil.txt", "content": "pwned"}));
+    assert!(w.starts_with("Error:"), "escaping write refused: {w}");
+    let r = t.do_read(&serde_json::json!({"path": "escfile"}));
+    assert!(r.starts_with("Error:"), "escaping read refused: {r}");
+    assert!(!r.contains("OUTSIDE-SENTINEL"), "{r}");
+    let r = t.do_read(&serde_json::json!({"path": "link/secret.txt"}));
+    assert!(r.starts_with("Error:"), "escaping dir read refused: {r}");
+    let e = t.do_edit(
+        &serde_json::json!({"path": "link/secret.txt", "old_string": "OUTSIDE", "new_string": "x"}),
+    );
+    assert!(e.starts_with("Error:"), "escaping edit refused: {e}");
+    let l = t.do_list(&serde_json::json!({"path": "link"}));
+    assert!(l.starts_with("Error:"), "escaping list refused: {l}");
+    let s = t.do_search(&serde_json::json!({"query": "OUTSIDE-SENTINEL", "path": "link"}));
+    assert!(s.starts_with("Error:"), "escaping search refused: {s}");
+
+    // Nothing outside the workspace changed.
+    assert!(!outside.join("evil.txt").exists(), "no outside write");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("secret.txt")).expect("outside file intact"),
+        "OUTSIDE-SENTINEL"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn shell_timeout_kills_grandchild() {
     let dir = tempfile::tempdir().expect("td");

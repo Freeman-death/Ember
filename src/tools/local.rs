@@ -3,7 +3,11 @@
 //! Safeguards for v1 (permissions/isolation are designed to grow more
 //! sophisticated without changing tool shapes):
 //! * every path is confined to the workspace root (symlinks resolved on the
-//!   existing prefix; `..` escapes rejected),
+//!   existing prefix; `..` escapes rejected), and — since T00b B3 — the
+//!   file tools' actual I/O goes through a `cap_std::fs::Dir` handle opened
+//!   on the workspace root, so the check and the open cannot be raced by
+//!   swapping a component for an escaping symlink in between
+//!   (`resolve_inside` is retained for display/approval text only),
 //! * write/edit/shell require approval through the shared `Approver`,
 //! * shell children inherit only an allowlisted environment
 //!   (`crate::sys::env`; extra names via `EMBER_SHELL_ENV_ALLOW`),
@@ -21,14 +25,108 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Workspace confinement anchor for the local file tools.
+///
+/// Holds the canonical workspace root plus (when it could be opened at
+/// construction) a `cap_std::fs::Dir` handle on that root directory.
+/// Pinning the root inode in an open handle means later path swaps of
+/// the root itself cannot silently re-anchor the workspace; individual
+/// operations clone the handle and traverse from it, so a component
+/// swapped for an escaping symlink between the `resolve_inside` check
+/// and the open is rejected by `cap-std` at open time.
 pub struct Workspace {
     pub root: PathBuf,
+    /// Root directory handle opened by [`Workspace::new`], if the root
+    /// existed and could be opened then.
+    dir: Option<cap_std::fs::Dir>,
+    /// The `root` value `dir` was opened for; guards the (pathological)
+    /// case of the public `root` field being mutated after construction.
+    dir_for_root: Option<PathBuf>,
+    #[cfg(test)]
+    after_resolve_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Workspace {
     pub fn new(root: PathBuf) -> Self {
         let root = std::fs::canonicalize(&root).unwrap_or(root);
-        Self { root }
+        let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).ok();
+        let dir_for_root = dir.as_ref().map(|_| root.clone());
+        Self {
+            root,
+            dir,
+            dir_for_root,
+            #[cfg(test)]
+            after_resolve_hook: None,
+        }
+    }
+
+    /// A handle on the workspace root directory for confined I/O.
+    ///
+    /// Returns a clone of the handle pinned at construction when
+    /// available, otherwise opens the (canonical) root on demand.
+    /// All file-tool access goes through this handle — never through
+    /// resolved absolute paths — so `cap-std` revalidates confinement
+    /// at open time.
+    pub fn root_dir(&self) -> Result<cap_std::fs::Dir, String> {
+        let open_err =
+            |e: std::io::Error| format!("cannot open workspace root {}: {e}", self.root.display());
+        if self.dir_for_root.as_ref() == Some(&self.root) {
+            if let Some(dir) = &self.dir {
+                return dir.try_clone().map_err(open_err);
+            }
+        }
+        cap_std::fs::Dir::open_ambient_dir(&self.root, cap_std::ambient_authority())
+            .map_err(open_err)
+    }
+
+    /// Resolve `path` for confined I/O, returning `(display, relative)`.
+    ///
+    /// `display` is the `resolve_inside` result, used only for messages.
+    /// `relative` is that result made relative to the workspace root
+    /// (`.` for the root itself) and is the only form ever handed to I/O —
+    /// and then only relative to the [`Workspace::root_dir`] handle,
+    /// which revalidates confinement when opening. The resolved absolute
+    /// path is never opened through ambient authority.
+    fn confine(&self, path: &str) -> Result<(PathBuf, PathBuf), String> {
+        let resolved = self.resolve_inside(path)?;
+        self.run_after_resolve_hook();
+        let root_canon = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let rel = resolved
+            .strip_prefix(&root_canon)
+            .map_err(|_| format!("path '{path}' escapes workspace {}", self.root.display()))?;
+        let rel = if rel.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            rel.to_path_buf()
+        };
+        Ok((resolved, rel))
+    }
+
+    /// The root-relative path for confined I/O on `path` (`.` for the
+    /// workspace root). Pair with [`Workspace::root_dir`]; never join
+    /// the result onto `root` and open it via `std::fs` — that would
+    /// reintroduce the check-then-open race this exists to close.
+    pub fn confined_relative_path(&self, path: &str) -> Result<PathBuf, String> {
+        Ok(self.confine(path)?.1)
+    }
+
+    #[cfg(test)]
+    fn run_after_resolve_hook(&self) {
+        if let Some(hook) = &self.after_resolve_hook {
+            hook();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn run_after_resolve_hook(&self) {}
+
+    /// Test-only hook fired inside `confine` after `resolve_inside` has
+    /// succeeded and before any I/O opens the path, so tests can swap a
+    /// directory for an escaping symlink deterministically in the
+    /// resolve/open window.
+    #[cfg(test)]
+    pub(crate) fn set_after_resolve_hook_for_test(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.after_resolve_hook = Some(hook);
     }
 
     /// Resolve `path` (relative to workspace or absolute) and verify the
@@ -45,6 +143,10 @@ impl Workspace {
     /// (found by the T00 Q10 symlink property test). For
     /// not-yet-existing tails the components cannot be symlinks,
     /// so lexical appends there are exact.
+    ///
+    /// Since T00b B3 this is a display/approval-text helper only: its
+    /// result must not be opened via ambient paths. I/O uses
+    /// [`Workspace::confine`] + [`Workspace::root_dir`] instead.
     pub fn resolve_inside(&self, path: &str) -> Result<PathBuf, String> {
         let raw = Path::new(path);
         let joined = if raw.is_absolute() {
@@ -129,6 +231,42 @@ fn path_parts(p: &Path) -> Vec<PathPart> {
         }
     }
     out
+}
+
+/// Join a name onto a root-relative path without producing a `./` prefix
+/// for the workspace root itself, keeping displayed paths identical to
+/// the pre-B3 `strip_prefix(root)` rendering.
+fn join_rel(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    if parent == Path::new(".") {
+        PathBuf::from(name)
+    } else {
+        parent.join(name)
+    }
+}
+
+/// Metadata for a root-relative path through the `Dir` handle, returning
+/// the effective I/O path alongside it.
+///
+/// `cap-std` refuses absolute symlinks even when their target is inside
+/// the workspace, whereas the pre-B3 tools followed them during
+/// list/search walks. For those entries, fall back to the canonical
+/// confined relative path (via `confine`/`resolve_inside`, display
+/// path only) and stat *that* through the handle — the actual I/O
+/// still traverses from the root handle, so a swap racing the fallback
+/// resolution is revalidated (and refused if escaping) at open time.
+/// Escaping links yield `None` from both routes.
+fn confined_metadata(
+    dir: &cap_std::fs::Dir,
+    ws: &Workspace,
+    io_rel: &Path,
+    display_rel: &Path,
+) -> Option<(PathBuf, cap_std::fs::Metadata)> {
+    if let Ok(md) = dir.metadata(io_rel) {
+        return Some((io_rel.to_path_buf(), md));
+    }
+    let (_, canon) = ws.confine(&display_rel.to_string_lossy()).ok()?;
+    let md = dir.metadata(&canon).ok()?;
+    Some((canon, md))
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -219,11 +357,15 @@ impl LocalTools {
         let Some(path) = arg_str(args, "path") else {
             return "Error: read requires string arg 'path'".into();
         };
-        let resolved = match self.workspace.resolve_inside(path) {
+        let (resolved, rel) = match self.workspace.confine(path) {
             Ok(p) => p,
             Err(e) => return format!("Error: {e}"),
         };
-        match std::fs::read_to_string(&resolved) {
+        let dir = match self.workspace.root_dir() {
+            Ok(d) => d,
+            Err(e) => return format!("Error: cannot read {}: {e}", resolved.display()),
+        };
+        match dir.read_to_string(&rel) {
             Ok(content) => {
                 let max_lines = args
                     .get("max_lines")
@@ -248,47 +390,81 @@ impl LocalTools {
 
     fn do_list(&self, args: &serde_json::Value) -> String {
         let path = arg_str(args, "path").unwrap_or(".");
-        let resolved = match self.workspace.resolve_inside(path) {
+        let (resolved, rel) = match self.workspace.confine(path) {
             Ok(p) => p,
+            Err(e) => return format!("Error: {e}"),
+        };
+        let dir = match self.workspace.root_dir() {
+            Ok(d) => d,
             Err(e) => return format!("Error: {e}"),
         };
         let depth_limit = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
         let mut out = Vec::new();
-        fn walk(dir: &Path, root: &Path, depth: usize, limit: usize, out: &mut Vec<String>) {
+        // `dir_rel` is walked relative to the root handle; `prefix` is the
+        // matching display path relative to the workspace root (empty for
+        // the root itself). `metadata` follows symlinks but confined by
+        // `cap-std`, so an escaping symlink is listed by name only and
+        // never descended into, while an in-workspace symlink to a
+        // directory is descended into exactly as before.
+        fn walk(
+            ws: &Workspace,
+            dir: &cap_std::fs::Dir,
+            dir_rel: &Path,
+            prefix: &Path,
+            depth: usize,
+            limit: usize,
+            out: &mut Vec<String>,
+        ) {
             if depth > limit || out.len() > 1000 {
                 return;
             }
-            let Ok(entries) = std::fs::read_dir(dir) else {
+            let Ok(entries) = dir.read_dir(dir_rel) else {
                 return;
             };
-            let mut items: Vec<PathBuf> =
-                entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            items.sort();
-            for item in items {
-                let rel = item
-                    .strip_prefix(root)
-                    .unwrap_or(&item)
-                    .display()
-                    .to_string();
-                if item.is_dir() {
-                    out.push(format!("{rel}/"));
-                    walk(&item, root, depth + 1, limit, out);
-                } else {
-                    out.push(rel);
+            let mut names: Vec<std::ffi::OsString> = entries
+                .filter_map(|e| e.ok().map(|e| e.file_name()))
+                .collect();
+            names.sort();
+            for name in names {
+                let item_rel = join_rel(dir_rel, &name);
+                let display_rel = join_rel(prefix, &name);
+                let rel_str = display_rel.display().to_string();
+                // `confined_metadata` also follows absolute in-workspace
+                // symlinks (via the canonical confined path), preserving
+                // the pre-B3 walk; escaping links are listed by name only.
+                match confined_metadata(dir, ws, &item_rel, &display_rel) {
+                    Some((effective_rel, md)) if md.is_dir() => {
+                        out.push(format!("{rel_str}/"));
+                        walk(ws, dir, &effective_rel, &display_rel, depth + 1, limit, out);
+                    }
+                    _ => out.push(rel_str),
                 }
             }
         }
-        if resolved.is_dir() {
-            walk(&resolved, &self.workspace.root, 0, depth_limit, &mut out);
-            if out.is_empty() {
-                "(empty directory)".into()
-            } else {
-                out.join("\n")
+        match dir.metadata(&rel) {
+            Ok(md) if md.is_dir() => {
+                let prefix = if rel == Path::new(".") {
+                    PathBuf::new()
+                } else {
+                    rel.clone()
+                };
+                walk(
+                    &self.workspace,
+                    &dir,
+                    &rel,
+                    &prefix,
+                    0,
+                    depth_limit,
+                    &mut out,
+                );
+                if out.is_empty() {
+                    "(empty directory)".into()
+                } else {
+                    out.join("\n")
+                }
             }
-        } else if resolved.exists() {
-            resolved.display().to_string()
-        } else {
-            format!("Error: {} does not exist", resolved.display())
+            Ok(_) => resolved.display().to_string(),
+            Err(_) => format!("Error: {} does not exist", resolved.display()),
         }
     }
 
@@ -297,44 +473,67 @@ impl LocalTools {
             return "Error: search requires string arg 'query'".into();
         };
         let path = arg_str(args, "path").unwrap_or(".");
-        let resolved = match self.workspace.resolve_inside(path) {
+        let (_resolved, rel) = match self.workspace.confine(path) {
             Ok(p) => p,
             Err(e) => return format!("Error: {e}"),
         };
+        let dir = match self.workspace.root_dir() {
+            Ok(d) => d,
+            Err(e) => return format!("Error: {e}"),
+        };
         let mut hits = Vec::new();
-        let mut stack = vec![resolved];
+        // Stack of `(io_rel, display_rel)` root-relative pairs, walked
+        // through the root handle. `metadata`/`read_to_string` on the
+        // handle follow symlinks only while they stay inside the
+        // workspace, so nested escaping symlinks are neither descended
+        // into nor searched; `confined_metadata` additionally follows
+        // absolute in-workspace symlinks via their canonical confined
+        // path, as the pre-B3 walk did, while hits are still reported
+        // under the lexical display path.
+        let mut stack = vec![(rel.clone(), rel)];
         let mut visited_files = 0usize;
-        while let Some(current) = stack.pop() {
+        while let Some((current_io, current_display)) = stack.pop() {
             if hits.len() > 200 || visited_files > 5000 {
                 break;
             }
-            if current.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&current) {
+            let Some((effective, md)) =
+                confined_metadata(&dir, &self.workspace, &current_io, &current_display)
+            else {
+                continue;
+            };
+            if md.is_dir() {
+                if let Ok(entries) = dir.read_dir(&effective) {
                     for entry in entries.flatten() {
-                        let p = entry.path();
-                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        if p.is_dir()
+                        let name_os = entry.file_name();
+                        let p_io = join_rel(&effective, &name_os);
+                        let p_display = join_rel(&current_display, &name_os);
+                        let name = name_os.to_str().unwrap_or("");
+                        let child_is_dir =
+                            confined_metadata(&dir, &self.workspace, &p_io, &p_display)
+                                .map(|(_, m)| m.is_dir())
+                                .unwrap_or(false);
+                        if child_is_dir
                             && (name == ".git" || name == "target" || name == "node_modules")
                         {
                             continue;
                         }
-                        stack.push(p);
+                        stack.push((p_io, p_display));
                     }
                 }
-            } else if current.is_file() {
+            } else if md.is_file() {
                 visited_files += 1;
-                if let Ok(content) = std::fs::read_to_string(&current) {
+                if let Ok(content) = dir.read_to_string(&effective) {
                     if content.len() > 1_000_000 {
                         continue;
                     }
                     for (i, line) in content.lines().enumerate() {
                         if line.contains(query) {
-                            let rel = current
-                                .strip_prefix(&self.workspace.root)
-                                .unwrap_or(&current)
-                                .display()
-                                .to_string();
-                            hits.push(format!("{rel}:{}: {}", i + 1, truncate(line.trim(), 300)));
+                            hits.push(format!(
+                                "{}:{}: {}",
+                                current_display.display(),
+                                i + 1,
+                                truncate(line.trim(), 300)
+                            ));
                             if hits.len() > 200 {
                                 break;
                             }
@@ -354,16 +553,22 @@ impl LocalTools {
         let (Some(path), Some(content)) = (arg_str(args, "path"), arg_str(args, "content")) else {
             return "Error: write requires string args 'path' and 'content'".into();
         };
-        let resolved = match self.workspace.resolve_inside(path) {
+        let (resolved, rel) = match self.workspace.confine(path) {
             Ok(p) => p,
             Err(e) => return format!("Error: {e}"),
         };
-        if let Some(parent) = resolved.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return format!("Error: cannot create parent dir: {e}");
+        let dir = match self.workspace.root_dir() {
+            Ok(d) => d,
+            Err(e) => return format!("Error: cannot write {}: {e}", resolved.display()),
+        };
+        if let Some(parent) = rel.parent() {
+            if !parent.as_os_str().is_empty() && parent != Path::new(".") {
+                if let Err(e) = dir.create_dir_all(parent) {
+                    return format!("Error: cannot create parent dir: {e}");
+                }
             }
         }
-        match std::fs::write(&resolved, content) {
+        match dir.write(&rel, content.as_bytes()) {
             Ok(()) => format!("Wrote {} bytes to {}", content.len(), resolved.display()),
             Err(e) => format!("Error: cannot write {}: {e}", resolved.display()),
         }
@@ -377,11 +582,15 @@ impl LocalTools {
         ) else {
             return "Error: edit requires string args 'path', 'old_string', 'new_string'".into();
         };
-        let resolved = match self.workspace.resolve_inside(path) {
+        let (resolved, rel) = match self.workspace.confine(path) {
             Ok(p) => p,
             Err(e) => return format!("Error: {e}"),
         };
-        let content = match std::fs::read_to_string(&resolved) {
+        let dir = match self.workspace.root_dir() {
+            Ok(d) => d,
+            Err(e) => return format!("Error: cannot read {}: {e}", resolved.display()),
+        };
+        let content = match dir.read_to_string(&rel) {
             Ok(c) => c,
             Err(e) => return format!("Error: cannot read {}: {e}", resolved.display()),
         };
@@ -393,7 +602,7 @@ impl LocalTools {
             );
         }
         let updated = content.replacen(old, new, 1);
-        match std::fs::write(&resolved, updated) {
+        match dir.write(&rel, updated.as_bytes()) {
             Ok(()) => format!("Edited {}", resolved.display()),
             Err(e) => format!("Error: cannot write {}: {e}", resolved.display()),
         }
