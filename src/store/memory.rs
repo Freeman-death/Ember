@@ -54,7 +54,7 @@ impl Db {
             )
             .optional()
             ?;
-        let Some((root, mut parent, fresh, link_seq, deleted_at)) = row else {
+        let Some((root, parent, fresh, link_seq, deleted_at)) = row else {
             // Unknown thread: only rows scoped to itself (its own root).
             let rows = Self::live_memory_rows(&conn, thread_id, thread_id)?;
             return Ok(rows);

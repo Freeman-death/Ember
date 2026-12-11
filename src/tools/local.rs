@@ -101,7 +101,8 @@ fn spawn_shell_child(
     candidates: &[&str],
     command: &str,
     cwd_dir: &cap_std::fs::Dir,
-    cwd_display: &Path,
+    // Only used by the non-unix current_dir fallback below.
+    _cwd_display: &Path,
 ) -> std::io::Result<std::process::Child> {
     let mut last_err: Option<std::io::Error> = None;
     for shell in candidates {
@@ -119,7 +120,7 @@ fn spawn_shell_child(
         }
         #[cfg(not(unix))]
         {
-            cmd.current_dir(cwd_display);
+            cmd.current_dir(_cwd_display);
         }
         // Allowlist-only child env (T00 Q6): clears the
         // inherited env, then re-adds PATH/HOME/LC_*/… plus
