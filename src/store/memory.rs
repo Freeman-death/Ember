@@ -62,77 +62,9 @@ impl Db {
         if deleted_at.is_some() {
             return Ok(Vec::new());
         }
-        // Visibility: (scope_thread_id, max memory id visible from it).
-        let mut visible: Vec<(String, i64)> = vec![(thread_id.to_string(), i64::MAX)];
-        let mut current_link_seq = link_seq;
-        let mut current_fresh = fresh != 0;
-        let mut guard = 0usize;
-        while !current_fresh {
-            let Some(p) = parent.clone() else { break };
-            guard += 1;
-            if guard > 10_000 {
-                break;
-            }
-            visible.push((p.clone(), current_link_seq));
-            let prow = conn
-                .query_row(
-                    "SELECT parent_thread_id, fresh_context FROM threads WHERE thread_id=?1",
-                    params![p],
-                    |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
-                )
-                .optional()?;
-            match prow {
-                Some((pparent, pfresh)) => {
-                    parent = pparent;
-                    current_fresh = pfresh != 0;
-                }
-                None => break,
-            }
-            // The next link up uses the spawn cutoff recorded on the
-            // parent node itself.
-            let pseq: Option<i64> = conn
-                .query_row(
-                    "SELECT spawn_memory_seq FROM threads WHERE thread_id=?1",
-                    params![p],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .optional()?
-                .flatten();
-            current_link_seq = current_link_seq.min(pseq.unwrap_or(0));
-        }
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, root_thread_id, scope_thread_id, key, value, created_at FROM memory WHERE root_thread_id=?1 AND deleted_at IS NULL ORDER BY id DESC",
-            )
-            ?;
-        let rows = stmt.query_map(params![root], |r| {
-            Ok(MemoryRow {
-                id: r.get(0)?,
-                root_thread_id: r.get(1)?,
-                scope_thread_id: r.get(2)?,
-                key: r.get(3)?,
-                value: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        })?;
-        let mut all: Vec<MemoryRow> = Vec::new();
-        for row in rows {
-            all.push(row?);
-        }
-        // Closest scope first (visible[0] is the thread itself), then
-        // newest id first; first row per key wins.
-        let mut out: Vec<MemoryRow> = Vec::new();
-        for (scope, cutoff) in &visible {
-            for row in all
-                .iter()
-                .filter(|r| &r.scope_thread_id == scope && r.id <= *cutoff)
-            {
-                if !out.iter().any(|o: &MemoryRow| o.key == row.key) {
-                    out.push(row.clone());
-                }
-            }
-        }
-        Ok(out)
+        let visible = ancestor_visibility(&conn, thread_id, parent, fresh, link_seq)?;
+        let all = root_memory_rows(&conn, &root)?;
+        Ok(closest_scope_wins(&all, &visible))
     }
 
     fn live_memory_rows(
@@ -165,4 +97,98 @@ impl Db {
         }
         Ok(out)
     }
+}
+
+/// Visibility chain for scoped recall: `(scope_thread_id, max
+/// memory id visible from it)` for the thread itself plus each
+/// ancestor up to (not past) a fresh-context link. Extracted
+/// verbatim from `recall_memory`.
+fn ancestor_visibility(
+    conn: &Connection,
+    thread_id: &str,
+    mut parent: Option<String>,
+    fresh: i64,
+    link_seq: i64,
+) -> Result<Vec<(String, i64)>, SqliteStoreError> {
+    let mut visible: Vec<(String, i64)> = vec![(thread_id.to_string(), i64::MAX)];
+    let mut current_link_seq = link_seq;
+    let mut current_fresh = fresh != 0;
+    let mut guard = 0usize;
+    while !current_fresh {
+        let Some(p) = parent.clone() else { break };
+        guard += 1;
+        if guard > 10_000 {
+            break;
+        }
+        visible.push((p.clone(), current_link_seq));
+        let prow = conn
+            .query_row(
+                "SELECT parent_thread_id, fresh_context FROM threads WHERE thread_id=?1",
+                params![p],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        match prow {
+            Some((pparent, pfresh)) => {
+                parent = pparent;
+                current_fresh = pfresh != 0;
+            }
+            None => break,
+        }
+        // The next link up uses the spawn cutoff recorded on the
+        // parent node itself.
+        let pseq: Option<i64> = conn
+            .query_row(
+                "SELECT spawn_memory_seq FROM threads WHERE thread_id=?1",
+                params![p],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+        current_link_seq = current_link_seq.min(pseq.unwrap_or(0));
+    }
+    Ok(visible)
+}
+
+/// All live memory rows for one root, newest first. Extracted
+/// verbatim from `recall_memory`.
+fn root_memory_rows(conn: &Connection, root: &str) -> Result<Vec<MemoryRow>, SqliteStoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, root_thread_id, scope_thread_id, key, value, created_at FROM memory WHERE root_thread_id=?1 AND deleted_at IS NULL ORDER BY id DESC",
+        )
+        ?;
+    let rows = stmt.query_map(params![root], |r| {
+        Ok(MemoryRow {
+            id: r.get(0)?,
+            root_thread_id: r.get(1)?,
+            scope_thread_id: r.get(2)?,
+            key: r.get(3)?,
+            value: r.get(4)?,
+            created_at: r.get(5)?,
+        })
+    })?;
+    let mut all: Vec<MemoryRow> = Vec::new();
+    for row in rows {
+        all.push(row?);
+    }
+    Ok(all)
+}
+
+/// Closest scope first (`visible[0]` is the thread itself), then
+/// newest id first; first row per key wins. Extracted verbatim
+/// from `recall_memory`.
+fn closest_scope_wins(all: &[MemoryRow], visible: &[(String, i64)]) -> Vec<MemoryRow> {
+    let mut out: Vec<MemoryRow> = Vec::new();
+    for (scope, cutoff) in visible {
+        for row in all
+            .iter()
+            .filter(|r| &r.scope_thread_id == scope && r.id <= *cutoff)
+        {
+            if !out.iter().any(|o: &MemoryRow| o.key == row.key) {
+                out.push(row.clone());
+            }
+        }
+    }
+    out
 }

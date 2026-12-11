@@ -1,7 +1,7 @@
 //! Infinity conversation/state stores (moved verbatim from
 //! store.rs, T00 Q5).
 
-use super::{now_unix, Db, SqliteStoreError};
+use super::{now_unix, Db, NewMessageUsage, SqliteStoreError};
 use async_trait::async_trait;
 use infinity_agent_core::message::InfinityMessage;
 use infinity_agent_core::system::UserChoice;
@@ -93,21 +93,10 @@ impl ConversationStore for SqliteConversationStore {
         // the number of assistant/tool-call rows in this batch. Entries are
         // consumed from the queue only after the transaction below commits,
         // so any failure before commit leaves them queued for a retry.
-        let assistant_count = messages
-            .iter()
-            .filter(|(m, _)| {
-                matches!(
-                    m,
-                    InfinityMessage::Assistant { .. } | InfinityMessage::ToolCall { .. }
-                )
-            })
-            .count();
+        let assistant_count = messages.iter().filter(|(m, _)| usage_bearing(m)).count();
         let pending = self
             .db
             .peek_pending_usage(session_id.as_str(), assistant_count);
-        fn tok(v: Option<u64>) -> Option<i64> {
-            v.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
-        }
         let mut consumed = 0usize;
         let mut conn = self.db.lock()?;
         let tx = conn.transaction()?;
@@ -133,34 +122,9 @@ impl ConversationStore for SqliteConversationStore {
             // so later pairings stay aligned. User/tool-result rows never
             // consume usage; unconsumed pending entries (completions that
             // appended no message) stay queued for the next row.
-            if matches!(
-                msg,
-                InfinityMessage::Assistant { .. } | InfinityMessage::ToolCall { .. }
-            ) {
+            if usage_bearing(msg) {
                 if let Some(u) = pending.get(consumed) {
-                    let inserted = tx.execute(
-                        "INSERT OR IGNORE INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                        params![
-                            session_id.as_str(),
-                            next,
-                            u.model,
-                            tok(u.input_tokens),
-                            tok(u.output_tokens),
-                            tok(u.cache_read_tokens),
-                            tok(u.cache_write_tokens),
-                            tok(u.reasoning_tokens),
-                            u.cost_usd,
-                            u.created_at,
-                        ],
-                    );
-                    if let Err(e) = inserted {
-                        eprintln!(
-                            "ember: usage insert failed for thread {} ord {} \
-                             (message kept): {e}",
-                            session_id.as_str(),
-                            next
-                        );
-                    }
+                    insert_usage_row(&tx, session_id.as_str(), next, u);
                     consumed += 1;
                 }
             }
@@ -574,5 +538,51 @@ impl StateStore for SqliteStateStore {
             out.push(serde_json::from_str(&text)?);
         }
         Ok(out)
+    }
+}
+
+/// Assistant/tool-call rows carry one queued provider-usage entry
+/// each; user/tool-result rows never consume usage. Extracted
+/// verbatim from `append_messages`.
+fn usage_bearing(m: &InfinityMessage) -> bool {
+    matches!(
+        m,
+        InfinityMessage::Assistant { .. } | InfinityMessage::ToolCall { .. }
+    )
+}
+
+/// Persist one peeked usage entry inside the message transaction
+/// (best-effort: INSERT OR IGNORE, errors logged and skipped so the
+/// message still commits). Extracted verbatim from
+/// `append_messages`.
+fn insert_usage_row(
+    tx: &rusqlite::Transaction<'_>,
+    thread_id: &str,
+    ord: i64,
+    u: &NewMessageUsage,
+) {
+    fn tok(v: Option<u64>) -> Option<i64> {
+        v.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+    }
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            thread_id,
+            ord,
+            u.model,
+            tok(u.input_tokens),
+            tok(u.output_tokens),
+            tok(u.cache_read_tokens),
+            tok(u.cache_write_tokens),
+            tok(u.reasoning_tokens),
+            u.cost_usd,
+            u.created_at,
+        ],
+    );
+    if let Err(e) = inserted {
+        eprintln!(
+            "ember: usage insert failed for thread {thread_id} ord {ord} \
+             (message kept): {e}"
+        );
     }
 }
