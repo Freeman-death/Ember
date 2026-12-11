@@ -1,4 +1,5 @@
 pub(crate) mod args;
+pub(crate) mod daemon_cmd;
 pub(crate) mod doctor;
 pub(crate) mod import_cmd;
 pub(crate) mod models;
@@ -35,7 +36,7 @@ type BuildConfigError = ember::security::ScopeError;
 #[cfg(not(feature = "security"))]
 type BuildConfigError = String;
 
-fn build_config(cli: &Cli) -> Result<AppConfig, BuildConfigError> {
+pub(crate) fn build_config(cli: &Cli) -> Result<AppConfig, BuildConfigError> {
     let data_dir = resolve_data_dir();
     let db_path = resolve_db_path(&data_dir);
     // Reciprocal mode-separation guard (P5 M1 B2): personal entrypoints
