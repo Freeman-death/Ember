@@ -1,0 +1,43 @@
+# cargo-deny configuration (T00 Q2).
+#
+# Licenses: permissive families only. Dual/multi-licensed crates
+# (e.g. rustls-webpki "MPL-2.0 OR Apache-2.0 OR ISC") are allowed
+# via their permissive branch. Advisories deny (default db source).
+# Duplicate crate versions warn rather than fail.
+
+[advisories]
+version = 2
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+# Per-crate exceptions for transitive crates outside the families
+# above (verified by `cargo deny check licenses` against the real
+# graph; each scoped to one crate, everything else stays denied):
+#   clipboard-win / error-code  BSL-1.0          (windows-only, via rustyline/clipboard stack)
+#   smartstring                 MPL-2.0+         (via rap-protocol strkind)
+#   tiny-keccak                 CC0-1.0          (via sha3/keccak stack)
+#   webpki-roots/-root-certs    CDLA-Permissive-2.0 (rustls root stores)
+exceptions = [
+    { allow = ["BSL-1.0"], crate = "clipboard-win" },
+    { allow = ["BSL-1.0"], crate = "error-code" },
+    { allow = ["MPL-2.0"], crate = "smartstring" },
+    { allow = ["CC0-1.0"], crate = "tiny-keccak" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+]
+# cargo-deny >= 0.19: licenses outside `allow` are denied by
+# default (the old `unlicensed`/`copyleft` lint keys were removed).
+
+[bans]
+multiple-versions = "warn"

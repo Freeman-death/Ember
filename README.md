@@ -15,11 +15,20 @@ Hermes-style `/model` picker.
 > P2 (app/service workflows, bounded rework, staging pilot) merged
 > via PR #2; see [docs/P2.md](docs/P2.md).
 > P3 (Dokploy staging service: authenticated ingress, replay-safe
-> callbacks, backup/restore) is implemented on branch
-> `p3-vps-service`; see [docs/P3.md](docs/P3.md). The CLI,
-> providers, tools, and restart/resume machinery are implemented; see
-> "Verified behaviour" below for what has actually been exercised end
-> to end, and "Known limitations" for what has not.
+> callbacks, backup/restore) is implemented; see [docs/P3.md](docs/P3.md).
+> P4 (ratatui TUI) is merged. The CLI, providers, tools, and
+> restart/resume machinery are implemented; see "Verified
+> behaviour" below for what has actually been exercised end to
+> end, and "Known limitations" for what has not.
+>
+> Current work: **T00 quality hardening** (no behaviour changes)
+> on branch `t00-quality-hardening` — scorecard in
+> [docs/QUALITY.md](docs/QUALITY.md), architecture in
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), threat model in
+> [SECURITY.md](SECURITY.md). The T-card roadmap index is
+> [docs/tasks/00-INDEX.md](docs/tasks/00-INDEX.md); the P5–P7
+> security mode is **FROZEN** behind the `security` cargo
+> feature (default off).
 
 ## Install / update
 
@@ -96,8 +105,9 @@ Design points that matter:
   Write/edit/shell/background-job require approval, bound to the exact
   tool + arguments, prompted on `/dev/tty`, fail-closed without a terminal,
   and audit-logged to `<data-dir>/approvals.log`. All paths are confined to
-  the workspace root (symlink-aware), and shell children do not inherit
-  secret-looking environment variables.
+  the workspace root (symlink-aware), and shell children inherit only an
+  allowlisted environment (`PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*,
+  TERM, TMPDIR, TZ, PWD`, plus anything named in `EMBER_SHELL_ENV_ALLOW`).
 - **Credentials never enter the repo.** The OpenRouter key is resolved from
   `OPENROUTER_API_KEY`, `EMBER_ENV_FILE`, the existing Hermes profile `.env`
   (`~/.hermes/profiles/software-builder/.env`), `~/.hermes/.env`,
@@ -236,16 +246,56 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_PERMISSION_MODE` | `ask` (default) \| `allow` \| `deny` |
 | `EMBER_FAKE_MODEL=1` | Use the scripted offline model |
 | `EMBER_ENV_FILE` | Extra `.env` file to read the key from |
+| `EMBER_SHELL_ENV_ALLOW` | Comma-separated extra env names (or `PREFIX_*` patterns) inherited by shell/job/workflow child processes; everything not allowlisted is dropped |
 | `EMBER_TURN_TIMEOUT_SECS` | Per-turn deadline (default 900) |
 | `EMBER_MAX_ROUNDS_PER_TURN` / `EMBER_MAX_TOKENS_PER_TURN` | Root-turn budget caps (0 = unlimited) |
 | `EMBER_MAX_SUBAGENT_DEPTH` / `EMBER_MAX_CONCURRENT_SUBAGENTS` | Subagent spawn caps enforced at the store seam (defaults 1 / 4) |
 | `EMBER_USER_SKILLS_DIR` | User skills dir for slice-6 discovery (default `~/.hermes/skills`, read-only) |
 | `EMBER_CHILD_MAX_ROUNDS` / `EMBER_CHILD_MAX_TOKENS` / `EMBER_CHILD_MAX_TOOL_CALLS` / `EMBER_CHILD_TIMEOUT_SECS` | Per-worker budgets (defaults 20 / 200000 / 40 / 600; supervisor stops over-budget workers) |
 | `EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS` | P2 bounded-rework cap (default 3; exceeding it escalates the run to the operator) |
+| `EMBER_WORKFLOW_TEST_TIMEOUT_SECS` | Wall-clock limit for one P2 workflow test command (default 1800; on timeout the whole process group is killed and failed evidence with exit `-1` is recorded) |
 | `EMBER_INGRESS_TOKEN` / `EMBER_INGRESS_TENANT` / `EMBER_INGRESS_DB` / `EMBER_INGRESS_ADDR` | P3 `ember-ingress` service: bearer token (required, ≥16 chars), tenant (default `staging`), ledger DB path, listen address — see [docs/P3.md](docs/P3.md) |
 
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.
+
+### Child-process environment (allowlist)
+
+**Behaviour change (T00):** shell commands, background-job workers,
+workflow test commands and the self-update smoke probe no longer inherit
+the caller's environment minus dangerous names. They inherit **only** an
+allowlist:
+
+* `PATH, HOME, USER, LOGNAME, SHELL, LANG, TERM, TMPDIR, TZ, PWD`
+* every name starting with `LC_`
+* every name listed in `EMBER_SHELL_ENV_ALLOW`
+
+`EMBER_SHELL_ENV_ALLOW` is comma-separated; an entry ending in `*` is a
+prefix pattern (`CARGO_*` allows `CARGO_HOME` and `CARGO_TARGET_DIR`).
+Everything else is dropped — including build-tool variables a project may
+depend on: `CARGO_HOME`, `RUSTUP_HOME`, `NODE_ENV`, `NPM_CONFIG_*`,
+`GOPATH`, `JAVA_HOME`, `VIRTUAL_ENV`, `PYTHONPATH`. A name is never
+inherited just because it looks harmless: the allowlist is the whole
+contract, and unknown secrets (`MY_WEIRD_KEY`, future provider keys) cannot
+leak by accident.
+
+Worked examples:
+
+```sh
+# Rust project: let cargo/rustup find their home directories
+export CARGO_HOME="$HOME/.cargo"
+export RUSTUP_HOME="$HOME/.rustup"
+export EMBER_SHELL_ENV_ALLOW="CARGO_HOME,RUSTUP_HOME"
+
+# Node project: pass NODE_ENV and any NPM_CONFIG_* setting
+export NODE_ENV=test
+export EMBER_SHELL_ENV_ALLOW="NODE_ENV,NPM_CONFIG_*"
+```
+
+A command that needs a variable not listed here sees it as unset (the
+allowlist is applied with `env_clear` first). Extend the list rather than
+exporting the whole environment. The default list and matching rules live
+in `src/sys/env.rs`.
 
 ## Usage accounting
 
@@ -254,7 +304,7 @@ model, provider-reported cost when present) keyed to the assistant message
 it produced. Token fields are exactly what the provider reports in its
 `usage` object — unreported fields stay NULL, historical messages recorded
 before this feature have no rows and are never backfilled or estimated.
-Aggregates (per-thread / global / per-model / per-day) live in `src/store.rs`;
+Aggregates (per-thread / global / per-model / per-day) live in `src/store/usage.rs`;
 `scripts/hostwatch_push.py` surfaces them to Hostwatch. See
 [docs/USAGE.md](docs/USAGE.md).
 

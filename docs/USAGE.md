@@ -63,7 +63,7 @@ From inspection of `src/provider/openrouter.rs` / `src/provider/mod.rs`
 ## Schema (additive, migration-safe)
 
 New table, created with `CREATE TABLE IF NOT EXISTS` in the existing
-store init path (`src/store.rs`), keyed to the message it belongs to:
+store init path (`src/store/mod.rs`), keyed to the message it belongs to:
 
 ```sql
 CREATE TABLE IF NOT EXISTS message_usage (
@@ -176,5 +176,5 @@ provider calls in tests — fixtures only.
 - Hostwatch ingest contract: `deploy/collect-local.py` in
   hostwatch-projects (Mac Hermes pusher — same report schema).
 - Current interim pusher: `scripts/hostwatch_push.py` (this repo).
-- Provider layer: `src/provider/mod.rs`; store: `src/store.rs`;
+- Provider layer: `src/provider/mod.rs`; store: `src/store/`;
   message kinds: `messages.kind ∈ {user, assistant, tool_call, tool_result}`.

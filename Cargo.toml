@@ -5,13 +5,28 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Ember — a local-first personal coding agent built on the Hydro Infinity runtime"
 
+[features]
+default = []
+# T00 Q11: security mode (P5-P7) frozen behind this feature.
+# Default builds exclude src/security*.rs and the
+# ember-security-service binary entirely.
+security = []
+
+[[bin]]
+name = "ember-security-service"
+path = "src/bin/ember-security-service.rs"
+required-features = ["security"]
+
 [dependencies]
 infinity-agent-core = "0.2"
 infinity-provider-protocol = "0.2"
 rap-protocol = "0.2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util", "net"] }
+# P3 ingress HTTP stack (T00 Q8): replaces the hand-written HTTP/1.1 parser.
+axum = "0.8"
+tower-http = { version = "0.6", features = ["timeout"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1"
@@ -35,8 +50,10 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 libc = "0.2"
 
 [dev-dependencies]
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 tempfile = "3"
+# T00 Q10 property tests.
+proptest = "1"
 
 [profile.release]
 lto = "thin"

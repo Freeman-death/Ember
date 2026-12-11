@@ -759,7 +759,7 @@ mod tests {
         );
         // Allow mode is the documented carve-out (no display occurs):
         // over-long args still execute under owner allow policy.
-        let allow = approver("allow", path.clone());
+        let allow = approver("allow", path);
         assert_eq!(allow.approve("write", &long), Decision::Allow);
     }
 }

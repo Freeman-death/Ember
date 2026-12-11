@@ -259,6 +259,57 @@ fn spawn_worker_reads_and_reports() {
     });
 }
 
+/// T1b (T00b A2 regression): a child that finishes *before* the parent's
+/// turn ends must still have its report drained before `send_and_drive`
+/// returns. The scripted `SLOW_ACK` hook keeps the parent's ack round
+/// open while the child closes, so the child row is already `closed=1`
+/// when `drive_until_quiet` first checks for open children. Treating
+/// "no open children" as quiescence skipped the drain turn and returned
+/// the bare ack text (the flake seen under load).
+#[test]
+fn spawn_worker_closed_before_parent_turn_end_still_delivers_report() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let mut h = start_harness(BudgetConfig::default(), &dirs).await;
+
+        let stats = h
+            .session
+            .send_and_drive("SLOW_ACK spawn worker read file hello.txt")
+            .await
+            .expect("spawn turn");
+        assert!(
+            stats.text.contains("scripted child done"),
+            "parent return text must carry the report even when the child \
+             closed before the turn ended, got: {}",
+            stats.text
+        );
+
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        let msgs: Vec<String> = conn
+            .prepare("SELECT message_json FROM messages WHERE thread_id=?1")
+            .unwrap()
+            .query_map([h.session.thread_id()], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for m in msgs {
+            eprintln!("[A2TEST] msg: {}", &m[..m.len().min(180)]);
+        }
+        // Observable-state assertion: the child is closed and its report
+        // is in the parent's persisted history by the time the call
+        // returns (not merely racing the next poll).
+        let children = child_rows(&h.db_path);
+        assert_eq!(children.len(), 1, "exactly one child thread");
+        assert_eq!(children[0].1, 1, "child closed");
+        assert!(
+            thread_history_contains(&h.db_path, &h.session.thread_id(), "scripted child done"),
+            "parent history carries the child report when send_and_drive returns"
+        );
+
+        h.session.shutdown().await;
+    });
+}
+
 /// T2: a worker told to write never writes — the mutating tool is not
 /// offered to it, and even a forced call cannot reach the approver.
 /// The pre-existing target must stay byte-identical (P1.md T2).

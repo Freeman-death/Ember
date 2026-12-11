@@ -6,6 +6,8 @@
 //! it. All fixtures are synthetic local files; no network, no evidence
 //! leaves the tempdir.
 
+#![cfg(feature = "security")]
+
 use ember::security::{
     assert_mode_separation, gate_evidence_access, load_and_validate, load_and_validate_detailed,
     load_security_settings, save_security_settings, ExpectedScope, FixedClock, SecurityConfig,
@@ -442,7 +444,7 @@ fn cross_mode_isolation_databases_and_settings() {
     let security_db_path = security_dir.join("security.db");
     let security_settings_path = security_dir.join("settings.json");
     let sec_cfg = SecurityConfig {
-        data_dir: security_dir.clone(),
+        data_dir: security_dir,
         db_path: security_db_path.clone(),
         settings_path: security_settings_path.clone(),
     };

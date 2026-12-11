@@ -29,34 +29,14 @@ pub struct DelayedJobTool {
     pub data_dir: std::path::PathBuf,
 }
 
-#[cfg(unix)]
 fn detach(child: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        child.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    crate::sys::process::detach(child);
 }
-#[cfg(not(unix))]
-fn detach(_child: &mut Command) {}
 
 pub fn pid_alive(pid: i64) -> bool {
-    #[cfg(unix)]
-    {
-        if pid <= 0 {
-            return false;
-        }
-        // SAFETY: kill(pid, 0) only probes existence/permissions.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
+    match i32::try_from(pid) {
+        Ok(pid) => crate::sys::process::probe_pid(pid),
+        Err(_) => false,
     }
 }
 
@@ -91,6 +71,22 @@ pub fn spawn_job_worker(
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
+    // T00 Q6: allowlist-only env for the worker too. Path-only config
+    // names are then re-added explicitly (values are paths, not
+    // secrets) so the worker's mode-separation guard resolves the
+    // same personal/security roots as this parent process.
+    crate::sys::env::apply_allowlisted_env(&mut cmd);
+    for name in [
+        "EMBER_DATA_DIR",
+        "EMBER_DB",
+        "XDG_DATA_HOME",
+        "EMBER_SECURITY_DATA_DIR",
+        "EMBER_SECURITY_DB",
+    ] {
+        if let Ok(v) = std::env::var(name) {
+            cmd.env(name, v);
+        }
+    }
     detach(&mut cmd);
     let child = cmd
         .spawn()
@@ -117,6 +113,8 @@ pub fn run_job_worker(args: &[String]) -> i32 {
     }
     // Reciprocal mode-separation guard: a directly invoked worker must
     // not open a security-mode database as personal state.
+    // (Compiled out without the `security` feature, T00 Q11.)
+    #[cfg(feature = "security")]
     {
         let db_path_buf = std::path::PathBuf::from(&db_path);
         let personal_dir = crate::config::resolve_data_dir();

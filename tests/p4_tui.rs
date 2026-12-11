@@ -604,7 +604,7 @@ fn t4_tui_approver_audit_golden_and_overlong_deny() {
         slot: slot.clone(),
     });
     let view = approval_fixture();
-    let summary = view.summary.clone();
+    let summary = view.summary;
     let a = approver.clone();
     let summary_thread = summary.clone();
     let handle =
@@ -617,7 +617,7 @@ fn t4_tui_approver_audit_golden_and_overlong_deny() {
             context_limit: Some(128_000),
             suppress_tps: false,
         },
-        app_clock.clone(),
+        app_clock,
         false,
     );
     let mut taken = None;
