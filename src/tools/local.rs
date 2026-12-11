@@ -32,8 +32,19 @@ impl Workspace {
     }
 
     /// Resolve `path` (relative to workspace or absolute) and verify the
-    /// result stays inside the workspace. For not-yet-existing files the
-    /// parent is canonicalized and the final component appended.
+    /// result stays inside the workspace.
+    ///
+    /// Resolution is component-wise, like the kernel's: each
+    /// existing component is canonicalized, symlinks are followed
+    /// (bounded, like the kernel's 40), and `..` pops the
+    /// *resolved* prefix. The previous implementation rebuilt the
+    /// path from a canonicalized existing prefix plus a lexical
+    /// suffix, which silently reset to the lexical path whenever
+    /// the suffix was absolute — so `ws/link -> /outside` resolved
+    /// back inside the workspace and writes followed the link out
+    /// (found by the T00 Q10 symlink property test). For
+    /// not-yet-existing tails the components cannot be symlinks,
+    /// so lexical appends there are exact.
     pub fn resolve_inside(&self, path: &str) -> Result<PathBuf, String> {
         let raw = Path::new(path);
         let joined = if raw.is_absolute() {
@@ -41,27 +52,53 @@ impl Workspace {
         } else {
             self.root.join(raw)
         };
-        let resolved = resolve_lexically(&joined);
-        let mut existing = resolved.clone();
-        while !existing.exists() {
-            existing = existing
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("/"));
-            if existing.exists() {
-                break;
+        let joined = if joined.is_absolute() {
+            joined
+        } else {
+            std::env::current_dir()
+                .map(|d| d.join(&joined))
+                .unwrap_or(joined)
+        };
+        let mut queue: std::collections::VecDeque<PathPart> =
+            path_parts(&joined).into_iter().collect();
+        let mut cur = PathBuf::new();
+        let mut links_followed = 0usize;
+        while let Some(part) = queue.pop_front() {
+            match part {
+                PathPart::Anchor(a) => cur = a,
+                PathPart::Parent => {
+                    cur.pop();
+                }
+                PathPart::Name(name) => {
+                    let next = cur.join(&name);
+                    match std::fs::symlink_metadata(&next) {
+                        Ok(md) if md.file_type().is_symlink() => {
+                            links_followed += 1;
+                            if links_followed > 40 {
+                                return Err(format!(
+                                    "path '{path}' has too many symlinks (possible loop)"
+                                ));
+                            }
+                            let target = std::fs::read_link(&next).map_err(|e| {
+                                format!("path '{path}': cannot resolve symlink: {e}")
+                            })?;
+                            for p in path_parts(&target).into_iter().rev() {
+                                queue.push_front(p);
+                            }
+                        }
+                        Ok(_) => {
+                            cur = std::fs::canonicalize(&next).unwrap_or(next);
+                        }
+                        Err(_) => {
+                            cur = next;
+                        }
+                    }
+                }
             }
         }
-        let canon_existing = std::fs::canonicalize(&existing).unwrap_or(existing);
-        let suffix = resolved.strip_prefix(&canon_existing).unwrap_or(&resolved);
-        // Rebuild: canonical existing prefix + remaining suffix components.
-        let mut candidate = canon_existing;
-        for comp in suffix.components() {
-            candidate.push(comp.as_os_str());
-        }
-        let candidate = resolve_lexically(&candidate);
-        if candidate == self.root || candidate.starts_with(&self.root) {
-            Ok(candidate)
+        let root_canon = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        if cur == root_canon || cur.starts_with(&root_canon) {
+            Ok(cur)
         } else {
             Err(format!(
                 "path '{path}' escapes workspace {}",
@@ -71,24 +108,27 @@ impl Workspace {
     }
 }
 
-fn resolve_lexically(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+/// One component of a path being resolved by
+/// [`Workspace::resolve_inside`]; `.` components are dropped.
+enum PathPart {
+    /// Absolute anchor (`/` on unix, prefix/root on windows).
+    Anchor(PathBuf),
+    Parent,
+    Name(std::ffi::OsString),
+}
+
+fn path_parts(p: &Path) -> Vec<PathPart> {
+    let mut out = Vec::new();
     for comp in p.components() {
         match comp {
+            Component::RootDir => out.push(PathPart::Anchor(PathBuf::from("/"))),
+            Component::Prefix(pfx) => out.push(PathPart::Anchor(PathBuf::from(pfx.as_os_str()))),
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
+            Component::ParentDir => out.push(PathPart::Parent),
+            Component::Normal(name) => out.push(PathPart::Name(name.to_os_string())),
         }
     }
-    if out.as_os_str().is_empty() {
-        PathBuf::from("/")
-    } else if out.is_absolute() {
-        out
-    } else {
-        PathBuf::from(".").join(out)
-    }
+    out
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
