@@ -1,5 +1,6 @@
 pub(crate) mod args;
 pub(crate) mod doctor;
+pub(crate) mod import_cmd;
 pub(crate) mod models;
 pub(crate) mod once;
 pub(crate) mod repl;

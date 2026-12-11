@@ -51,7 +51,7 @@ run `./scripts/install.sh` from a checkout.
 cargo build
 # Offline deterministic model (no API key needed):
 ./target/debug/ember --fake --permission-mode allow --once "hello"
-# Live OpenRouter (key from OPENROUTER_API_KEY or ~/.hermes/profiles/software-builder/.env):
+# Live OpenRouter (key from OPENROUTER_API_KEY or ~/.config/ember/.env):
 ./target/debug/ember --once "read file Cargo.toml and tell me the package name"
 # Interactive TUI (TTY; falls back to the legacy REPL off-TTY):
 ./target/debug/ember
@@ -130,9 +130,11 @@ Design points that matter:
   allowlisted environment (`PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*,
   TERM, TMPDIR, TZ, PWD`, plus anything named in `EMBER_SHELL_ENV_ALLOW`).
 - **Credentials never enter the repo.** The OpenRouter key is resolved from
-  `OPENROUTER_API_KEY`, `EMBER_ENV_FILE`, the existing Hermes profile `.env`
-  (`~/.hermes/profiles/software-builder/.env`), `~/.hermes/.env`,
-  `~/.config/ember/.env`, or `./.env` — in that order — and is never logged.
+  `OPENROUTER_API_KEY`, `EMBER_ENV_FILE`, `~/.config/ember/.env`, or `./.env`
+  — in that order — and is never logged. Ember never reads `~/.hermes` at
+  runtime; `ember import hermes [--skills] [--env]` is the explicit,
+  one-time copy-in path, and `ember --doctor` warns (without printing any
+  key) when a key/skills exist only under `~/.hermes`.
 
 Data lives in `<data-dir>` (`EMBER_DATA_DIR`, else `$XDG_DATA_HOME/ember`,
 else `~/.ember`): `ember.db` (conversations, state, jobs), `settings.json`
@@ -202,9 +204,10 @@ Recorded as implemented and exercised during the P0 build (re-run
   parent's spawn-call resolution still works. Covered by `tests/p1_memory.rs`.
 - P1 on-demand skill import (slice 6): discovery scans
   `<workspace>/.ember/skills` and the user skills dir (default
-  `~/.hermes/skills`, override `EMBER_USER_SKILLS_DIR`) reading frontmatter
-  `name`/`description` only — bodies are never copied or stored (only a
-  body hash). Activation is explicit only (`load_skill` tool or `/skill
+  `~/.config/ember/skills`, override `EMBER_USER_SKILLS_DIR`) reading frontmatter
+  `name`/`description` only — discovery never copies or stores bodies (only a
+  body hash); the explicit `ember import hermes --skills` command is the one
+  path that copies `SKILL.md` files into the Ember skills dir. Activation is explicit only (`load_skill` tool or `/skill
   <name>`) and per-thread; the root prompt lists the catalogue without
   bodies, an activated skill's body is injected from the next resolve, and
   sibling/worker threads stay unactivated (no auto-activation). Covered by
@@ -288,7 +291,7 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_TURN_TIMEOUT_SECS` | Per-turn deadline (default 900) |
 | `EMBER_MAX_ROUNDS_PER_TURN` / `EMBER_MAX_TOKENS_PER_TURN` | Root-turn budget caps (0 = unlimited) |
 | `EMBER_MAX_SUBAGENT_DEPTH` / `EMBER_MAX_CONCURRENT_SUBAGENTS` | Subagent spawn caps enforced at the store seam (defaults 1 / 4) |
-| `EMBER_USER_SKILLS_DIR` | User skills dir for slice-6 discovery (default `~/.hermes/skills`, read-only) |
+| `EMBER_USER_SKILLS_DIR` | User skills dir for slice-6 discovery (default `~/.config/ember/skills`) |
 | `EMBER_CHILD_MAX_ROUNDS` / `EMBER_CHILD_MAX_TOKENS` / `EMBER_CHILD_MAX_TOOL_CALLS` / `EMBER_CHILD_TIMEOUT_SECS` | Per-worker budgets (defaults 20 / 200000 / 40 / 600; supervisor stops over-budget workers) |
 | `EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS` | P2 bounded-rework cap (default 3; exceeding it escalates the run to the operator) |
 | `EMBER_WORKFLOW_TEST_TIMEOUT_SECS` | Wall-clock limit for one P2 workflow test command (default 1800; on timeout the whole process group is killed and failed evidence with exit `-1` is recorded) |

@@ -28,6 +28,7 @@ pub(crate) fn print_help() {
     println!("  ember --once \"<prompt>\"        send one prompt and exit");
     println!("  ember --resume                 deliver pending job results for the saved thread, then exit");
     println!("  ember workflow <cmd> ...       P2 app/service workflow (create|snapshot|test|review|approve|promote|preview|external|status|verify-staging)");
+    println!("  ember import hermes [--skills] [--env]  copy Hermes skills/key into ~/.config/ember (explicit, one-time)");
     println!("  ember security <cmd> ...       P5 security mode (status|validate-scope); separate state, fail-closed scope gate");
     println!("  ember --doctor                 check workspace, database, credentials (redacted), provider");
     println!(

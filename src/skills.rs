@@ -1,11 +1,13 @@
-//! On-demand Hermes skill import (P1 slice 6): discovery only.
+//! On-demand skill discovery (P1 slice 6).
 //!
 //! Scans `<workspace>/.ember/skills/*/SKILL.md` and the user skills dir
-//! (`~/.hermes/skills` by default), reading ONLY the frontmatter
-//! `name`/`description` plus a hash of the body. Skill bodies are never
-//! stored in the database and user skills are never copied anywhere;
-//! the body is re-read from its original path at activation-resolve
-//! time and only injected when its hash still matches the registry.
+//! (`~/.config/ember/skills` by default, override `EMBER_USER_SKILLS_DIR`),
+//! reading ONLY the frontmatter `name`/`description` plus a hash of the
+//! body. Skill bodies are never stored in the database; the body is
+//! re-read from its path at activation-resolve time and only injected
+//! when its hash still matches the registry. Copying skills in from
+//! another tool's home is the explicit `ember import hermes` command
+//! (T17 D2, see `import_hermes`) — runtime discovery never reads that home.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
