@@ -306,6 +306,45 @@ fn read_after_resolve_symlink_swap_cannot_escape() {
     );
 }
 
+/// T00b follow-up: same forced swap on the shell `cwd` — the subdir
+/// is opened through the root Dir handle after `confine`, so an
+/// escaping symlink swapped in the window is refused and the shell
+/// never spawns outside the workspace.
+#[cfg(unix)]
+#[test]
+fn shell_cwd_after_resolve_symlink_swap_cannot_escape() {
+    let base = tempfile::tempdir().expect("td");
+    let ws_root = base.path().join("ws");
+    let sub = ws_root.join("sub");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&sub).expect("real subdir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE-SENTINEL").expect("outside file");
+
+    let outside_hook = outside.clone();
+    let t = tools_with_after_resolve_hook(&ws_root, move || {
+        let _ = std::fs::remove_dir_all(&sub);
+        let _ = std::os::unix::fs::symlink(&outside_hook, &sub);
+    });
+
+    let out = t.do_shell(&serde_json::json!({
+        "command": "touch pwned.txt; cat secret.txt",
+        "cwd": "sub",
+    }));
+    assert!(
+        out.starts_with("Error:"),
+        "swapped shell cwd must fail: {out}"
+    );
+    assert!(
+        !outside.join("pwned.txt").exists(),
+        "shell must not run outside the workspace"
+    );
+    assert!(
+        !out.contains("OUTSIDE-SENTINEL"),
+        "outside content must not leak: {out}"
+    );
+}
+
 /// T00b B3: legitimate in-workspace symlinks keep working through the
 /// `Dir`-handle I/O path (behaviour identical to the pre-B3 tools),
 /// while escaping symlinks are rejected by every file tool and nested
@@ -696,9 +735,12 @@ fn list_depth_zero_stops_and_unreadable_subdir_listed_by_name_only() {
 #[test]
 fn shell_child_falls_back_when_first_candidate_missing() {
     let dir = tempfile::tempdir().expect("td");
+    let cwd_dir =
+        cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).expect("td");
     let child = spawn_shell_child(
         &["/nonexistent-ember-shell/zsh", "/bin/sh"],
         "printf shell-fallback-ok",
+        &cwd_dir,
         dir.path(),
     )
     .expect("second candidate spawns");
@@ -715,9 +757,12 @@ fn shell_child_falls_back_when_first_candidate_missing() {
 #[test]
 fn shell_child_all_candidates_missing_reports_not_found() {
     let dir = tempfile::tempdir().expect("td");
+    let cwd_dir =
+        cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).expect("td");
     let e = spawn_shell_child(
         &["/nonexistent-ember-shell/a", "/nonexistent-ember-shell/b"],
         "true",
+        &cwd_dir,
         dir.path(),
     )
     .expect_err("no candidate exists");
@@ -729,7 +774,9 @@ fn shell_child_all_candidates_missing_reports_not_found() {
 #[test]
 fn shell_child_empty_candidates_reports_no_candidate() {
     let dir = tempfile::tempdir().expect("td");
-    let e = spawn_shell_child(&[], "true", dir.path()).expect_err("empty list must fail");
+    let cwd_dir =
+        cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).expect("td");
+    let e = spawn_shell_child(&[], "true", &cwd_dir, dir.path()).expect_err("empty list must fail");
     assert!(
         e.to_string().contains("no shell candidate available"),
         "{e}"
@@ -744,7 +791,9 @@ fn shell_child_empty_candidates_reports_no_candidate() {
 fn shell_child_non_notfound_error_stops_without_fallback() {
     let dir = tempfile::tempdir().expect("td");
     let dir_as_prog = dir.path().to_str().expect("utf8 tempdir");
-    let e = spawn_shell_child(&[dir_as_prog, "/bin/sh"], "true", dir.path())
+    let cwd_dir =
+        cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority()).expect("td");
+    let e = spawn_shell_child(&[dir_as_prog, "/bin/sh"], "true", &cwd_dir, dir.path())
         .expect_err("directory candidate must not spawn");
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
 }

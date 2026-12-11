@@ -92,6 +92,38 @@ pub fn detach(cmd: &mut Command) {
     }
 }
 
+/// Like [`detach`], plus `fchdir` to `cwd_fd` in the same
+/// `pre_exec` (single callback): the child starts inside the
+/// already-open directory `cwd_fd` refers to, so no path-based
+/// `current_dir` can be raced by a symlink swap in between
+/// (T00b follow-up: shell-tool cwd confinement via a `cap-std`
+/// handle opened by the caller). `cwd_fd` is a raw fd number
+/// copied into the closure; the caller keeps the owning handle
+/// alive until `spawn` returns.
+#[cfg(unix)]
+pub fn detach_at_dir(cmd: &mut Command, cwd_fd: i32) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: same `pre_exec` contract as `detach`. `setsid` and
+    // `fchdir` are async-signal-safe; `cwd_fd` is a plain i32
+    // copied by value, valid in the child because the parent
+    // keeps the fd open until spawn completes and fork inherits
+    // it (CLOEXEC only takes effect at the subsequent exec).
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fchdir(cwd_fd) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub fn detach_at_dir(_cmd: &mut Command, _cwd_fd: i32) {}
+
 #[cfg(not(unix))]
 pub fn probe_pid(_pid: i32) -> bool {
     // No portable probe without the platform crate; stay
@@ -263,5 +295,24 @@ mod tests {
             "sleep {pid} should be gone after group kill"
         );
         assert!(!process_group_alive(pid));
+    }
+
+    #[test]
+    fn detach_at_dir_chdirs_into_open_dir() {
+        use std::os::fd::AsFd;
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().expect("td");
+        let handle = cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority())
+            .expect("open dir");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("pwd").stdin(std::process::Stdio::null());
+        detach_at_dir(&mut cmd, handle.as_fd().as_raw_fd());
+        let out = cmd.output().expect("spawn sh");
+        assert!(out.status.success(), "status: {:?}", out.status);
+        let expected = std::fs::canonicalize(dir.path()).expect("canonical td");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected.display().to_string()
+        );
     }
 }

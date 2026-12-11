@@ -100,12 +100,27 @@ use crate::sys::process::terminate_process_group;
 fn spawn_shell_child(
     candidates: &[&str],
     command: &str,
-    cwd: &Path,
+    cwd_dir: &cap_std::fs::Dir,
+    cwd_display: &Path,
 ) -> std::io::Result<std::process::Child> {
     let mut last_err: Option<std::io::Error> = None;
     for shell in candidates {
         let mut cmd = Command::new(shell);
-        cmd.arg("-lc").arg(command).current_dir(cwd);
+        cmd.arg("-lc").arg(command);
+        // Cwd confinement (T00b follow-up): on unix the child
+        // fchdirs to the already-open cap-std cwd handle in
+        // pre_exec, so no path-based current_dir can be raced by
+        // a symlink swap. Non-unix falls back to the resolved
+        // display path (documented residual; no fd-based chdir).
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsFd, AsRawFd};
+            crate::sys::process::detach_at_dir(&mut cmd, cwd_dir.as_fd().as_raw_fd());
+        }
+        #[cfg(not(unix))]
+        {
+            cmd.current_dir(cwd_display);
+        }
         // Allowlist-only child env (T00 Q6): clears the
         // inherited env, then re-adds PATH/HOME/LC_*/… plus
         // any EMBER_SHELL_ENV_ALLOW names. A denylist leaked
@@ -114,8 +129,6 @@ fn spawn_shell_child(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        crate::sys::process::detach(&mut cmd);
         match cmd.spawn() {
             Ok(child) => return Ok(child),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -417,12 +430,29 @@ impl LocalTools {
             .and_then(|v| v.as_u64())
             .unwrap_or(120)
             .min(600);
-        let cwd = match arg_str(args, "cwd") {
-            Some(c) => match self.workspace.resolve_inside(c) {
-                Ok(p) => p,
-                Err(e) => return format!("Error: {e}"),
-            },
-            None => self.workspace.root.clone(),
+        // Cwd confinement (T00b follow-up): resolve through
+        // `confine` (display), then open the cwd subdir through
+        // the root Dir handle — cap-std revalidates confinement
+        // at open, and the child fchdirs to that handle's fd, so
+        // a symlink swap in the resolve/open window cannot land
+        // the shell outside the workspace.
+        let cwd_arg = arg_str(args, "cwd").unwrap_or(".");
+        let (cwd_resolved, cwd_rel) = match self.workspace.confine(cwd_arg) {
+            Ok(p) => p,
+            Err(e) => return format!("Error: {e}"),
+        };
+        let root_dir = match self.workspace.root_dir() {
+            Ok(d) => d,
+            Err(e) => return format!("Error: {e}"),
+        };
+        let cwd_dir = match root_dir.open_dir(&cwd_rel) {
+            Ok(d) => d,
+            Err(e) => {
+                return format!(
+                    "Error: cannot open shell cwd {}: {e}",
+                    cwd_resolved.display()
+                )
+            }
         };
         // Run with timeout via a blocking thread + channel recv_timeout.
         // On unix the child starts its own session/process group so a
@@ -431,13 +461,18 @@ impl LocalTools {
         let pid_shared = Arc::new(Mutex::new(None::<i32>));
         let pid_for_thread = Arc::clone(&pid_shared);
         let command_owned = command.to_string();
-        let cwd_owned = cwd;
+        let cwd_display = cwd_resolved;
         let handle = std::thread::spawn(move || {
             // Prefer zsh (the macOS default), fall back to bash/sh so the
             // shell tool also works on stock Linux (e.g. minimal containers
             // without zsh installed).
             const SHELL_CANDIDATES: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
-            let child = match spawn_shell_child(&SHELL_CANDIDATES, &command_owned, &cwd_owned) {
+            let child = match spawn_shell_child(
+                &SHELL_CANDIDATES,
+                &command_owned,
+                &cwd_dir,
+                &cwd_display,
+            ) {
                 Ok(child) => child,
                 Err(e) => {
                     let _ = tx.send(Err(e));
