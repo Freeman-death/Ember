@@ -1,5 +1,13 @@
 use super::{Effect, TranscriptLine, COMMANDS_WITH_ARGS};
 
+fn lines_or_fallback(supplied: &[String], fallback: &str) -> Vec<String> {
+    if supplied.is_empty() {
+        vec![fallback.to_string()]
+    } else {
+        supplied.to_vec()
+    }
+}
+
 impl super::App {
     /// Confirm the selected menu row: arg-taking commands complete
     /// the input (`/stop `); others replace input and submit.
@@ -31,51 +39,88 @@ impl super::App {
         self.input.clear();
         self.cursor = 0;
         self.scroll = 0;
-        match text.as_str() {
+        self.dispatch_submitted_text(text)
+    }
+
+    fn dispatch_submitted_text(&mut self, text: String) -> Vec<Effect> {
+        if let Some(effects) = self.overlay_command(&text) {
+            return effects;
+        }
+        if let Some(effects) = self.effect_command(&text) {
+            return effects;
+        }
+        if let Some(effects) =
+            self.arg_command(&text, "/stop", "usage: /stop <id>", Effect::StopChild)
+        {
+            return effects;
+        }
+        if let Some(effects) =
+            self.arg_command(&text, "/purge", "usage: /purge <id>", Effect::PurgeThread)
+        {
+            return effects;
+        }
+        if let Some(effects) = self.arg_command(
+            &text,
+            "/skill",
+            "usage: /skill <name>",
+            Effect::ActivateSkill,
+        ) {
+            return effects;
+        }
+        if text.starts_with('/') {
+            self.transcript
+                .push(TranscriptLine::Notice(format!("unknown command '{text}'")));
+            return Vec::new();
+        }
+        self.send_prompt(text)
+    }
+
+    /// Commands that open a full-screen overlay (`/help`, `/model`, …).
+    fn overlay_command(&mut self, text: &str) -> Option<Vec<Effect>> {
+        match text {
             "/help" => {
                 self.open_help();
-                Vec::new()
+                Some(Vec::new())
             }
             "/model" => {
                 self.open_model();
-                Vec::new()
+                Some(Vec::new())
             }
             "/context" | "/status" => {
                 self.open_context();
-                Vec::new()
+                Some(Vec::new())
             }
             "/usage" => {
                 self.open_usage();
-                Vec::new()
+                Some(Vec::new())
             }
             "/sessions" => {
                 self.open_sessions();
-                Vec::new()
+                Some(Vec::new())
             }
             "/memory" => {
                 self.open_memory();
-                Vec::new()
+                Some(Vec::new())
             }
             "/tools" => {
-                let lines = if self.tools_lines.is_empty() {
-                    vec!["(no tools supplied by host)".to_string()]
-                } else {
-                    self.tools_lines.clone()
-                };
+                let lines = lines_or_fallback(&self.tools_lines, "(no tools supplied by host)");
                 self.open_lines("/tools", lines);
-                Vec::new()
+                Some(Vec::new())
             }
             "/skills" => {
-                let lines = if self.skills_lines.is_empty() {
-                    vec!["(no skills supplied by host)".to_string()]
-                } else {
-                    self.skills_lines.clone()
-                };
+                let lines = lines_or_fallback(&self.skills_lines, "(no skills supplied by host)");
                 self.open_lines("/skills", lines);
-                Vec::new()
+                Some(Vec::new())
             }
-            "/new" => vec![Effect::NewThread],
-            "/quit" | "/exit" => vec![Effect::Quit],
+            _ => None,
+        }
+    }
+
+    /// Commands answered with a host effect (or a transcript clear).
+    fn effect_command(&mut self, text: &str) -> Option<Vec<Effect>> {
+        match text {
+            "/new" => Some(vec![Effect::NewThread]),
+            "/quit" | "/exit" => Some(vec![Effect::Quit]),
             "/clear" => {
                 self.transcript.clear();
                 self.thinking.clear();
@@ -83,69 +128,47 @@ impl super::App {
                 self.transcript.push(TranscriptLine::Notice(
                     "transcript cleared (history kept — /sessions)".into(),
                 ));
-                Vec::new()
+                Some(Vec::new())
             }
-            _ if text.starts_with("/stop ") => {
-                let id = text["/stop ".len()..].trim().to_string();
-                if id.is_empty() {
-                    self.transcript
-                        .push(TranscriptLine::Notice("usage: /stop <id>".into()));
-                    Vec::new()
-                } else {
-                    vec![Effect::StopChild(id)]
-                }
-            }
-            "/stop" => {
-                self.transcript
-                    .push(TranscriptLine::Notice("usage: /stop <id>".into()));
-                Vec::new()
-            }
-            _ if text.starts_with("/purge ") => {
-                let id = text["/purge ".len()..].trim().to_string();
-                if id.is_empty() {
-                    self.transcript
-                        .push(TranscriptLine::Notice("usage: /purge <id>".into()));
-                    Vec::new()
-                } else {
-                    vec![Effect::PurgeThread(id)]
-                }
-            }
-            "/purge" => {
-                self.transcript
-                    .push(TranscriptLine::Notice("usage: /purge <id>".into()));
-                Vec::new()
-            }
-            _ if text.starts_with("/skill ") => {
-                let name = text["/skill ".len()..].trim().to_string();
-                if name.is_empty() {
-                    self.transcript
-                        .push(TranscriptLine::Notice("usage: /skill <name>".into()));
-                    Vec::new()
-                } else {
-                    vec![Effect::ActivateSkill(name)]
-                }
-            }
-            "/skill" => {
-                self.transcript
-                    .push(TranscriptLine::Notice("usage: /skill <name>".into()));
-                Vec::new()
-            }
-            _ if text.starts_with('/') => {
-                self.transcript
-                    .push(TranscriptLine::Notice(format!("unknown command '{text}'")));
-                Vec::new()
-            }
-            _ => {
-                self.transcript.push(TranscriptLine::User(text.clone()));
-                self.busy = true;
-                self.thinking.clear();
-                self.turn_started_at = Some(self.clock.now());
-                self.awaiting_first = true;
-                self.last_tps = None;
-                self.last_ttft = None;
-                vec![Effect::SendPrompt(text)]
-            }
+            _ => None,
         }
+    }
+
+    /// `/stop <id>`, `/purge <id>`, `/skill <name>`: with an argument
+    /// they produce their effect, bare (or with a blank argument) the
+    /// usage notice; anything else is not this command.
+    fn arg_command(
+        &mut self,
+        text: &str,
+        prefix: &str,
+        usage: &str,
+        make_effect: fn(String) -> Effect,
+    ) -> Option<Vec<Effect>> {
+        let with_arg = format!("{prefix} ");
+        if let Some(rest) = text.strip_prefix(&with_arg) {
+            let arg = rest.trim().to_string();
+            if arg.is_empty() {
+                self.transcript.push(TranscriptLine::Notice(usage.into()));
+                return Some(Vec::new());
+            }
+            return Some(vec![make_effect(arg)]);
+        }
+        if text == prefix {
+            self.transcript.push(TranscriptLine::Notice(usage.into()));
+            return Some(Vec::new());
+        }
+        None
+    }
+
+    fn send_prompt(&mut self, text: String) -> Vec<Effect> {
+        self.transcript.push(TranscriptLine::User(text.clone()));
+        self.busy = true;
+        self.thinking.clear();
+        self.turn_started_at = Some(self.clock.now());
+        self.awaiting_first = true;
+        self.last_tps = None;
+        self.last_ttft = None;
+        vec![Effect::SendPrompt(text)]
     }
 
     pub(super) fn history_move(&mut self, dir: i32) {
