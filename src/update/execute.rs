@@ -2,6 +2,7 @@ use std::path::Path;
 
 use super::install::install_downloaded;
 use super::plan::{plan_update, refusal_message, UpdatePlan};
+use super::release::SelectedAssets;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -33,6 +34,80 @@ pub struct ExecuteParams<'a> {
     pub force: bool,
 }
 
+fn check_outcome(
+    current: String,
+    latest: String,
+    target: String,
+    update_available: bool,
+    latest_is_older: bool,
+) -> UpdateOutcome {
+    UpdateOutcome {
+        current_version: current,
+        latest_version: latest,
+        target,
+        action: if update_available {
+            Action::CheckUpdateAvailable
+        } else if latest_is_older {
+            Action::CheckLatestOlder
+        } else {
+            Action::CheckUpToDate
+        },
+    }
+}
+
+fn download_asset<F>(download: &mut F, url: &str, name: &str) -> Result<Vec<u8>, String>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String>,
+{
+    download(url).map_err(|e| format!("failed to download {name}: {e}; nothing was changed"))
+}
+
+struct InstallPlanFields {
+    current: String,
+    latest: String,
+    target: String,
+    forced: bool,
+    assets: SelectedAssets,
+}
+
+fn install_plan_outcome<F>(
+    exe: &Path,
+    plan: InstallPlanFields,
+    download: &mut F,
+    smoke: &dyn Fn(&Path, &str) -> Result<(), String>,
+) -> Result<UpdateOutcome, String>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String>,
+{
+    let InstallPlanFields {
+        current,
+        latest,
+        target,
+        forced,
+        assets,
+    } = plan;
+    let checksum_text = download_asset(download, &assets.checksum_url, &assets.checksum_name)?;
+    let tarball = download_asset(download, &assets.tarball_url, &assets.tarball_name)?;
+    install_downloaded(
+        exe,
+        &latest,
+        &assets.tarball_name,
+        &tarball,
+        &checksum_text,
+        smoke,
+    )?;
+    Ok(UpdateOutcome {
+        current_version: current,
+        latest_version: latest,
+        target,
+        action: if forced {
+            Action::InstalledForced
+        } else {
+            Action::Installed
+        },
+    })
+}
+
 pub fn execute_update_with_downloader<F>(
     params: ExecuteParams<'_>,
     download: &mut F,
@@ -58,18 +133,13 @@ where
             target,
             update_available,
             latest_is_older,
-        } => Ok(UpdateOutcome {
-            current_version: current,
-            latest_version: latest,
+        } => Ok(check_outcome(
+            current,
+            latest,
             target,
-            action: if update_available {
-                Action::CheckUpdateAvailable
-            } else if latest_is_older {
-                Action::CheckLatestOlder
-            } else {
-                Action::CheckUpToDate
-            },
-        }),
+            update_available,
+            latest_is_older,
+        )),
         UpdatePlan::UpToDate { current, latest } => Ok(UpdateOutcome {
             action: Action::UpToDate,
             current_version: current,
@@ -83,37 +153,17 @@ where
             target,
             forced,
             assets,
-        } => {
-            let checksum_text = download(&assets.checksum_url).map_err(|e| {
-                format!(
-                    "failed to download {}: {e}; nothing was changed",
-                    assets.checksum_name
-                )
-            })?;
-            let tarball = download(&assets.tarball_url).map_err(|e| {
-                format!(
-                    "failed to download {}: {e}; nothing was changed",
-                    assets.tarball_name
-                )
-            })?;
-            install_downloaded(
-                exe,
-                &latest,
-                &assets.tarball_name,
-                &tarball,
-                &checksum_text,
-                smoke,
-            )?;
-            Ok(UpdateOutcome {
-                current_version: current,
-                latest_version: latest,
+        } => install_plan_outcome(
+            exe,
+            InstallPlanFields {
+                current,
+                latest,
                 target,
-                action: if forced {
-                    Action::InstalledForced
-                } else {
-                    Action::Installed
-                },
-            })
-        }
+                forced,
+                assets,
+            },
+            download,
+            smoke,
+        ),
     }
 }

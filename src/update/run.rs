@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use super::install::{install_downloaded, sibling_with_suffix};
 use super::plan::{plan_update, refusal_message, UpdatePlan};
+use super::release::SelectedAssets;
 use super::{RELEASE_LATEST_URL, REPO_SLUG};
 
 pub fn smoke_check(path: &Path, expected_version: &str) -> Result<(), String> {
@@ -62,11 +63,13 @@ pub async fn run_update_cli(check: bool, force: bool) -> i32 {
     }
 }
 
-async fn run_update(check: bool, force: bool) -> Result<String, String> {
-    let current_version = env!("CARGO_PKG_VERSION");
+fn current_exe_path() -> Result<PathBuf, String> {
     let exe_raw = std::env::current_exe()
         .map_err(|e| format!("cannot locate the running ember executable: {e}"))?;
-    let exe = std::fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
+    Ok(std::fs::canonicalize(&exe_raw).unwrap_or(exe_raw))
+}
+
+fn build_http_client(current_version: &str) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("ember-update/{current_version}"))
         .timeout(Duration::from_secs(120));
@@ -84,9 +87,12 @@ async fn run_update(check: bool, force: bool) -> Result<String, String> {
         headers.insert(reqwest::header::AUTHORIZATION, value);
         builder = builder.default_headers(headers);
     }
-    let client = builder
+    builder
         .build()
-        .map_err(|e| format!("cannot build HTTP client: {e}"))?;
+        .map_err(|e| format!("cannot build HTTP client: {e}"))
+}
+
+async fn fetch_latest_release_json(client: &reqwest::Client) -> Result<String, String> {
     let resp = client
         .get(RELEASE_LATEST_URL)
         .header("Accept", "application/vnd.github+json")
@@ -107,10 +113,65 @@ async fn run_update(check: bool, force: bool) -> Result<String, String> {
             format!("GitHub release API returned HTTP {status}; nothing was changed")
         });
     }
-    let release_json = resp
-        .text()
+    resp.text()
         .await
-        .map_err(|e| format!("failed to read GitHub release response: {e}"))?;
+        .map_err(|e| format!("failed to read GitHub release response: {e}"))
+}
+
+fn check_plan_message(
+    current: &str,
+    latest: &str,
+    target: &str,
+    update_available: bool,
+    latest_is_older: bool,
+) -> String {
+    if update_available {
+        format!(
+            "ember {current} ({target}): update available — latest release is {latest}. \
+             Run `ember update` to install it."
+        )
+    } else if latest_is_older {
+        format!(
+            "ember {current}: the latest GitHub release ({latest}) is older than your \
+             installed version; `ember update` would refuse a downgrade without --force."
+        )
+    } else {
+        format!("ember {current}: up to date (latest release is also {latest}); --check downloaded and installed nothing.")
+    }
+}
+
+async fn install_plan(
+    client: &reqwest::Client,
+    exe: &Path,
+    current: String,
+    latest: String,
+    forced: bool,
+    assets: SelectedAssets,
+) -> Result<String, String> {
+    let checksum_text = fetch_bytes(client, &assets.checksum_url, &assets.checksum_name).await?;
+    let tarball = fetch_bytes(client, &assets.tarball_url, &assets.tarball_name).await?;
+    install_downloaded(
+        exe,
+        &latest,
+        &assets.tarball_name,
+        &tarball,
+        &checksum_text,
+        &smoke_check,
+    )?;
+    let bak = sibling_with_suffix(exe, ".bak");
+    Ok(format!(
+        "updated ember {current} -> {latest}{}; previous binary kept at {} \
+         (restore manually if needed)",
+        if forced { " (--force)" } else { "" },
+        bak.display()
+    ))
+}
+
+async fn run_update(check: bool, force: bool) -> Result<String, String> {
+    let current_version = env!("CARGO_PKG_VERSION");
+    let exe = current_exe_path()?;
+    let client = build_http_client(current_version)?;
+    let release_json = fetch_latest_release_json(&client).await?;
     let plan = plan_update(
         current_version,
         std::env::consts::OS,
@@ -126,20 +187,13 @@ async fn run_update(check: bool, force: bool) -> Result<String, String> {
             target,
             update_available,
             latest_is_older,
-        } => Ok(if update_available {
-            format!(
-                "ember {current} ({}): update available — latest release is {latest}. \
-                 Run `ember update` to install it.",
-                target
-            )
-        } else if latest_is_older {
-            format!(
-                "ember {current}: the latest GitHub release ({latest}) is older than your \
-                 installed version; `ember update` would refuse a downgrade without --force."
-            )
-        } else {
-            format!("ember {current}: up to date (latest release is also {latest}); --check downloaded and installed nothing.")
-        }),
+        } => Ok(check_plan_message(
+            &current,
+            &latest,
+            &target,
+            update_available,
+            latest_is_older,
+        )),
         UpdatePlan::UpToDate { current, latest } => Ok(format!(
             "ember {current} is up to date (latest release {latest}); nothing to do."
         )),
@@ -150,25 +204,6 @@ async fn run_update(check: bool, force: bool) -> Result<String, String> {
             forced,
             assets,
             ..
-        } => {
-            let checksum_text =
-                fetch_bytes(&client, &assets.checksum_url, &assets.checksum_name).await?;
-            let tarball = fetch_bytes(&client, &assets.tarball_url, &assets.tarball_name).await?;
-            install_downloaded(
-                &exe,
-                &latest,
-                &assets.tarball_name,
-                &tarball,
-                &checksum_text,
-                &smoke_check,
-            )?;
-            let bak = sibling_with_suffix(&exe, ".bak");
-            Ok(format!(
-                "updated ember {current} -> {latest}{}; previous binary kept at {} \
-                 (restore manually if needed)",
-                if forced { " (--force)" } else { "" },
-                bak.display()
-            ))
-        }
+        } => install_plan(&client, &exe, current, latest, forced, assets).await,
     }
 }
