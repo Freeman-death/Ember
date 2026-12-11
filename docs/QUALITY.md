@@ -10,14 +10,14 @@ measured, not estimated: coverage / cargo-deny / cargo-audit say
 
 | Metric | Before (ff571e3) | After (T00b B5) |
 |---|---|---|
-| Files > 800 lines (src/) | 12 | 2 production files (lines before the first `#[cfg(test)]`): `security.rs` 1459 + `security_service.rs` 1283 (both frozen-feature exceptions); `workflow/mod.rs` 888 at B5 measurement split to 761 + `workflow/errors.rs` 137 (pure move, post-B5 follow-up); raw `wc -l` also lists test-heavy `ingress.rs` 1548 / `tools/local.rs` 921 (tests included) |
-| Functions > 80 lines (brace scan, advisory) | see before block | 12 remain: 4 frozen-feature + 8 non-frozen, each listed with a one-line reason in the B5 block (`scripts/quality.sh` brace scan) |
+| Files > 800 lines (src/) | 12 | Raw `wc -l`: only frozen `security.rs` 1694 + `security_service.rs` 1283 and test-only `tools/local_tests.rs` 809 exceed 800. Post-B5 follow-ups split `workflow/mod.rs` 888→761 (`workflow/errors.rs`), `ingress.rs` 1548→605 (`ingress_tests.rs` + `ingress_serve.rs`), `tools/local.rs` 921→728 (`tools/workspace.rs`; production was 918 — the old cfg(test) cut mis-measured it via the line-46 hook field) |
+| Functions > 80 lines (brace scan, advisory) | see before block | 4 remain, all frozen-feature (`security.rs validate_parsed_manifest`, 2× `security_catalog`, `bin/ember-security-service main`); the 8 non-frozen B5 exceptions were extracted into named helpers post-B5 (store recall/append, picker, ingress serve loop, bin main, tool executes, `do_shell`) |
 | unwrap/expect/panic! outside tests | 25 | 0 (deny lints in lib/main/bin crates) |
 | unsafe sites | see before block (9 real + 2 string/comment mentions) | only `src/sys/process.rs` (4 blocks, each `// SAFETY:` + tested) + 1 string literal |
 | cargo clippy -D warnings | PASS | PASS (`cargo clippy --all-targets --locked` and `--all-features`, both `-D warnings` clean); selective pedantic deny now includes `clippy::needless_pass_by_value` (enabled in lib/main/bin crates, 0 sites allowed exceptions — see B5 block) |
 | cargo deny / audit | not measured (not installed) | PASS / PASS (`cargo deny check` exit 0; `cargo audit` exit 0 with 5 allowed warnings) |
 | coverage | not measured (cargo-llvm-cov not installed) | overall 75.97% lines merged (12,641 lines; default features). ingress 86.18% → **95.74%**, tools/local 86.39% → **95.50%** (85% targets met at `d1dedcb` already; B5 fault-injection tests widened the margin; T00 was 83.0%/83.0%). Binary crate measured by merged subprocess profiles: main.rs 91.30%, cli/ aggregate 39.88% (9 files; tui_host/models/snapshots ≈0% — TTY/live-provider paths, see B5 block), main+cli 41.84%, bin/ember-ingress 37.89% |
-| Tests listed | 260 | 256 default features / 339 with `--all-features` (231/314 before B5; +25 B5 fault-injection tests) |
+| Tests listed | 260 | 258 default features / 341 with `--all-features` (256/339 at B5; +2 post-B5: shell-cwd swap race, `detach_at_dir` chdir) |
 
 ## Before — ff571e3 baseline (`scripts/quality.sh` output)
 
@@ -464,19 +464,32 @@ Functions >80 (`scripts/quality.sh` brace scan): 12 total.
   unfreezing/deleting the security feature. (The `workflow/mod.rs`
   888-line residual measured by B5 was closed post-B5 by the
   `workflow/errors.rs` pure-move split, `53bb6b3`.)
-* Shell-tool `cwd` still goes through `resolve_inside` +
-  process `current_dir` in `do_shell` (`tools/local.rs`) — B3 scope
-  excluded the shell (a child process cwd cannot be a `cap-std`
-  handle); a symlink swap of the cwd between resolution and spawn
-  remains the documented residual.
-* 6 upstream `Tool::execute` source sites still return
-  `Box<dyn Error>` (`tools/{job,memory,skill,subagent}.rs`,
-  `tools/local.rs` `sync_impl!` macro, `tools/workflow.rs`
-  `workflow_tool!` macro) — the trait signature is fixed upstream;
-  B4 typed errors convert to the boxed form once at that boundary.
+* Shell-tool `cwd` residual **closed** post-B5: `do_shell` confines
+  via `Workspace::confine`, opens the cwd subdir through the root
+  `Dir` handle, and the child `fchdir`s to that handle's fd in
+  `pre_exec` (`sys::process::detach_at_dir`); deterministic swap
+  test `shell_cwd_after_resolve_symlink_swap_cannot_escape`.
+  Non-unix keeps the resolved display path (documented residual).
+* `Box<dyn Error>` remains only at upstream-trait-forced sites:
+  6 `Tool::execute` impls, `ModelProvider` impls, and
+  `ThreadConfigSource::resolve` — typed errors convert to the
+  boxed form once at those boundaries. The agent session/children
+  APIs were converted to typed `SessionError` post-B5 (Display
+  text preserved; the single `From<Box<dyn Error>>` flattening
+  point is that enum's constructor).
 * Binary/TTY coverage residuals listed under Coverage above
   (`cli/tui_host.rs`, `cli/snapshots.rs`, `cli/models.rs`,
   `picker.rs`, `ember-ingress` serve path) need a TTY/live-provider
   harness to measure.
 * `read_request` hand parser retained for frozen `security_service`;
   goes with unfreezing or deleting that mode (unchanged from T00).
+
+### Post-B5 follow-ups (residual closure)
+
+Measured after the follow-up commits (suite-only `cargo llvm-cov
+--locked --summary-only`, no subprocess merge this run; B5's merged
+numbers above stand as the binary-crate measurement): ingress
+93.61% lines, `tools/local.rs` 96.93%, `tools/workspace.rs` 91.30%
+(all ≥85%). Load verification on the integrated tree:
+`p1_subagents` 50/50 under full CPU load and `p0_restart` 20/20
+(cloud run, slowest iterations 10.7s / 6.5s).
