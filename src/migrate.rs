@@ -17,6 +17,20 @@
 //!   `ADD COLUMN IF NOT EXISTS`, so its ALTER statements are
 //!   applied conditionally (column-presence check per statement);
 //!   the backfill UPDATE runs unconditionally and idempotently.
+//!
+//! Conditional `ADD COLUMN` handling is allowlisted to version 3
+//! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
+//! `src/migrations/README.md`. A guardrail rejects any other
+//! migration containing `ADD COLUMN`: in debug builds [`run`]
+//! fails at startup before touching the database, and unit tests
+//! exercise the same check directly. In release builds the
+//! guardrail deliberately does not refuse startup — a
+//! slipped-through migration falls back to plain `execute_batch`
+//! (succeeding only where the column is genuinely absent, else
+//! the usual SQLite duplicate-column error inside the migration
+//! transaction) — so a release binary never bricks upgrades over
+//! a development aid. Its job is catching new migrations while
+//! they are being written.
 
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
@@ -25,29 +39,34 @@ pub struct Migration {
     pub version: i64,
     pub name: &'static str,
     pub sql: &'static str,
-    /// Apply ALTER … ADD COLUMN statements only when the column
-    /// is missing (see module docs).
-    pub conditional_columns: bool,
 }
+
+/// Versions whose `ALTER TABLE … ADD COLUMN` statements are
+/// applied conditionally (only when the column is missing; see
+/// module docs). This is an allowlist by version number — the
+/// *only* migration allowed to rely on conditional column
+/// handling is `0003`, the former ad-hoc legacy column additions:
+/// fresh databases (0001 already creates these columns) and
+/// databases already opened by pre-migration code both need its
+/// statements to be skippable. New migrations must instead be
+/// written as idempotent SQL (see `src/migrations/README.md`).
+pub const CONDITIONAL_ADD_COLUMN_VERSIONS: &[i64] = &[3];
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         name: "initial_schema",
         sql: include_str!("migrations/0001_initial_schema.sql"),
-        conditional_columns: false,
     },
     Migration {
         version: 2,
         name: "memory_append_only",
         sql: include_str!("migrations/0002_memory_append_only.sql"),
-        conditional_columns: false,
     },
     Migration {
         version: 3,
         name: "legacy_columns",
         sql: include_str!("migrations/0003_legacy_columns.sql"),
-        conditional_columns: true,
     },
 ];
 
@@ -63,6 +82,14 @@ pub enum MigrateError {
     },
     #[error("database schema version {found} is newer than supported {known}; refusing to start")]
     FutureVersion { found: i64, known: i64 },
+    #[error(
+        "migration version {version} ({name}) contains ALTER TABLE ... ADD COLUMN but is not on the conditional-column allowlist {allowed:?}; write idempotent SQL instead (see src/migrations/README.md), e.g. rebuild and copy the table as in 0002, because SQLite has no ADD COLUMN IF NOT EXISTS and only allowlisted versions get conditional ADD COLUMN handling"
+    )]
+    AddColumnNotAllowed {
+        version: i64,
+        name: String,
+        allowed: &'static [i64],
+    },
     #[error("migration failed: {0}")]
     Db(String),
 }
@@ -87,6 +114,21 @@ fn checksum(sql: &str) -> String {
 /// Run all pending migrations and verify already-applied ones.
 /// Called from `Db::open` after WAL/busy-timeout pragmas are set.
 pub fn run(conn: &mut Connection) -> Result<(), MigrateError> {
+    run_with_migrations(conn, MIGRATIONS)
+}
+
+fn run_with_migrations(
+    conn: &mut Connection,
+    migrations: &[Migration],
+) -> Result<(), MigrateError> {
+    // B6 guardrail: conditional `ADD COLUMN` is allowlisted to
+    // version 3 only. In debug builds, refuse to start (before
+    // touching the database) if any other migration contains
+    // `ADD COLUMN`. In release builds this check is skipped on
+    // purpose (see module docs): the migration then runs via
+    // plain `execute_batch` below.
+    #[cfg(debug_assertions)]
+    enforce_add_column_guardrail(migrations)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
              version INTEGER PRIMARY KEY,
@@ -105,9 +147,9 @@ pub fn run(conn: &mut Connection) -> Result<(), MigrateError> {
         }
         map
     };
-    let known_max = MIGRATIONS.iter().map(|m| m.version).max().unwrap_or(0);
+    let known_max = migrations.iter().map(|m| m.version).max().unwrap_or(0);
     for (version, stored) in &applied {
-        match MIGRATIONS.iter().find(|m| m.version == *version) {
+        match migrations.iter().find(|m| m.version == *version) {
             Some(m) => {
                 let computed = checksum(m.sql);
                 if *stored != computed {
@@ -126,12 +168,12 @@ pub fn run(conn: &mut Connection) -> Result<(), MigrateError> {
             }
         }
     }
-    for m in MIGRATIONS {
+    for m in migrations {
         if applied.contains_key(&m.version) {
             continue;
         }
         let tx = conn.transaction()?;
-        if m.conditional_columns {
+        if CONDITIONAL_ADD_COLUMN_VERSIONS.contains(&m.version) {
             apply_conditional_columns(&tx, m.sql)?;
         } else {
             tx.execute_batch(m.sql)?;
@@ -145,13 +187,40 @@ pub fn run(conn: &mut Connection) -> Result<(), MigrateError> {
     Ok(())
 }
 
-/// Execute a migration file statement-by-statement, skipping
-/// `ALTER TABLE … ADD COLUMN` statements whose column already
-/// exists. All other statements run as-is.
-fn apply_conditional_columns(
-    tx: &rusqlite::Transaction<'_>,
-    sql: &str,
-) -> Result<(), MigrateError> {
+/// Guardrail (B6): only allowlisted versions may contain
+/// `ALTER TABLE … ADD COLUMN`. Any other migration using it is
+/// rejected with guidance to write idempotent SQL instead.
+#[cfg(any(debug_assertions, test))]
+fn validate_add_column_guardrail(m: &Migration) -> Result<(), MigrateError> {
+    if !CONDITIONAL_ADD_COLUMN_VERSIONS.contains(&m.version) && contains_add_column(m.sql) {
+        return Err(MigrateError::AddColumnNotAllowed {
+            version: m.version,
+            name: m.name.to_string(),
+            allowed: CONDITIONAL_ADD_COLUMN_VERSIONS,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(any(debug_assertions, test))]
+fn enforce_add_column_guardrail(migrations: &[Migration]) -> Result<(), MigrateError> {
+    for m in migrations {
+        validate_add_column_guardrail(m)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(debug_assertions, test))]
+fn contains_add_column(sql: &str) -> bool {
+    effective_statements(sql)
+        .iter()
+        .any(|stmt| parse_add_column(stmt).is_some())
+}
+
+/// Split migration SQL into statements with `--` comment lines
+/// removed and empty chunks dropped.
+fn effective_statements(sql: &str) -> Vec<String> {
+    let mut statements = Vec::new();
     for chunk in sql.split(';') {
         let effective: String = chunk
             .lines()
@@ -159,26 +228,39 @@ fn apply_conditional_columns(
             .collect::<Vec<_>>()
             .join("\n");
         let stmt = effective.trim();
-        if stmt.is_empty() {
-            continue;
+        if !stmt.is_empty() {
+            statements.push(stmt.to_string());
         }
-        if let Some((table, column)) = parse_add_column(stmt) {
+    }
+    statements
+}
+
+/// Execute a migration file statement-by-statement, skipping
+/// `ALTER TABLE … ADD COLUMN` statements whose column already
+/// exists. All other statements run as-is. Only called for
+/// allowlisted versions (see [`CONDITIONAL_ADD_COLUMN_VERSIONS`]).
+fn apply_conditional_columns(
+    tx: &rusqlite::Transaction<'_>,
+    sql: &str,
+) -> Result<(), MigrateError> {
+    for stmt in effective_statements(sql) {
+        if let Some((table, column)) = parse_add_column(&stmt) {
             if column_exists(tx, table, column)? {
                 continue;
             }
         }
-        tx.execute_batch(stmt)?;
+        tx.execute_batch(&stmt)?;
     }
     Ok(())
 }
 
 fn parse_add_column(stmt: &str) -> Option<(&str, &str)> {
     let mut toks = stmt.split_whitespace();
-    if toks.next()? != "ALTER" || toks.next()? != "TABLE" {
+    if !toks.next()?.eq_ignore_ascii_case("ALTER") || !toks.next()?.eq_ignore_ascii_case("TABLE") {
         return None;
     }
     let table = toks.next()?;
-    if toks.next()? != "ADD" || toks.next()? != "COLUMN" {
+    if !toks.next()?.eq_ignore_ascii_case("ADD") || !toks.next()?.eq_ignore_ascii_case("COLUMN") {
         return None;
     }
     let column = toks.next()?;
@@ -369,5 +451,127 @@ mod tests {
         );
         // And a missing-file lookup sanity: 0002 really is the rebuild.
         let _ = conn.query_row("SELECT 1", [], |_| Ok(())).optional();
+    }
+
+    #[test]
+    fn bundled_migrations_pass_guardrail_and_only_version_3_is_allowlisted() {
+        assert_eq!(CONDITIONAL_ADD_COLUMN_VERSIONS, &[3]);
+        // Sanity: detection is not vacuous — 0003 really does use
+        // ADD COLUMN, and 0001/0002 really do not.
+        assert!(contains_add_column(MIGRATIONS[2].sql));
+        assert!(!contains_add_column(MIGRATIONS[0].sql));
+        assert!(!contains_add_column(MIGRATIONS[1].sql));
+        for m in MIGRATIONS {
+            validate_add_column_guardrail(m).expect("bundled migration passes guardrail");
+        }
+        enforce_add_column_guardrail(MIGRATIONS).expect("bundled set passes guardrail");
+    }
+
+    #[test]
+    fn guardrail_rejects_add_column_outside_version_3() {
+        for (version, sql) in [
+            (4, "ALTER TABLE threads ADD COLUMN bogus TEXT;"),
+            (1, "ALTER TABLE threads ADD COLUMN bogus TEXT;"),
+            (2, "ALTER TABLE threads ADD COLUMN bogus TEXT;"),
+            // Detection is case-insensitive, like SQL itself.
+            (5, "alter table threads add column bogus text;"),
+            (
+                99,
+                "CREATE TABLE t (id INTEGER);\nALTER TABLE t ADD COLUMN x TEXT;",
+            ),
+        ] {
+            let bad = Migration {
+                version,
+                name: "synthetic_new_column",
+                sql,
+            };
+            let err = validate_add_column_guardrail(&bad)
+                .expect_err("non-allowlisted ADD COLUMN must be rejected");
+            assert!(
+                matches!(
+                    err,
+                    MigrateError::AddColumnNotAllowed {
+                        version: v,
+                        ..
+                    } if v == version
+                ),
+                "{err}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("write idempotent SQL instead"),
+                "guardrail message must tell the author to write idempotent SQL instead: {message}"
+            );
+            assert!(message.contains("synthetic_new_column"), "{message}");
+        }
+        // The same rejection through the whole-set entry point.
+        let bad = Migration {
+            version: 4,
+            name: "synthetic_new_column",
+            sql: "ALTER TABLE threads ADD COLUMN bogus TEXT;",
+        };
+        let err = enforce_add_column_guardrail(&[bad])
+            .expect_err("whole-set guardrail must reject synthetic v4");
+        assert!(
+            matches!(err, MigrateError::AddColumnNotAllowed { version: 4, .. }),
+            "{err}"
+        );
+        // A synthetic version-3 migration is the allowlisted shape.
+        let legacy = Migration {
+            version: 3,
+            name: "synthetic_legacy_columns",
+            sql: "ALTER TABLE threads ADD COLUMN bogus TEXT;",
+        };
+        validate_add_column_guardrail(&legacy).expect("version 3 is allowlisted");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn run_rejects_synthetic_future_add_column_migration() {
+        let bad = Migration {
+            version: 4,
+            name: "synthetic_new_column",
+            sql: "CREATE TABLE t (id INTEGER);\nALTER TABLE t ADD COLUMN x TEXT;",
+        };
+        let mut conn = mem();
+        let err = run_with_migrations(&mut conn, &[bad])
+            .expect_err("debug startup must refuse non-allowlisted ADD COLUMN");
+        assert!(
+            matches!(err, MigrateError::AddColumnNotAllowed { version: 4, .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("write idempotent SQL instead"),
+            "{err}"
+        );
+        // Refusal happens before any database writes.
+        let objects: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
+            .expect("sqlite_master readable");
+        assert_eq!(objects, 0);
+    }
+
+    #[test]
+    fn version_3_conditional_columns_skip_existing_and_add_missing() {
+        // Legacy shape plus one of 0003's columns already present
+        // (as on a DB already opened by pre-migration code): the
+        // existing column is skipped, the rest are still added.
+        let mut conn = legacy_db();
+        conn.execute("ALTER TABLE threads ADD COLUMN deleted_at INTEGER", [])
+            .expect("pre-add one 0003 column");
+        run(&mut conn).expect("migrate partially-upgraded legacy");
+        let threads = table_columns(&conn, "threads");
+        assert_eq!(
+            threads.iter().filter(|c| *c == "deleted_at").count(),
+            1,
+            "{threads:?}"
+        );
+        assert!(
+            threads.iter().any(|c| c == "spawn_memory_seq"),
+            "{threads:?}"
+        );
+        let acts = table_columns(&conn, "skill_activations");
+        assert!(acts.iter().any(|c| c == "path"), "{acts:?}");
+        assert!(acts.iter().any(|c| c == "body_hash"), "{acts:?}");
     }
 }
