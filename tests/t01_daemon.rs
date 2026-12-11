@@ -249,6 +249,58 @@ fn second_daemon_refused_by_flock() {
     assert!(read_logs(dir.path()).contains("\"event\":\"daemon.exit\""));
 }
 
+/// QA regression (C2 review t_1a3fb302): argument validation must fail
+/// fast *before* any side effect — an unknown argument or `--help` must
+/// not take the instance lock, open/create the database, or start the
+/// log. A lock taken here would wrongly refuse (or, if never released,
+/// block) a subsequent real daemon start.
+#[test]
+fn daemon_bad_args_take_no_lock_or_open_db() {
+    let dir = short_data_dir("badargs");
+    let run = |args: &[&str]| {
+        Command::new(ember_bin())
+            .arg("daemon")
+            .args(args)
+            .env("EMBER_DATA_DIR", dir.path())
+            .env("EMBER_DB", dir.path().join("ember.db"))
+            .env("EMBER_FAKE_MODEL", "1")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run ember daemon with bad args")
+    };
+    let bad = run(&["--bogus"]);
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "unknown argument must exit 2, stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("unknown argument"),
+        "clear error expected, got: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(0), "--help must exit 0");
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("Usage: ember daemon"),
+        "usage expected, got: {}",
+        String::from_utf8_lossy(&help.stdout)
+    );
+    assert!(
+        !dir.path().join("ember.lock").exists(),
+        "bad args/help must not take the instance lock"
+    );
+    assert!(
+        !dir.path().join("ember.db").exists(),
+        "bad args/help must not create/open the database"
+    );
+    assert!(
+        !dir.path().join("logs").join("daemon.log").exists(),
+        "bad args/help must not start the daemon log"
+    );
+}
+
 /// Card acceptance: "Kill -9 while an event is claimed → on restart the
 /// lease expires, the event is reprocessed once, handler idempotence
 /// prevents double effect."
