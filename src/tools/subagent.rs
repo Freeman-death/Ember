@@ -70,70 +70,15 @@ impl Tool<ChannelSender> for StopChildTool {
             .await?;
             return Ok(());
         };
-
-        // Only a parent can stop its own child.
-        if self.db.thread_parent(&target).ok().flatten().as_deref() != Some(caller.as_str()) {
-            send_tool_result(
-                context,
-                &id,
-                call_id,
-                format!(
-                    "Error: stop_child refused: thread {target} is not a child of this thread ({caller})"
-                ),
-            )
-            .await?;
-            return Ok(());
-        }
-
-        if !interrupt_child(&self.stop_sender, &target).await {
-            send_tool_result(
-                context,
-                &id,
-                call_id,
-                "Error: stop_child unavailable: agent system is not installed".into(),
-            )
-            .await?;
-            return Ok(());
-        }
-
-        // Flip first: only the caller that wins the close owns the stop
-        // (and records the reason), so a duplicate stop can never
-        // consume the first-wins reason or double-close. A store error
-        // is reported as an error, never masked as "already closed".
-        let flipped = match self.db.close_thread_if_open(&target) {
-            Ok(f) => f,
-            Err(e) => {
-                send_tool_result(
-                    context,
-                    &id,
-                    call_id,
-                    format!("Error: stop_child failed to close child {target}: {e}"),
-                )
-                .await?;
-                return Ok(());
-            }
-        };
-        if !flipped {
-            send_tool_result(
-                context,
-                &id,
-                call_id,
-                format!(
-                    "Child thread {target} was already closed; stop_child did not close it again."
-                ),
-            )
-            .await?;
-            return Ok(());
-        }
-        let _ = self.db.record_stop(&target, "stopped from parent tool");
-
-        send_tool_result(
-            context,
-            &id,
-            call_id,
-            stopped_text(&target, report_to_parent.as_deref()),
+        let text = stop_child_text(
+            &self.db,
+            &self.stop_sender,
+            &caller,
+            &target,
+            report_to_parent.as_deref(),
         )
-        .await?;
+        .await;
+        send_tool_result(context, &id, call_id, text).await?;
         Ok(())
     }
 }
@@ -150,11 +95,47 @@ fn parse_stop_args(args: &serde_json::Value) -> Option<(String, Option<String>)>
     Some((target.to_owned(), report_to_parent))
 }
 
+/// Full stop flow after arg parsing: parenthood gate, interrupt,
+/// first-wins close, reason record, result text. Extracted
+/// verbatim from `execute`.
+async fn stop_child_text(
+    db: &Db,
+    stop_sender: &StopChildSender,
+    caller: &str,
+    target: &str,
+    report_to_parent: Option<&str>,
+) -> String {
+    // Only a parent can stop its own child.
+    if db.thread_parent(target).ok().flatten().as_deref() != Some(caller) {
+        return format!(
+            "Error: stop_child refused: thread {target} is not a child of this thread ({caller})"
+        );
+    }
+    if !interrupt_child(stop_sender, target).await {
+        return "Error: stop_child unavailable: agent system is not installed".into();
+    }
+    // Flip first: only the caller that wins the close owns the stop
+    // (and records the reason), so a duplicate stop can never
+    // consume the first-wins reason or double-close. A store error
+    // is reported as an error, never masked as "already closed".
+    match db.close_thread_if_open(target) {
+        Ok(true) => {}
+        Ok(false) => {
+            return format!(
+                "Child thread {target} was already closed; stop_child did not close it again."
+            );
+        }
+        Err(e) => return format!("Error: stop_child failed to close child {target}: {e}"),
+    }
+    let _ = db.record_stop(target, "stopped from parent tool");
+    stopped_text(target, report_to_parent)
+}
+
 /// Interrupt the child: plain user text via its thread handle, so an
 /// in-flight completion winds down and flushes instead of being
 /// abandoned mid-stream. Failures to resolve the handle are
-/// ignored by the control task — the DB close in `execute` is what
-/// stops the child's loop. The handles live in a LocalSet
+/// ignored by the control task — the DB close in `stop_child_text`
+/// is what stops the child's loop. The handles live in a LocalSet
 /// control task (spawned by `Session::start`) because upstream
 /// `EmberSystem` is `!Send`; this tool only sends a
 /// `StopChildRequest` and awaits the reply. A closed channel

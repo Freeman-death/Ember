@@ -142,6 +142,82 @@ fn spawn_shell_child(
     Err(last_err.unwrap_or_else(|| std::io::Error::other("no shell candidate available")))
 }
 
+/// Spawn the shell command in `cwd_dir`, wait with a wall-clock
+/// timeout, and format the result text. Extracted verbatim from
+/// `do_shell`. On unix the child starts its own session/process
+/// group so a timeout can terminate the whole group, not just
+/// the leader.
+fn run_shell_command(
+    command: &str,
+    cwd_dir: cap_std::fs::Dir,
+    cwd_display: PathBuf,
+    timeout_secs: u64,
+) -> String {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pid_shared = Arc::new(Mutex::new(None::<i32>));
+    let pid_for_thread = Arc::clone(&pid_shared);
+    let command_owned = command.to_string();
+    let handle = std::thread::spawn(move || {
+        // Prefer zsh (the macOS default), fall back to bash/sh so the
+        // shell tool also works on stock Linux (e.g. minimal containers
+        // without zsh installed).
+        const SHELL_CANDIDATES: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
+        let child =
+            match spawn_shell_child(&SHELL_CANDIDATES, &command_owned, &cwd_dir, &cwd_display) {
+                Ok(child) => child,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+        // Publish the pid before waiting so the waiting thread can
+        // signal the whole process group on timeout.
+        match pid_for_thread.lock() {
+            Ok(mut slot) => *slot = Some(child.id() as i32),
+            Err(poisoned) => *poisoned.into_inner() = Some(child.id() as i32),
+        }
+        let out = child.wait_with_output();
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+        Ok(Ok(output)) => {
+            let _ = handle.join();
+            let stdout = truncate(&String::from_utf8_lossy(&output.stdout), 30_000);
+            let stderr = truncate(&String::from_utf8_lossy(&output.stderr), 30_000);
+            format!(
+                "exit_code={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                output
+                    .status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into()),
+                stdout,
+                stderr
+            )
+        }
+        Ok(Err(e)) => format!("Error: failed to run shell command: {e}"),
+        Err(_) => {
+            // Timed out: terminate the child's whole process group
+            // (SIGTERM, brief poll, SIGKILL), then reap with a
+            // bounded wait instead of leaving it running detached.
+            #[cfg(unix)]
+            {
+                terminate_process_group(&pid_shared);
+                if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                    let _ = handle.join();
+                }
+                // Otherwise dropping `handle` detaches the worker
+                // rather than blocking past the timeout return.
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = handle;
+            }
+            format!("Error: shell command timed out after {timeout_secs}s (process group was terminated)")
+        }
+    }
+}
+
 pub struct LocalTools {
     pub workspace: Arc<Workspace>,
     pub approver: Arc<dyn Approver>,
@@ -455,77 +531,7 @@ impl LocalTools {
                 )
             }
         };
-        // Run with timeout via a blocking thread + channel recv_timeout.
-        // On unix the child starts its own session/process group so a
-        // timeout can terminate the whole group, not just the leader.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let pid_shared = Arc::new(Mutex::new(None::<i32>));
-        let pid_for_thread = Arc::clone(&pid_shared);
-        let command_owned = command.to_string();
-        let cwd_display = cwd_resolved;
-        let handle = std::thread::spawn(move || {
-            // Prefer zsh (the macOS default), fall back to bash/sh so the
-            // shell tool also works on stock Linux (e.g. minimal containers
-            // without zsh installed).
-            const SHELL_CANDIDATES: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
-            let child = match spawn_shell_child(
-                &SHELL_CANDIDATES,
-                &command_owned,
-                &cwd_dir,
-                &cwd_display,
-            ) {
-                Ok(child) => child,
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                    return;
-                }
-            };
-            // Publish the pid before waiting so the waiting thread can
-            // signal the whole process group on timeout.
-            match pid_for_thread.lock() {
-                Ok(mut slot) => *slot = Some(child.id() as i32),
-                Err(poisoned) => *poisoned.into_inner() = Some(child.id() as i32),
-            }
-            let out = child.wait_with_output();
-            let _ = tx.send(out);
-        });
-        match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-            Ok(Ok(output)) => {
-                let _ = handle.join();
-                let stdout = truncate(&String::from_utf8_lossy(&output.stdout), 30_000);
-                let stderr = truncate(&String::from_utf8_lossy(&output.stderr), 30_000);
-                format!(
-                    "exit_code={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-                    output
-                        .status
-                        .code()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "signal".into()),
-                    stdout,
-                    stderr
-                )
-            }
-            Ok(Err(e)) => format!("Error: failed to run shell command: {e}"),
-            Err(_) => {
-                // Timed out: terminate the child's whole process group
-                // (SIGTERM, brief poll, SIGKILL), then reap with a
-                // bounded wait instead of leaving it running detached.
-                #[cfg(unix)]
-                {
-                    terminate_process_group(&pid_shared);
-                    if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
-                        let _ = handle.join();
-                    }
-                    // Otherwise dropping `handle` detaches the worker
-                    // rather than blocking past the timeout return.
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = handle;
-                }
-                format!("Error: shell command timed out after {timeout_secs}s (process group was terminated)")
-            }
-        }
+        run_shell_command(command, cwd_dir, cwd_resolved, timeout_secs)
     }
 }
 
