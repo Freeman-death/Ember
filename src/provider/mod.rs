@@ -861,6 +861,15 @@ impl CompletionModel for ScriptedProvider {
             ])
         } else if last_result_text.contains(SPAWN_SUCCESS_MARKER) {
             // (5) Parent-spawned: ack, or stop_child on STOP_AFTER_SPAWN.
+            // `SLOW_ACK` is a T00b A2 test hook: it holds the ack round
+            // open long enough for a fast scripted child to close and
+            // queue its report *before* the parent's turn finishes. That
+            // is the ordering that used to let `drive_until_quiet`
+            // observe "no open children" and return the bare ack text
+            // while the report sat unread in the input queue.
+            if last_user.contains("SLOW_ACK") {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
             if last_user.contains("STOP_AFTER_SPAWN") {
                 match parse_spawned_child_id(last_result_text) {
                     Some(child_id) => Some(vec![
