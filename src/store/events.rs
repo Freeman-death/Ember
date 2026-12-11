@@ -429,6 +429,90 @@ impl Db {
             if paused { "1" } else { "0" },
         )
     }
+
+    /// Every run currently paused (`run_paused:<run_id>` set truthy).
+    /// Read-only view for the control socket's `status`.
+    pub fn paused_runs(&self) -> Result<Vec<String>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT key FROM daemon_state WHERE key LIKE 'run_paused:%' AND value IN ('1','true')",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let key = row?;
+            if let Some(run_id) = key.strip_prefix("run_paused:") {
+                out.push(run_id.to_string());
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    // ---- read-only views for the control socket (T01 slice 5) ----
+
+    /// Event tallies by status, for `status`.
+    pub fn event_status_counts(&self) -> Result<EventStatusCounts, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM events GROUP BY status")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut counts = EventStatusCounts::default();
+        for row in rows {
+            let (status, n) = row?;
+            match status.as_str() {
+                EVENT_STATUS_PENDING => counts.pending = n,
+                EVENT_STATUS_CLAIMED => counts.claimed = n,
+                EVENT_STATUS_DONE => counts.done = n,
+                EVENT_STATUS_FAILED => counts.failed = n,
+                EVENT_STATUS_DEAD => counts.dead = n,
+                _ => {}
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Most recent events (newest last), optionally scoped to one run,
+    /// for `events.tail` without `--follow`.
+    pub fn list_events(
+        &self,
+        run_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, SqliteStoreError> {
+        self.list_events_after(run_id, i64::MIN, limit)
+    }
+
+    /// Events with `id > after_id` (optionally scoped to one run),
+    /// oldest first — the `events.tail --follow` cursor.
+    pub fn list_events_after(
+        &self,
+        run_id: Option<&str>,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {EVENT_COLUMNS} FROM events \
+             WHERE id > ?1 AND (?2 IS NULL OR run_id = ?2) \
+             ORDER BY id ASC LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![after_id, run_id, limit as i64], event_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+/// Event tallies by status (`status.events`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventStatusCounts {
+    pub pending: i64,
+    pub claimed: i64,
+    pub done: i64,
+    pub failed: i64,
+    pub dead: i64,
 }
 
 fn daemon_state_truthy(value: Option<&str>) -> bool {
