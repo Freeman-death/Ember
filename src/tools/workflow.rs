@@ -9,6 +9,7 @@
 use crate::approver::{Approver, Decision};
 use crate::config::WorkflowConfig;
 use crate::store::Db;
+use crate::tools::errors::WorkflowToolError;
 use crate::tools::send_tool_result;
 use crate::workflow;
 use async_trait::async_trait;
@@ -69,7 +70,7 @@ macro_rules! workflow_tool {
                 match self.shell.db.is_worker_thread(&caller) {
                     Ok(false) => {}
                     _ => {
-                        return send_tool_result(
+                        send_tool_result(
                             context,
                             &id,
                             call_id,
@@ -78,14 +79,17 @@ macro_rules! workflow_tool {
                                 $name
                             ),
                         )
-                        .await;
+                        .await?;
+                        return Ok(());
                     }
                 }
+                // Single conversion point: typed tool error -> model text.
                 let text = match self.run_tool(&args, &caller, &id, context) {
                     Ok(t) => t,
                     Err(e) => format!("Error: {e}"),
                 };
-                send_tool_result(context, &id, call_id, text).await
+                send_tool_result(context, &id, call_id, text).await?;
+                Ok(())
             }
         }
     };
@@ -114,11 +118,10 @@ impl WorkflowCreateTool {
         caller: &str,
         _id: &ToolCallId,
         _context: &ToolContext<ChannelSender>,
-    ) -> Result<String, String> {
+    ) -> Result<String, WorkflowToolError> {
         let kind = arg_str(args, "kind");
         let title = arg_str(args, "title");
-        let run_id = workflow::create_run(&self.shell.db, &kind, &title, caller)
-            .map_err(|e| e.to_string())?;
+        let run_id = workflow::create_run(&self.shell.db, &kind, &title, caller)?;
         Ok(format!("created workflow run {run_id} kind={kind}"))
     }
 }
@@ -135,9 +138,9 @@ impl WorkflowStatusTool {
         _caller: &str,
         _id: &ToolCallId,
         _context: &ToolContext<ChannelSender>,
-    ) -> Result<String, String> {
+    ) -> Result<String, WorkflowToolError> {
         let run_id = arg_str(args, "run_id");
-        workflow::status_summary(&self.shell.db, &run_id).map_err(|e| e.to_string())
+        workflow::status_summary(&self.shell.db, &run_id).map_err(WorkflowToolError::Workflow)
     }
 }
 workflow_tool!(
@@ -153,15 +156,15 @@ impl WorkflowApproveTool {
         caller: &str,
         id: &ToolCallId,
         _context: &ToolContext<ChannelSender>,
-    ) -> Result<String, String> {
+    ) -> Result<String, WorkflowToolError> {
         let run_id = arg_str(args, "run_id");
         let action = arg_str(args, "action");
-        let run = workflow::get_run(&self.shell.db, &run_id).map_err(|e| e.to_string())?;
+        let run = workflow::get_run(&self.shell.db, &run_id)?;
         let revision = run
             .artifact_revision
             .clone()
-            .ok_or_else(|| "run has no artifact revision".to_string())?;
-        workflow::gates_pass(&self.shell.db, &run).map_err(|e| e.to_string())?;
+            .ok_or(WorkflowToolError::NoRevision)?;
+        workflow::gates_pass(&self.shell.db, &run)?;
         let summary = format!("workflow approve run={run_id} action={action} revision={revision}");
         if self
             .shell
@@ -169,12 +172,11 @@ impl WorkflowApproveTool {
             .approve_bound("workflow_approve", &summary, caller, id.as_str())
             != Decision::Allow
         {
-            return Err("workflow approval denied by approver".to_string());
+            return Err(WorkflowToolError::ApprovalDenied);
         }
         let approver_id = format!("tool-approval:{caller}");
         let approval_id =
-            workflow::approve(&self.shell.db, &run_id, &action, &approver_id, &revision)
-                .map_err(|e| e.to_string())?;
+            workflow::approve(&self.shell.db, &run_id, &action, &approver_id, &revision)?;
         Ok(format!(
             "approved action={action} run={run_id} revision={revision} approval={approval_id}"
         ))
@@ -193,21 +195,19 @@ impl WorkflowPromoteTool {
         caller: &str,
         id: &ToolCallId,
         _context: &ToolContext<ChannelSender>,
-    ) -> Result<String, String> {
+    ) -> Result<String, WorkflowToolError> {
         let run_id = arg_str(args, "run_id");
-        let run = workflow::get_run(&self.shell.db, &run_id).map_err(|e| e.to_string())?;
+        let run = workflow::get_run(&self.shell.db, &run_id)?;
         let revision = run
             .artifact_revision
             .clone()
-            .ok_or_else(|| "run has no artifact revision".to_string())?;
-        workflow::gates_pass(&self.shell.db, &run).map_err(|e| e.to_string())?;
-        if workflow::approval_for(&self.shell.db, &run_id, "staging_deploy", &revision)
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
-            return Err(format!(
-                "blocked: no staging_deploy approval for current revision {revision}"
-            ));
+            .ok_or(WorkflowToolError::NoRevision)?;
+        workflow::gates_pass(&self.shell.db, &run)?;
+        if workflow::approval_for(&self.shell.db, &run_id, "staging_deploy", &revision)?.is_none() {
+            return Err(WorkflowToolError::MissingApproval {
+                action: "staging_deploy".to_string(),
+                revision,
+            });
         }
         let summary = format!("workflow promote staging run={run_id} revision={revision}");
         if self
@@ -216,11 +216,10 @@ impl WorkflowPromoteTool {
             .approve_bound("workflow_promote", &summary, caller, id.as_str())
             != Decision::Allow
         {
-            return Err("staging promotion denied by approver".to_string());
+            return Err(WorkflowToolError::PromoteDenied);
         }
         let staging_root = self.shell.data_dir.join("workflow").join("staging");
-        let dep = workflow::promote_to_staging(&self.shell.db, &run_id, &staging_root)
-            .map_err(|e| e.to_string())?;
+        let dep = workflow::promote_to_staging(&self.shell.db, &run_id, &staging_root)?;
         Ok(format!(
             "promoted run={run_id} revision={} verified={} path={}",
             dep.revision_hash,
@@ -242,21 +241,20 @@ impl WorkflowPreviewTool {
         caller: &str,
         id: &ToolCallId,
         _context: &ToolContext<ChannelSender>,
-    ) -> Result<String, String> {
+    ) -> Result<String, WorkflowToolError> {
         let run_id = arg_str(args, "run_id");
-        let run = workflow::get_run(&self.shell.db, &run_id).map_err(|e| e.to_string())?;
+        let run = workflow::get_run(&self.shell.db, &run_id)?;
         let revision = run
             .artifact_revision
             .clone()
-            .ok_or_else(|| "run has no artifact revision".to_string())?;
-        workflow::gates_pass(&self.shell.db, &run).map_err(|e| e.to_string())?;
-        if workflow::approval_for(&self.shell.db, &run_id, "private_preview", &revision)
-            .map_err(|e| e.to_string())?
-            .is_none()
+            .ok_or(WorkflowToolError::NoRevision)?;
+        workflow::gates_pass(&self.shell.db, &run)?;
+        if workflow::approval_for(&self.shell.db, &run_id, "private_preview", &revision)?.is_none()
         {
-            return Err(format!(
-                "blocked: no private_preview approval for current revision {revision}"
-            ));
+            return Err(WorkflowToolError::MissingApproval {
+                action: "private_preview".to_string(),
+                revision,
+            });
         }
         let summary = format!("workflow private preview run={run_id} revision={revision}");
         if self
@@ -265,11 +263,10 @@ impl WorkflowPreviewTool {
             .approve_bound("workflow_preview", &summary, caller, id.as_str())
             != Decision::Allow
         {
-            return Err("private preview denied by approver".to_string());
+            return Err(WorkflowToolError::PreviewDenied);
         }
         let preview_root = self.shell.data_dir.join("workflow").join("previews");
-        let dest = workflow::create_private_preview(&self.shell.db, &run_id, &preview_root)
-            .map_err(|e| e.to_string())?;
+        let dest = workflow::create_private_preview(&self.shell.db, &run_id, &preview_root)?;
         Ok(format!(
             "private preview run={run_id} revision={revision} path={}",
             dest.display()

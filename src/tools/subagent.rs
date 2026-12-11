@@ -6,12 +6,10 @@
 //! not killed.
 
 use crate::store::Db;
+use crate::tools::send_tool_result;
 use async_trait::async_trait;
-use infinity_agent_core::message::{InputMessage, InputMessageContent};
 use infinity_agent_core::system::local::ChannelSender;
 use infinity_agent_core::tools::{Tool, ToolContext};
-use infinity_agent_core::traits::InputSender;
-use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, UserContent};
 use rap_protocol::{ProviderCallId, ToolCallId};
 
 /// Control message for the LocalSet task that owns the (non-`Send`)
@@ -31,35 +29,6 @@ pub type StopChildSender = tokio::sync::mpsc::UnboundedSender<StopChildRequest>;
 pub struct StopChildTool {
     pub db: Db,
     pub stop_sender: StopChildSender,
-}
-
-/// Deliver `text` back to the calling thread as this tool call's result,
-/// following the `DelayedJobTool` denial pattern in `job.rs`.
-async fn send_tool_result(
-    context: &ToolContext<ChannelSender>,
-    id: &ToolCallId,
-    call_id: Option<ProviderCallId>,
-    text: String,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let tool_call_id = id.as_str().to_owned();
-    let msg = InputMessage {
-        content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
-            id: tool_call_id.clone(),
-            call_id: call_id.map(|c| c.into_inner()),
-            content: vec![ToolResultContent::Text(Text { text })],
-        })),
-        group_id: context.group_id.clone(),
-        metadata: None,
-        synthetic: None,
-        display_as: None,
-        subscription: false,
-    };
-    context
-        .message_sender
-        .send_to_input_queue(msg, &tool_call_id)
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-    Ok(())
 }
 
 #[async_trait]
@@ -92,13 +61,14 @@ impl Tool<ChannelSender> for StopChildTool {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let caller = context.group_id.as_str().to_owned();
         let Some(target) = args.get("thread_id").and_then(|v| v.as_str()) else {
-            return send_tool_result(
+            send_tool_result(
                 context,
                 &id,
                 call_id,
                 "Error: stop_child requires string arg 'thread_id'".into(),
             )
-            .await;
+            .await?;
+            return Ok(());
         };
         let target = target.to_owned();
         let report_to_parent = args
@@ -108,7 +78,7 @@ impl Tool<ChannelSender> for StopChildTool {
 
         // Only a parent can stop its own child.
         if self.db.thread_parent(&target).ok().flatten().as_deref() != Some(caller.as_str()) {
-            return send_tool_result(
+            send_tool_result(
                 context,
                 &id,
                 call_id,
@@ -116,7 +86,8 @@ impl Tool<ChannelSender> for StopChildTool {
                     "Error: stop_child refused: thread {target} is not a child of this thread ({caller})"
                 ),
             )
-            .await;
+            .await?;
+            return Ok(());
         }
 
         // Interrupt the child: plain user text via its thread handle, so an
@@ -135,13 +106,14 @@ impl Tool<ChannelSender> for StopChildTool {
             reply: reply_tx,
         });
         if sent.is_err() || !matches!(reply_rx.await, Ok(true)) {
-            return send_tool_result(
+            send_tool_result(
                 context,
                 &id,
                 call_id,
                 "Error: stop_child unavailable: agent system is not installed".into(),
             )
-            .await;
+            .await?;
+            return Ok(());
         }
 
         // Flip first: only the caller that wins the close owns the stop
@@ -151,17 +123,18 @@ impl Tool<ChannelSender> for StopChildTool {
         let flipped = match self.db.close_thread_if_open(&target) {
             Ok(f) => f,
             Err(e) => {
-                return send_tool_result(
+                send_tool_result(
                     context,
                     &id,
                     call_id,
                     format!("Error: stop_child failed to close child {target}: {e}"),
                 )
-                .await;
+                .await?;
+                return Ok(());
             }
         };
         if !flipped {
-            return send_tool_result(
+            send_tool_result(
                 context,
                 &id,
                 call_id,
@@ -169,7 +142,8 @@ impl Tool<ChannelSender> for StopChildTool {
                     "Child thread {target} was already closed; stop_child did not close it again."
                 ),
             )
-            .await;
+            .await?;
+            return Ok(());
         }
         let _ = self.db.record_stop(&target, "stopped from parent tool");
 
@@ -179,6 +153,7 @@ impl Tool<ChannelSender> for StopChildTool {
         if let Some(report) = report_to_parent {
             text.push_str(&format!(" Report: {report}"));
         }
-        send_tool_result(context, &id, call_id, text).await
+        send_tool_result(context, &id, call_id, text).await?;
+        Ok(())
     }
 }

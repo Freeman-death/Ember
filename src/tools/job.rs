@@ -12,12 +12,13 @@
 
 use crate::approver::{Approver, Decision};
 use crate::store::{now_unix, Db, JobRecord};
+use crate::tools::errors::JobSpawnError;
+use crate::tools::send_tool_result;
 use async_trait::async_trait;
-use infinity_agent_core::message::{InputMessage, InputMessageContent};
+use infinity_agent_core::message::InputMessage;
 use infinity_agent_core::system::local::ChannelSender;
 use infinity_agent_core::tools::{Tool, ToolContext};
 use infinity_agent_core::traits::InputSender;
-use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, UserContent};
 use rap_protocol::{ProviderCallId, ToolCallId};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -45,17 +46,19 @@ pub fn spawn_job_worker(
     db_path: &std::path::Path,
     data_dir: &std::path::Path,
     job: &JobRecord,
-) -> Result<i64, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+) -> Result<i64, JobSpawnError> {
+    let exe = std::env::current_exe().map_err(|e| JobSpawnError::current_exe(&e))?;
     let log_dir = data_dir.join("jobs");
-    std::fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&log_dir).map_err(|e| JobSpawnError::create_log_dir(&e))?;
     let log_path = log_dir.join(format!("{}.log", job.tool_call_id.replace('/', "_")));
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_path)
-        .map_err(|e| e.to_string())?;
-    let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
+        .map_err(|e| JobSpawnError::open_log(&e))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| JobSpawnError::open_log(&e))?;
     let mut cmd = Command::new(exe);
     cmd.arg("__job-worker")
         .arg("--db")
@@ -88,9 +91,7 @@ pub fn spawn_job_worker(
         }
     }
     detach(&mut cmd);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn job worker: {e}"))?;
+    let child = cmd.spawn().map_err(|e| JobSpawnError::spawn(&e))?;
     Ok(child.id() as i64)
 }
 
@@ -251,26 +252,14 @@ impl Tool<ChannelSender> for DelayedJobTool {
             .unwrap_or(true)
         // fail closed on store error
         {
-            let msg = InputMessage {
-                content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
-                    id: tool_call_id.clone(),
-                    call_id: call_id.map(|c| c.into_inner()),
-                    content: vec![ToolResultContent::Text(Text {
-                        text: "Error: worker threads are read-only: run_delayed_job cannot be used from a worker thread"
-                            .into(),
-                    })],
-                })),
-                group_id: context.group_id.clone(),
-                metadata: None,
-                synthetic: None,
-                display_as: None,
-                subscription: false,
-            };
-            context
-                .message_sender
-                .send_to_input_queue(msg, &tool_call_id)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            send_tool_result(
+                context,
+                &id,
+                call_id,
+                "Error: worker threads are read-only: run_delayed_job cannot be used from a worker thread"
+                    .into(),
+            )
+            .await?;
             return Ok(());
         }
         let seconds = args
@@ -292,25 +281,13 @@ impl Tool<ChannelSender> for DelayedJobTool {
                 .approve_bound("run_delayed_job", &summary, &thread_id, &tool_call_id),
             Decision::Allow
         ) {
-            let msg = InputMessage {
-                content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
-                    id: tool_call_id.clone(),
-                    call_id: call_id.map(|c| c.into_inner()),
-                    content: vec![ToolResultContent::Text(Text {
-                        text: "Error: user denied run_delayed_job tool execution".into(),
-                    })],
-                })),
-                group_id: context.group_id.clone(),
-                metadata: None,
-                synthetic: None,
-                display_as: None,
-                subscription: false,
-            };
-            context
-                .message_sender
-                .send_to_input_queue(msg, &tool_call_id)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            send_tool_result(
+                context,
+                &id,
+                call_id,
+                "Error: user denied run_delayed_job tool execution".into(),
+            )
+            .await?;
             return Ok(());
         }
 
@@ -331,10 +308,7 @@ impl Tool<ChannelSender> for DelayedJobTool {
             label,
             seconds,
         };
-        let newly_inserted = self
-            .db
-            .insert_job(&job)
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        let newly_inserted = self.db.insert_job(&job)?;
         if newly_inserted {
             // Persist intent first (above), then hand off to the worker.
             match spawn_job_worker(&self.db.path, &self.data_dir, &job) {
@@ -342,7 +316,7 @@ impl Tool<ChannelSender> for DelayedJobTool {
                     let _ = self.db.set_job_pid(&thread_id, &tool_call_id, pid);
                 }
                 Err(e) => {
-                    let _ = self.db.fail_job(&thread_id, &tool_call_id, &e);
+                    let _ = self.db.fail_job(&thread_id, &tool_call_id, &e.to_string());
                 }
             }
         }

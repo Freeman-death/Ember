@@ -63,13 +63,16 @@ pub enum MigrateError {
     },
     #[error("database schema version {found} is newer than supported {known}; refusing to start")]
     FutureVersion { found: i64, known: i64 },
-    #[error("migration failed: {0}")]
-    Db(String),
+    /// Sanitized rusqlite kind label (T00b B4): the raw rusqlite
+    /// message may embed raw SQL or a path, so only the static kind
+    /// from `store::errors::rusqlite_kind` is retained.
+    #[error("migration failed ({0})")]
+    Db(&'static str),
 }
 
 impl From<rusqlite::Error> for MigrateError {
     fn from(e: rusqlite::Error) -> Self {
-        MigrateError::Db(e.to_string())
+        MigrateError::Db(crate::store::errors::rusqlite_kind(&e))
     }
 }
 

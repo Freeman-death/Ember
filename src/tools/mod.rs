@@ -1,3 +1,4 @@
+pub mod errors;
 pub mod job;
 pub mod local;
 pub mod memory;
@@ -18,13 +19,15 @@ use std::sync::Arc;
 pub use local::worker_tools;
 
 /// Deliver `text` back to the calling thread as this tool call's result
-/// (shared by the async Ember tools).
+/// (shared by the async Ember tools). This is the single conversion
+/// point from the typed `ToolDeliveryError` to the upstream trait's
+/// boxed-error return, via `?` in each `execute` impl.
 pub(crate) async fn send_tool_result(
     context: &ToolContext<ChannelSender>,
     id: &ToolCallId,
     call_id: Option<ProviderCallId>,
     text: String,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), errors::ToolDeliveryError> {
     let tool_call_id = id.as_str().to_owned();
     let msg = InputMessage {
         content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
@@ -42,7 +45,10 @@ pub(crate) async fn send_tool_result(
         .message_sender
         .send_to_input_queue(msg, &tool_call_id)
         .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        .map_err(|source| errors::ToolDeliveryError::SendFailed {
+            tool_call_id: tool_call_id.clone(),
+            source,
+        })?;
     Ok(())
 }
 

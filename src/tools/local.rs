@@ -11,6 +11,7 @@
 
 use crate::approver::{Approver, Decision};
 use crate::store::Db;
+use crate::tools::errors::WorkspacePathError;
 use async_trait::async_trait;
 use infinity_agent_core::system::local::ChannelSender;
 use infinity_agent_core::tools::{Tool, ToolContext};
@@ -45,7 +46,7 @@ impl Workspace {
     /// (found by the T00 Q10 symlink property test). For
     /// not-yet-existing tails the components cannot be symlinks,
     /// so lexical appends there are exact.
-    pub fn resolve_inside(&self, path: &str) -> Result<PathBuf, String> {
+    pub fn resolve_inside(&self, path: &str) -> Result<PathBuf, WorkspacePathError> {
         let raw = Path::new(path);
         let joined = if raw.is_absolute() {
             raw.to_path_buf()
@@ -75,13 +76,10 @@ impl Workspace {
                         Ok(md) if md.file_type().is_symlink() => {
                             links_followed += 1;
                             if links_followed > 40 {
-                                return Err(format!(
-                                    "path '{path}' has too many symlinks (possible loop)"
-                                ));
+                                return Err(WorkspacePathError::too_many_symlinks(path));
                             }
-                            let target = std::fs::read_link(&next).map_err(|e| {
-                                format!("path '{path}': cannot resolve symlink: {e}")
-                            })?;
+                            let target = std::fs::read_link(&next)
+                                .map_err(|e| WorkspacePathError::resolve_symlink(path, &e))?;
                             for p in path_parts(&target).into_iter().rev() {
                                 queue.push_front(p);
                             }
@@ -100,10 +98,7 @@ impl Workspace {
         if cur == root_canon || cur.starts_with(&root_canon) {
             Ok(cur)
         } else {
-            Err(format!(
-                "path '{path}' escapes workspace {}",
-                self.root.display()
-            ))
+            Err(WorkspacePathError::escapes_workspace(path))
         }
     }
 }

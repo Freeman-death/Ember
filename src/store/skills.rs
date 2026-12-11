@@ -1,6 +1,5 @@
 //! Skill registry/activations (moved verbatim from store.rs, T00 Q5).
 
-use super::errors::err;
 use super::{now_unix, Db, SkillRecord, SqliteStoreError};
 use rusqlite::{params, OptionalExtension};
 
@@ -15,8 +14,8 @@ impl Db {
         skills: &[crate::skills::DiscoveredSkill],
     ) -> Result<usize, SqliteStoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(err)?;
-        tx.execute("DELETE FROM skills", []).map_err(err)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM skills", [])?;
         for s in skills {
             tx.execute(
                 "INSERT OR REPLACE INTO skills (name, path, description, body_hash) VALUES (?1,?2,?3,?4)",
@@ -27,30 +26,27 @@ impl Db {
                     s.body_hash
                 ],
             )
-            .map_err(err)?;
+            ?;
         }
-        tx.commit().map_err(err)?;
+        tx.commit()?;
         Ok(skills.len())
     }
 
     pub fn list_skills(&self) -> Result<Vec<SkillRecord>, SqliteStoreError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare("SELECT name, path, description, body_hash FROM skills ORDER BY name ASC")
-            .map_err(err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(SkillRecord {
-                    name: r.get(0)?,
-                    path: r.get(1)?,
-                    description: r.get(2)?,
-                    body_hash: r.get(3)?,
-                })
+            .prepare("SELECT name, path, description, body_hash FROM skills ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SkillRecord {
+                name: r.get(0)?,
+                path: r.get(1)?,
+                description: r.get(2)?,
+                body_hash: r.get(3)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -70,8 +66,7 @@ impl Db {
                     })
                 },
             )
-            .optional()
-            .map_err(err)?;
+            .optional()?;
         Ok(row)
     }
 
@@ -95,10 +90,11 @@ impl Db {
                 params![skill_name],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
-            .optional()
-            .map_err(err)?;
+            .optional()?;
         let Some((path, body_hash)) = snapshot else {
-            return Err(err(format!("cannot activate unknown skill '{skill_name}'")));
+            return Err(SqliteStoreError::UnknownSkill {
+                skill_name: skill_name.to_string(),
+            });
         };
         let existing: Option<(String, String)> = conn
             .query_row(
@@ -107,14 +103,14 @@ impl Db {
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()
-            .map_err(err)?;
+            ?;
         match existing {
             None => {
                 conn.execute(
                     "INSERT INTO skill_activations (thread_id, skill_name, activated_at, path, body_hash) VALUES (?1,?2,?3,?4,?5)",
                     params![thread_id, skill_name, now_unix(), path, body_hash],
                 )
-                .map_err(err)?;
+                ?;
                 Ok(true)
             }
             Some((old_path, old_hash)) if old_path != path || old_hash != body_hash => {
@@ -122,7 +118,7 @@ impl Db {
                     "UPDATE skill_activations SET path=?3, body_hash=?4, activated_at=?5 WHERE thread_id=?1 AND skill_name=?2",
                     params![thread_id, skill_name, path, body_hash, now_unix()],
                 )
-                .map_err(err)?;
+                ?;
                 Ok(true)
             }
             Some(_) => Ok(false),
@@ -140,20 +136,18 @@ impl Db {
             .prepare(
                 "SELECT a.skill_name, a.path, COALESCE(s.description,''), a.body_hash FROM skill_activations a LEFT JOIN skills s ON s.name = a.skill_name WHERE a.thread_id=?1 ORDER BY a.activated_at ASC, a.skill_name ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![thread_id], |r| {
-                Ok(SkillRecord {
-                    name: r.get(0)?,
-                    path: r.get(1)?,
-                    description: r.get(2)?,
-                    body_hash: r.get(3)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![thread_id], |r| {
+            Ok(SkillRecord {
+                name: r.get(0)?,
+                path: r.get(1)?,
+                description: r.get(2)?,
+                body_hash: r.get(3)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }

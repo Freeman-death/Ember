@@ -48,13 +48,14 @@ impl Tool<ChannelSender> for RememberTool {
         match self.db.is_worker_thread(&caller) {
             Ok(false) => {}
             _ => {
-                return send_tool_result(
+                send_tool_result(
                     context,
                     &id,
                     call_id,
                     "Error: worker threads are read-only: remember is not available in worker threads".into(),
                 )
-                .await;
+                .await?;
+                return Ok(());
             }
         }
         let key = args
@@ -68,13 +69,14 @@ impl Tool<ChannelSender> for RememberTool {
             .unwrap_or("")
             .trim();
         if key.is_empty() || value.is_empty() {
-            return send_tool_result(
+            send_tool_result(
                 context,
                 &id,
                 call_id,
                 "Error: remember requires non-empty string args 'key' and 'value'".into(),
             )
-            .await;
+            .await?;
+            return Ok(());
         }
         let root = self
             .db
@@ -89,11 +91,12 @@ impl Tool<ChannelSender> for RememberTool {
                 call_id,
                 format!("remembered {key} in this thread scope; it will be recalled from the next resolve"),
             )
-            .await,
+            .await?,
             Err(e) => {
                 send_tool_result(context, &id, call_id, format!("Error: remember failed: {e}"))
-                    .await
+                    .await?;
             }
         }
+        Ok(())
     }
 }

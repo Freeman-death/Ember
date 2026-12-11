@@ -1,6 +1,5 @@
 //! Usage accounting (moved verbatim from store.rs, T00 Q5).
 
-use super::errors::err;
 use super::{
     DayUsage, Db, ModelUsage, NewMessageUsage, SqliteStoreError, UsageTotals,
     MAX_PENDING_USAGE_PER_THREAD,
@@ -38,7 +37,7 @@ impl Db {
                 usage.created_at,
             ],
         )
-        .map_err(err)?;
+        ?;
         Ok(())
     }
 
@@ -130,8 +129,7 @@ impl Db {
         let row = match thread_id {
             Some(tid) => conn.query_row(&sql, params![tid], map_row),
             None => conn.query_row(&sql, [], map_row),
-        }
-        .map_err(err)?;
+        }?;
         Ok(UsageTotals {
             api_calls: row.0,
             input_tokens: row.1,
@@ -161,25 +159,23 @@ impl Db {
             .prepare(
                 "SELECT COALESCE(model,''), COUNT(*), COUNT(DISTINCT thread_id), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), SUM(cost_usd) FROM message_usage GROUP BY model ORDER BY COALESCE(SUM(input_tokens),0)+COALESCE(SUM(output_tokens),0) DESC, model ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(ModelUsage {
-                    model: r.get(0)?,
-                    api_calls: r.get(1)?,
-                    sessions: r.get(2)?,
-                    input_tokens: r.get(3)?,
-                    output_tokens: r.get(4)?,
-                    cache_read_tokens: r.get(5)?,
-                    cache_write_tokens: r.get(6)?,
-                    reasoning_tokens: r.get(7)?,
-                    cost_usd: r.get(8)?,
-                })
+            ?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ModelUsage {
+                model: r.get(0)?,
+                api_calls: r.get(1)?,
+                sessions: r.get(2)?,
+                input_tokens: r.get(3)?,
+                output_tokens: r.get(4)?,
+                cache_read_tokens: r.get(5)?,
+                cache_write_tokens: r.get(6)?,
+                reasoning_tokens: r.get(7)?,
+                cost_usd: r.get(8)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -192,25 +188,23 @@ impl Db {
             .prepare(
                 "SELECT CAST(created_at/86400.0 AS INTEGER), COUNT(*), COUNT(DISTINCT thread_id), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), SUM(cost_usd) FROM message_usage WHERE created_at>=?1 GROUP BY 1 ORDER BY 1 ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![since], |r| {
-                Ok(DayUsage {
-                    day: r.get(0)?,
-                    api_calls: r.get(1)?,
-                    sessions: r.get(2)?,
-                    input_tokens: r.get(3)?,
-                    output_tokens: r.get(4)?,
-                    cache_read_tokens: r.get(5)?,
-                    cache_write_tokens: r.get(6)?,
-                    reasoning_tokens: r.get(7)?,
-                    cost_usd: r.get(8)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok(DayUsage {
+                day: r.get(0)?,
+                api_calls: r.get(1)?,
+                sessions: r.get(2)?,
+                input_tokens: r.get(3)?,
+                output_tokens: r.get(4)?,
+                cache_read_tokens: r.get(5)?,
+                cache_write_tokens: r.get(6)?,
+                reasoning_tokens: r.get(7)?,
+                cost_usd: r.get(8)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }

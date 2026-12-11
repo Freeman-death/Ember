@@ -1,6 +1,5 @@
 //! Thread listing/lifecycle (moved verbatim from store.rs, T00 Q5).
 
-use super::errors::err;
 use super::{Db, SqliteStoreError, ThreadSummary};
 use rusqlite::{params, OptionalExtension};
 
@@ -18,20 +17,18 @@ impl Db {
                  WHERE t.parent_thread_id IS NULL AND t.deleted_at IS NULL AND t.is_compaction=0 \
                  GROUP BY t.thread_id ORDER BY COALESCE(MAX(m.rowid),0) DESC, t.thread_id ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(ThreadSummary {
-                    thread_id: r.get(0)?,
-                    msg_count: r.get(1)?,
-                    last_rowid: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                    first_message_json: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                })
+            ?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ThreadSummary {
+                thread_id: r.get(0)?,
+                msg_count: r.get(1)?,
+                last_rowid: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                first_message_json: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -45,13 +42,11 @@ impl Db {
             .prepare(
                 "SELECT thread_id FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=0 AND deleted_at IS NULL ORDER BY spawn_message_order ASC, rowid ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![root_thread_id], |r| r.get::<_, String>(0))
-            .map_err(err)?;
+            ?;
+        let rows = stmt.query_map(params![root_thread_id], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -71,15 +66,13 @@ impl Db {
             .prepare(
                 "SELECT thread_id, parent_thread_id FROM threads WHERE root_thread_id=?1 AND parent_thread_id IS NOT NULL AND closed=1 AND deleted_at IS NULL ORDER BY spawn_message_order ASC, rowid ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![root_thread_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(err)?;
+            ?;
+        let rows = stmt.query_map(params![root_thread_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -108,7 +101,7 @@ impl Db {
                 ],
                 |r| r.get(0),
             )
-            .map_err(err)?;
+            ?;
         Ok(n > 0)
     }
 
@@ -119,18 +112,16 @@ impl Db {
                 "UPDATE thread_scopes SET stopped_reason=?2 WHERE thread_id=?1 AND stopped_reason IS NULL",
                 params![thread_id, reason],
             )
-            .map_err(err)?;
+            ?;
         Ok(n == 1)
     }
 
     pub fn close_thread_if_open(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn
-            .execute(
-                "UPDATE threads SET closed=1 WHERE thread_id=?1 AND closed=0",
-                params![thread_id],
-            )
-            .map_err(err)?;
+        let n = conn.execute(
+            "UPDATE threads SET closed=1 WHERE thread_id=?1 AND closed=0",
+            params![thread_id],
+        )?;
         Ok(n == 1)
     }
 
@@ -138,13 +129,11 @@ impl Db {
 
     pub fn thread_exists_row(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM threads WHERE thread_id=?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .map_err(err)?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM threads WHERE thread_id=?1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
         Ok(n > 0)
     }
 
@@ -156,8 +145,7 @@ impl Db {
                 params![thread_id],
                 |r| r.get::<_, Option<String>>(0),
             )
-            .optional()
-            .map_err(err)?;
+            .optional()?;
         Ok(v.flatten())
     }
 
@@ -169,8 +157,7 @@ impl Db {
                 params![thread_id],
                 |r| r.get::<_, Option<i64>>(0),
             )
-            .optional()
-            .map_err(err)?;
+            .optional()?;
         Ok(v.flatten().is_some())
     }
 }
