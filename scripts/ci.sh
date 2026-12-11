@@ -22,6 +22,10 @@
 #   * --full (forces native mode): default tier plus the TUI screenshot
 #     suite (scripts/p4-shots.sh; needs tmux) and, once Q11 lands the
 #     `security` cargo feature, `cargo test --features security`.
+#     The screenshot suite is NOT optional in --full: without tmux the
+#     run FAILS (naming the tool and how to install it). The only skip
+#     hatch is EMBER_ALLOW_SKIP_TUI=1, which prints a warning banner
+#     and is not a PASS.
 set -euo pipefail
 
 ORIG_PWD="$PWD"
@@ -46,6 +50,31 @@ for arg in "$@"; do
     *) echo "ci.sh: unknown argument '$arg' (only --full is supported)" >&2; exit 2 ;;
   esac
 done
+
+# D1: --full requires the TUI screenshot suite, which requires tmux.
+# Fail fast (before any expensive test tier) when tmux is missing,
+# naming the tool and how to install it. The ONLY skip hatch is
+# EMBER_ALLOW_SKIP_TUI=1, and it prints a warning banner — a skipped
+# suite is never silently green.
+if [ "$FULL" = "1" ] && ! command -v tmux >/dev/null 2>&1; then
+  if [ "${EMBER_ALLOW_SKIP_TUI:-}" = "1" ]; then
+    echo "======================================================================" >&2
+    echo "WARNING: EMBER_ALLOW_SKIP_TUI=1 — TUI SCREENSHOT SUITE SKIPPED" >&2
+    echo "WARNING: tmux is not installed, so scripts/p4-shots.sh will NOT run" >&2
+    echo "WARNING: in --full mode. This is an explicit skip, NOT a PASS:" >&2
+    echo "WARNING: no S1-S8 screenshots were captured or verified." >&2
+    echo "WARNING: install tmux (macOS: brew install tmux;" >&2
+    echo "WARNING: Debian/Ubuntu: sudo apt-get install tmux;" >&2
+    echo "WARNING: Fedora: sudo dnf install tmux) and re-run without" >&2
+    echo "WARNING: EMBER_ALLOW_SKIP_TUI=1 for a real --full result." >&2
+    echo "======================================================================" >&2
+  else
+    echo "FAIL: tmux not installed — TUI screenshot suite (scripts/p4-shots.sh) is required for ci.sh --full" >&2
+    echo "FAIL: install tmux: macOS: brew install tmux; Debian/Ubuntu: sudo apt-get install tmux; Fedora: sudo dnf install tmux" >&2
+    echo "FAIL: or set EMBER_ALLOW_SKIP_TUI=1 to explicitly skip the suite (prints a warning banner; not a PASS)" >&2
+    exit 1
+  fi
+fi
 
 run_native() {
   echo "=== NATIVE CI GATE (fmt + clippy + cargo test) @ ${CI_SRC} ==="
@@ -78,8 +107,18 @@ run_native() {
     if command -v tmux >/dev/null 2>&1; then
       ( cd "$CI_SRC" && ./scripts/p4-shots.sh )
       echo "PASS: TUI screenshot suite (scripts/p4-shots.sh)"
+    elif [ "${EMBER_ALLOW_SKIP_TUI:-}" = "1" ]; then
+      echo "======================================================================" >&2
+      echo "WARNING: EMBER_ALLOW_SKIP_TUI=1 — TUI SCREENSHOT SUITE SKIPPED" >&2
+      echo "WARNING: tmux is not installed, so scripts/p4-shots.sh will NOT run" >&2
+      echo "WARNING: in --full mode. This is an explicit skip, NOT a PASS:" >&2
+      echo "WARNING: no S1-S8 screenshots were captured or verified." >&2
+      echo "======================================================================" >&2
     else
-      echo "SKIP: tmux not installed (TUI screenshot suite not run)"
+      echo "FAIL: tmux not installed — TUI screenshot suite (scripts/p4-shots.sh) is required for ci.sh --full" >&2
+      echo "FAIL: install tmux: macOS: brew install tmux; Debian/Ubuntu: sudo apt-get install tmux; Fedora: sudo dnf install tmux" >&2
+      echo "FAIL: or set EMBER_ALLOW_SKIP_TUI=1 to explicitly skip the suite (prints a warning banner; not a PASS)" >&2
+      exit 1
     fi
   fi
 }
