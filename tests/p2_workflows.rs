@@ -7,6 +7,7 @@ use ember::store::Db;
 use ember::workflow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn fixture_app() -> (TempDir, Db, PathBuf, PathBuf) {
@@ -861,4 +862,64 @@ fn binary_cli_pilot_end_to_end() {
     assert!(ok, "{out}");
     assert!(out.contains(&format!("artifact_revision={rev}")), "{out}");
     assert!(out.contains("status=deployed"), "{out}");
+}
+
+/// Restores process env vars on drop so env-mutating tests below cannot
+/// leak settings into (or read stale ones from) a sibling test.
+struct EnvRestore(Vec<(&'static str, Option<String>)>);
+
+impl EnvRestore {
+    fn capture(names: &[&'static str]) -> Self {
+        Self(names.iter().map(|n| (*n, std::env::var(n).ok())).collect())
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (name, value) in &self.0 {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+fn run_log(ev: &ember::store::WorkflowEvidenceRecord) -> String {
+    let path = ev.log_path.as_ref().expect("log path recorded");
+    std::fs::read_to_string(path).expect("read evidence log")
+}
+
+// T00b A4: `sleep 30` under a 1s deadline fails fast with exit -1 and a
+// "timed out after Ns" log line instead of blocking the workflow.
+#[test]
+fn test_command_timeout_kills_group_and_records_failure() {
+    let _restore = EnvRestore::capture(&["EMBER_WORKFLOW_TEST_TIMEOUT_SECS"]);
+    std::env::set_var("EMBER_WORKFLOW_TEST_TIMEOUT_SECS", "1");
+
+    let (_tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "timeout", "builder-1").expect("create");
+    workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+    let started = Instant::now();
+    let ev = workflow::run_test_evidence(
+        &db,
+        &run,
+        "sleep 30",
+        &app,
+        &store.join("evidence"),
+        &WorkflowConfig::default(),
+    )
+    .expect("timed-out test evidence is recorded, not an error");
+    let elapsed = started.elapsed();
+    assert_eq!(ev.status, "fail");
+    assert_eq!(ev.exit_code, Some(-1));
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "timeout not enforced (took {elapsed:?})"
+    );
+    let log = run_log(&ev);
+    assert!(
+        log.contains("timed out after 1s"),
+        "timeout line missing from log: {log:?}"
+    );
 }
