@@ -1,0 +1,47 @@
+name: Linux CI
+
+# Runs the native gate (fmt + full test suite) on Linux. The local
+# closeout host is macOS, so #[cfg(target_os = "linux")] tests —
+# notably sys::process::tests::detach_at_dir_dup_fd_not_inherited_by_child
+# (D2, guards the shell-cwd fd confinement) — never ran anywhere.
+# This workflow publishes nothing and does not replace the local
+# release pipeline (scripts/ci.sh --full stays the macOS gate with
+# cargo-deny/audit, the security-feature suite and the tmux TUI
+# screenshot suite).
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+    branches: [main, development]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, with rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Test suite (Linux)
+        run: cargo test --locked
+
+      # Named explicitly so the Linux-only fd-inheritance guard is
+      # visible in CI logs even inside the full-suite run above.
+      - name: Linux-only fd-inheritance test (D2)
+        run: cargo test --locked detach_at_dir_dup_fd_not_inherited_by_child -- --nocapture
