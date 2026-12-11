@@ -58,6 +58,21 @@ fn main() {
     if args.get(1).map(|s| s.as_str()) == Some("daemon") {
         std::process::exit(cli::daemon_cmd::run_daemon_cli(&args[2..]));
     }
+    // T01 slice 5: operational control subcommands. Intercepted only when
+    // the *first* token is the subcommand, so `--once "status of this
+    // repo"` keeps the prompt (the token is `--once`, not `status`).
+    if let Some(sub) = args.get(1).map(|s| s.as_str()) {
+        let code = match sub {
+            "status" => Some(cli::daemon_cmd::run_status_cli(&args[2..])),
+            "pause" => Some(cli::daemon_cmd::run_pause_cli(&args[2..])),
+            "resume" => Some(cli::daemon_cmd::run_resume_cli(&args[2..])),
+            "events" => Some(cli::daemon_cmd::run_events_cli(&args[2..])),
+            _ => None,
+        };
+        if let Some(code) = code {
+            std::process::exit(code);
+        }
+    }
     // P2 workflow mode: must not start the agent runtime.
     if args.get(1).map(|s| s.as_str()) == Some("workflow") {
         std::process::exit(cli::workflow_cmd::run_workflow_cli(&args[2..]));
