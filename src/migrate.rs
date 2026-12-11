@@ -17,6 +17,9 @@
 //!   `ADD COLUMN IF NOT EXISTS`, so its ALTER statements are
 //!   applied conditionally (column-presence check per statement);
 //!   the backfill UPDATE runs unconditionally and idempotently.
+//! * `0004` (T01 slice 2) adds the daemon `events` queue and
+//!   `daemon_state` tables (plain `CREATE TABLE/INDEX IF NOT
+//!   EXISTS`; no `ADD COLUMN`).
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -67,6 +70,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "legacy_columns",
         sql: include_str!("migrations/0003_legacy_columns.sql"),
+    },
+    Migration {
+        version: 4,
+        name: "daemon_event_queue",
+        sql: include_str!("migrations/0004_daemon_event_queue.sql"),
     },
 ];
 
@@ -331,7 +339,7 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 3);
+        assert_eq!(applied, 4);
         // Data + rerun: rows survive a second run (idempotence).
         conn.execute(
             "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -464,6 +472,8 @@ mod tests {
         assert!(contains_add_column(MIGRATIONS[2].sql));
         assert!(!contains_add_column(MIGRATIONS[0].sql));
         assert!(!contains_add_column(MIGRATIONS[1].sql));
+        // 0004 (T01 slice 2) is plain CREATE TABLE/INDEX, no ADD COLUMN.
+        assert!(!contains_add_column(MIGRATIONS[3].sql));
         for m in MIGRATIONS {
             validate_add_column_guardrail(m).expect("bundled migration passes guardrail");
         }
@@ -552,6 +562,118 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
             .expect("sqlite_master readable");
         assert_eq!(objects, 0);
+    }
+
+    /// T01 slice 2: the 0004 `events` + `daemon_state` shape on a
+    /// fresh database, column-for-column, plus its indexes.
+    #[test]
+    fn daemon_event_queue_schema_on_fresh_db() {
+        let mut conn = mem();
+        run(&mut conn).expect("migrate fresh");
+        assert_eq!(
+            table_columns(&conn, "events"),
+            [
+                "id",
+                "run_id",
+                "kind",
+                "payload_json",
+                "dedup_key",
+                "status",
+                "attempts",
+                "max_attempts",
+                "available_at",
+                "claimed_at",
+                "lease_until",
+                "last_error",
+                "created_at",
+                "done_at",
+            ]
+        );
+        assert_eq!(table_columns(&conn, "daemon_state"), ["key", "value"]);
+        for index in ["idx_events_ready", "idx_events_run"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [index],
+                    |r| r.get(0),
+                )
+                .expect("index lookup");
+            assert_eq!(n, 1, "index {index} must exist");
+        }
+        // Schema defaults: attempts 0, max_attempts 5.
+        conn.execute(
+            "INSERT INTO events (kind, payload_json, dedup_key, status, available_at, created_at) \
+             VALUES ('node.completed', '{}', 'd1', 'pending', 10, 10)",
+            [],
+        )
+        .expect("insert event with defaults");
+        let (attempts, max_attempts): (i64, i64) = conn
+            .query_row(
+                "SELECT attempts, max_attempts FROM events WHERE dedup_key='d1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("defaults row");
+        assert_eq!((attempts, max_attempts), (0, 5));
+        // dedup_key is UNIQUE at the schema level too.
+        assert!(conn
+            .execute(
+                "INSERT INTO events (kind, payload_json, dedup_key, status, available_at, created_at) \
+                 VALUES ('node.completed', '{}', 'd1', 'pending', 10, 10)",
+                [],
+            )
+            .is_err());
+    }
+
+    /// T01 slice 2: a database at the pre-0004 shape (migrations
+    /// 0001–0003 only, with live rows) migrates in place: rows
+    /// survive, `events`/`daemon_state` appear empty, and a rerun
+    /// is a no-op.
+    #[test]
+    fn pre_0004_db_migrates_in_place_with_data_intact() {
+        let mut conn = mem();
+        run_with_migrations(&mut conn, &MIGRATIONS[..3]).expect("migrate to pre-0004");
+        assert!(table_columns(&conn, "events").is_empty());
+        conn.execute(
+            "INSERT INTO threads (thread_id, root_thread_id) VALUES ('root','root')",
+            [],
+        )
+        .expect("insert pre-0004 thread");
+        conn.execute(
+            "INSERT INTO memory (root_thread_id, scope_thread_id, key, value, created_at) \
+             VALUES ('root','root','k','v',7)",
+            [],
+        )
+        .expect("insert pre-0004 memory");
+        run(&mut conn).expect("migrate pre-0004 db through 0004");
+        let thread: String = conn
+            .query_row(
+                "SELECT thread_id FROM threads WHERE thread_id='root'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("thread row intact");
+        assert_eq!(thread, "root");
+        let value: String = conn
+            .query_row("SELECT value FROM memory WHERE key='k'", [], |r| r.get(0))
+            .expect("memory row intact");
+        assert_eq!(value, "v");
+        assert!(!table_columns(&conn, "events").is_empty());
+        assert_eq!(table_columns(&conn, "daemon_state"), ["key", "value"]);
+        let events_n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .expect("events readable");
+        assert_eq!(events_n, 0);
+        let applied: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(applied, 4);
+        // Re-running open is idempotent.
+        run(&mut conn).expect("rerun migrations");
+        let applied2: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+            .expect("count after rerun");
+        assert_eq!(applied2, 4);
     }
 
     #[test]
