@@ -97,48 +97,59 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("--healthcheck") => return healthcheck(),
         Some("--backup") | Some("--restore") => {
-            let Some((flag, src, dst)) = parse_pair(&args) else {
-                eprintln!("usage: ember-ingress {} <src> <dst>", args[0]);
-                return ExitCode::from(2);
-            };
-            let Some(dst) = dst else {
-                eprintln!("usage: ember-ingress {flag} <src> <dst>");
-                return ExitCode::from(2);
-            };
-            // Reciprocal mode-separation guard (same as serve path):
-            // backup/restore operands must never touch security-mode
-            // state, as source or destination.
-            #[cfg(feature = "security")]
-            let sec_cfg = ember::security::SecurityConfig::resolve();
-            #[cfg(feature = "security")]
-            for operand in [src, dst] {
-                if let Err(e) = ember::security::assert_path_outside_security_roots(
-                    Path::new(operand),
-                    &sec_cfg,
-                ) {
-                    eprintln!("ember-ingress: {e} code={}", e.code());
-                    return ExitCode::from(1);
-                }
-            }
-            let result = if flag == "--backup" {
-                backup_db(Path::new(src), Path::new(dst))
-            } else {
-                restore_db(Path::new(src), Path::new(dst))
-            };
-            return match result {
-                Ok(info) => {
-                    println!("ok: {} ({} bytes)", info.path.display(), info.bytes);
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("{flag} failed: {e}");
-                    ExitCode::from(1)
-                }
-            };
+            return backup_restore_mode(&args).unwrap_or(ExitCode::from(2));
         }
         _ => {}
     }
+    serve_mode(&args)
+}
 
+/// `--backup <src> <dst>` / `--restore <src> <dst>` mode. Returns
+/// None only if the flag did not match (unreachable from `main`'s
+/// dispatch). Extracted verbatim from `main`.
+fn backup_restore_mode(args: &[String]) -> Option<ExitCode> {
+    let Some((flag, src, dst)) = parse_pair(args) else {
+        eprintln!("usage: ember-ingress {} <src> <dst>", args[0]);
+        return Some(ExitCode::from(2));
+    };
+    let Some(dst) = dst else {
+        eprintln!("usage: ember-ingress {flag} <src> <dst>");
+        return Some(ExitCode::from(2));
+    };
+    // Reciprocal mode-separation guard (same as serve path):
+    // backup/restore operands must never touch security-mode
+    // state, as source or destination.
+    #[cfg(feature = "security")]
+    let sec_cfg = ember::security::SecurityConfig::resolve();
+    #[cfg(feature = "security")]
+    for operand in [src, dst] {
+        if let Err(e) =
+            ember::security::assert_path_outside_security_roots(Path::new(operand), &sec_cfg)
+        {
+            eprintln!("ember-ingress: {e} code={}", e.code());
+            return Some(ExitCode::from(1));
+        }
+    }
+    let result = if flag == "--backup" {
+        backup_db(Path::new(src), Path::new(dst))
+    } else {
+        restore_db(Path::new(src), Path::new(dst))
+    };
+    Some(match result {
+        Ok(info) => {
+            println!("ok: {} ({} bytes)", info.path.display(), info.bytes);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{flag} failed: {e}");
+            ExitCode::from(1)
+        }
+    })
+}
+
+/// Serve mode (default): env config, ledger open, bind, serve.
+/// Extracted verbatim from `main`.
+fn serve_mode(args: &[String]) -> ExitCode {
     let config = match IngressConfig::from_env() {
         Ok(c) => c,
         Err(e) => {
@@ -175,17 +186,7 @@ fn main() -> ExitCode {
         }
     };
     // --addr / --db flags override env for local fixtures.
-    let mut addr =
-        std::env::var("EMBER_INGRESS_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--addr" {
-            if let Some(v) = args.get(i + 1) {
-                addr = v.clone();
-            }
-        }
-        i += 1;
-    }
+    let addr = addr_flag_override(args);
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
         Err(e) => {
@@ -206,4 +207,21 @@ fn main() -> ExitCode {
         Arc::new(AtomicBool::new(false)),
     );
     ExitCode::SUCCESS
+}
+
+/// `--addr <a>` flag scan over env default. Extracted verbatim
+/// from `main`.
+fn addr_flag_override(args: &[String]) -> String {
+    let mut addr =
+        std::env::var("EMBER_INGRESS_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--addr" {
+            if let Some(v) = args.get(i + 1) {
+                addr = v.clone();
+            }
+        }
+        i += 1;
+    }
+    addr
 }
