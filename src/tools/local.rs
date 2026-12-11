@@ -855,6 +855,74 @@ mod tests {
         );
     }
 
+    /// T00 Q10 branch coverage: error/edge paths of the sync tools.
+    #[test]
+    fn tool_edge_paths() {
+        let dir = tempfile::tempdir().expect("td");
+        let t = tools(dir.path());
+        // Missing/invalid args per tool.
+        assert!(t.do_read(&serde_json::json!({})).starts_with("Error:"));
+        assert!(t
+            .do_write(&serde_json::json!({"path": "x"}))
+            .starts_with("Error:"));
+        assert!(t
+            .do_edit(&serde_json::json!({"path": "x", "old_string": "a"}))
+            .starts_with("Error:"));
+        assert!(t.do_shell(&serde_json::json!({})).starts_with("Error:"));
+        // Read with max_lines truncation note.
+        let long = (0..5)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(t
+            .do_write(&serde_json::json!({"path": "many.txt", "content": long}))
+            .starts_with("Wrote"));
+        let r = t.do_read(&serde_json::json!({"path": "many.txt", "max_lines": 2}));
+        assert!(r.contains("more lines"), "{r}");
+        // Edit must occur exactly once (0 and 2 occurrences both refuse).
+        let e0 = t.do_edit(
+            &serde_json::json!({"path": "many.txt", "old_string": "absent", "new_string": "x"}),
+        );
+        assert!(e0.contains("exactly once"), "{e0}");
+        assert!(t
+            .do_write(&serde_json::json!({"path": "dup.txt", "content": "aa aa"}))
+            .starts_with("Wrote"));
+        let e2 = t.do_edit(
+            &serde_json::json!({"path": "dup.txt", "old_string": "aa", "new_string": "b"}),
+        );
+        assert!(e2.contains("exactly once"), "{e2}");
+        // Edit on a missing file errors by name.
+        let em = t.do_edit(
+            &serde_json::json!({"path": "nope.txt", "old_string": "a", "new_string": "b"}),
+        );
+        assert!(em.starts_with("Error:"), "{em}");
+        // List: missing path, existing file, empty dir, populated dir.
+        assert!(t
+            .do_list(&serde_json::json!({"path": "missing"}))
+            .starts_with("Error:"));
+        assert!(t
+            .do_list(&serde_json::json!({"path": "many.txt"}))
+            .contains("many.txt"));
+        std::fs::create_dir_all(dir.path().join("empty")).expect("empty dir");
+        assert_eq!(
+            t.do_list(&serde_json::json!({"path": "empty"})),
+            "(empty directory)"
+        );
+        let l = t.do_list(&serde_json::json!({}));
+        assert!(l.contains("many.txt"), "{l}");
+        // Search: no matches, .git skipped.
+        assert!(t
+            .do_search(&serde_json::json!({"query": "zzz-no-hit"}))
+            .starts_with("No matches"));
+        std::fs::create_dir_all(dir.path().join(".git")).expect("git dir");
+        std::fs::write(dir.path().join(".git/hidden.txt"), "needle-in-git").expect("git file");
+        let s = t.do_search(&serde_json::json!({"query": "needle-in-git"}));
+        assert!(s.starts_with("No matches"), ".git must be skipped: {s}");
+        // Shell: cwd escape refused before spawn.
+        let c = t.do_shell(&serde_json::json!({"command": "echo hi", "cwd": "../outside"}));
+        assert!(c.starts_with("Error:"), "{c}");
+    }
+
     #[test]
     fn shell_normal_command_returns_exit_code_0() {
         let dir = tempfile::tempdir().expect("td");
