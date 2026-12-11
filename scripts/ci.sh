@@ -105,8 +105,14 @@ run_native() {
       echo "SKIP: no 'security' cargo feature yet (lands with T00 Q11)"
     fi
     if command -v tmux >/dev/null 2>&1; then
-      ( cd "$CI_SRC" && ./scripts/p4-shots.sh )
-      echo "PASS: TUI screenshot suite (scripts/p4-shots.sh)"
+      ( cd "$CI_SRC" && ./scripts/p4-shots.sh --mode in-process )
+      echo "PASS: TUI screenshot suite (scripts/p4-shots.sh, in-process mode)"
+      # T01 slice 6: the same 24 shots through the daemon-client path
+      # (real daemon + attaching --fake TUI). A separate output dir
+      # keeps both modes' evidence; neither may overwrite goldens the
+      # other produced.
+      ( cd "$CI_SRC" && P4_SHOTS_DIR="$CI_SRC/shots/p4-daemon" ./scripts/p4-shots.sh --mode daemon )
+      echo "PASS: TUI screenshot suite (scripts/p4-shots.sh, daemon mode)"
     elif [ "${EMBER_ALLOW_SKIP_TUI:-}" = "1" ]; then
       echo "======================================================================" >&2
       echo "WARNING: EMBER_ALLOW_SKIP_TUI=1 — TUI SCREENSHOT SUITE SKIPPED" >&2
