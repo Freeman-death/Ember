@@ -20,6 +20,7 @@ use infinity_agent_core::system::local::ChannelSender;
 use infinity_agent_core::tools::{Tool, ToolContext};
 use infinity_agent_core::traits::InputSender;
 use rap_protocol::{ProviderCallId, ToolCallId};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -262,16 +263,7 @@ impl Tool<ChannelSender> for DelayedJobTool {
             .await?;
             return Ok(());
         }
-        let seconds = args
-            .get("seconds")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(2)
-            .clamp(0, 3600);
-        let label = args
-            .get("label")
-            .and_then(|v| v.as_str())
-            .unwrap_or("proof")
-            .to_string();
+        let (seconds, label) = job_args(&args);
         let summary = format!(
             "run_delayed_job {}",
             serde_json::to_string(&args).unwrap_or_default()
@@ -291,35 +283,8 @@ impl Tool<ChannelSender> for DelayedJobTool {
             return Ok(());
         }
 
-        let job = JobRecord {
-            thread_id: thread_id.clone(),
-            tool_call_id: tool_call_id.clone(),
-            provider_call_id: call_id.map(|c| c.into_inner()),
-            name: "run_delayed_job".into(),
-            args_json: serde_json::to_string(&args).unwrap_or_default(),
-            status: "dispatched".into(),
-            result_text: None,
-            error_text: None,
-            created_at: now_unix(),
-            updated_at: now_unix(),
-            delivered_at: None,
-            worker_pid: None,
-            executions: 0,
-            label,
-            seconds,
-        };
-        let newly_inserted = self.db.insert_job(&job)?;
-        if newly_inserted {
-            // Persist intent first (above), then hand off to the worker.
-            match spawn_job_worker(&self.db.path, &self.data_dir, &job) {
-                Ok(pid) => {
-                    let _ = self.db.set_job_pid(&thread_id, &tool_call_id, pid);
-                }
-                Err(e) => {
-                    let _ = self.db.fail_job(&thread_id, &tool_call_id, &e.to_string());
-                }
-            }
-        }
+        let job = build_job_record(&thread_id, &tool_call_id, call_id, &args, seconds, label);
+        insert_and_spawn_job(&self.db, &self.data_dir, &job)?;
         // Watch for completion and deliver the result as a fresh input.
         // spawn_local: the local runtime drives tools on a LocalSet.
         let db = self.db.clone();
@@ -330,4 +295,71 @@ impl Tool<ChannelSender> for DelayedJobTool {
         });
         Ok(())
     }
+}
+
+/// `(seconds, label)` from tool args with the historical defaults
+/// and clamps. Extracted verbatim from `execute`.
+fn job_args(args: &serde_json::Value) -> (i64, String) {
+    let seconds = args
+        .get("seconds")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(2)
+        .clamp(0, 3600);
+    let label = args
+        .get("label")
+        .and_then(|v| v.as_str())
+        .unwrap_or("proof")
+        .to_string();
+    (seconds, label)
+}
+
+/// The dispatched-state job row for this call. Extracted verbatim
+/// from `execute`.
+fn build_job_record(
+    thread_id: &str,
+    tool_call_id: &str,
+    call_id: Option<ProviderCallId>,
+    args: &serde_json::Value,
+    seconds: i64,
+    label: String,
+) -> JobRecord {
+    JobRecord {
+        thread_id: thread_id.to_string(),
+        tool_call_id: tool_call_id.to_string(),
+        provider_call_id: call_id.map(|c| c.into_inner()),
+        name: "run_delayed_job".into(),
+        args_json: serde_json::to_string(args).unwrap_or_default(),
+        status: "dispatched".into(),
+        result_text: None,
+        error_text: None,
+        created_at: now_unix(),
+        updated_at: now_unix(),
+        delivered_at: None,
+        worker_pid: None,
+        executions: 0,
+        label,
+        seconds,
+    }
+}
+
+/// Persist intent first; for a newly inserted job hand off to the
+/// worker and record/fail its pid. Extracted verbatim from
+/// `execute`.
+fn insert_and_spawn_job(
+    db: &Db,
+    data_dir: &Path,
+    job: &JobRecord,
+) -> Result<(), crate::store::SqliteStoreError> {
+    if db.insert_job(job)? {
+        // Persist intent first (above), then hand off to the worker.
+        match spawn_job_worker(&db.path, data_dir, job) {
+            Ok(pid) => {
+                let _ = db.set_job_pid(&job.thread_id, &job.tool_call_id, pid);
+            }
+            Err(e) => {
+                let _ = db.fail_job(&job.thread_id, &job.tool_call_id, &e.to_string());
+            }
+        }
+    }
+    Ok(())
 }

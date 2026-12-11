@@ -60,7 +60,7 @@ impl Tool<ChannelSender> for StopChildTool {
         context: &ToolContext<ChannelSender>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let caller = context.group_id.as_str().to_owned();
-        let Some(target) = args.get("thread_id").and_then(|v| v.as_str()) else {
+        let Some((target, report_to_parent)) = parse_stop_args(&args) else {
             send_tool_result(
                 context,
                 &id,
@@ -70,11 +70,6 @@ impl Tool<ChannelSender> for StopChildTool {
             .await?;
             return Ok(());
         };
-        let target = target.to_owned();
-        let report_to_parent = args
-            .get("report_to_parent")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_owned());
 
         // Only a parent can stop its own child.
         if self.db.thread_parent(&target).ok().flatten().as_deref() != Some(caller.as_str()) {
@@ -90,22 +85,7 @@ impl Tool<ChannelSender> for StopChildTool {
             return Ok(());
         }
 
-        // Interrupt the child: plain user text via its thread handle, so an
-        // in-flight completion winds down and flushes instead of being
-        // abandoned mid-stream. Failures to resolve the handle are
-        // ignored by the control task — the DB close below is what
-        // stops the child's loop. The handles live in a LocalSet
-        // control task (spawned by `Session::start`) because upstream
-        // `EmberSystem` is `!Send`; this tool only sends a
-        // `StopChildRequest` and awaits the reply. A closed channel
-        // or a `false` reply (no system installed) is the former
-        // "system is not installed" error, unchanged.
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<bool>();
-        let sent = self.stop_sender.send(StopChildRequest {
-            thread_id: target.clone(),
-            reply: reply_tx,
-        });
-        if sent.is_err() || !matches!(reply_rx.await, Ok(true)) {
+        if !interrupt_child(&self.stop_sender, &target).await {
             send_tool_result(
                 context,
                 &id,
@@ -147,13 +127,54 @@ impl Tool<ChannelSender> for StopChildTool {
         }
         let _ = self.db.record_stop(&target, "stopped from parent tool");
 
-        let mut text = format!(
-            "Stopped child thread {target}. Partial work may exist; in-flight tool side effects were not killed."
-        );
-        if let Some(report) = report_to_parent {
-            text.push_str(&format!(" Report: {report}"));
-        }
-        send_tool_result(context, &id, call_id, text).await?;
+        send_tool_result(
+            context,
+            &id,
+            call_id,
+            stopped_text(&target, report_to_parent.as_deref()),
+        )
+        .await?;
         Ok(())
     }
+}
+
+/// `(thread_id, report_to_parent)` from tool args; `None` when
+/// `thread_id` is missing/not a string. Extracted verbatim from
+/// `execute`.
+fn parse_stop_args(args: &serde_json::Value) -> Option<(String, Option<String>)> {
+    let target = args.get("thread_id").and_then(|v| v.as_str())?;
+    let report_to_parent = args
+        .get("report_to_parent")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_owned());
+    Some((target.to_owned(), report_to_parent))
+}
+
+/// Interrupt the child: plain user text via its thread handle, so an
+/// in-flight completion winds down and flushes instead of being
+/// abandoned mid-stream. Failures to resolve the handle are
+/// ignored by the control task — the DB close in `execute` is what
+/// stops the child's loop. The handles live in a LocalSet
+/// control task (spawned by `Session::start`) because upstream
+/// `EmberSystem` is `!Send`; this tool only sends a
+/// `StopChildRequest` and awaits the reply. A closed channel
+/// or a `false` reply (no system installed) returns `false`.
+async fn interrupt_child(stop_sender: &StopChildSender, target: &str) -> bool {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<bool>();
+    let sent = stop_sender.send(StopChildRequest {
+        thread_id: target.to_owned(),
+        reply: reply_tx,
+    });
+    sent.is_ok() && matches!(reply_rx.await, Ok(true))
+}
+
+/// Success text for a won stop. Extracted verbatim from `execute`.
+fn stopped_text(target: &str, report_to_parent: Option<&str>) -> String {
+    let mut text = format!(
+        "Stopped child thread {target}. Partial work may exist; in-flight tool side effects were not killed."
+    );
+    if let Some(report) = report_to_parent {
+        text.push_str(&format!(" Report: {report}"));
+    }
+    text
 }
