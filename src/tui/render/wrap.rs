@@ -1,0 +1,134 @@
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
+
+pub(super) fn width_of(s: &str) -> usize {
+    s.chars()
+        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum()
+}
+
+/// Hard-truncate / wrap helper for plain text (explicit `\n` splits).
+pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    for raw in text.split('\n') {
+        let mut line = String::new();
+        let mut line_w = 0usize;
+        for word in raw.split_inclusive(' ') {
+            let ww = width_of(word);
+            if line_w + ww > width && !line.is_empty() {
+                out.push(line.trim_end().to_string());
+                line = String::new();
+                line_w = 0;
+            }
+            if width_of(word) > width {
+                // hard-split long word
+                let mut cur = String::new();
+                let mut cur_w = 0usize;
+                for ch in word.chars() {
+                    let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if cur_w + cw > width && !cur.is_empty() {
+                        out.push(cur);
+                        cur = String::new();
+                        cur_w = 0;
+                    }
+                    cur.push(ch);
+                    cur_w += cw;
+                }
+                line = cur;
+                line_w = cur_w;
+            } else {
+                line.push_str(word);
+                line_w += ww;
+            }
+        }
+        out.push(line.trim_end().to_string());
+    }
+    out
+}
+
+/// Wrap styled spans to `width`, preserving per-word styles.
+pub(super) fn wrap_styled(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return vec![Line::raw("")];
+    }
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for line in lines {
+        // Tokenise into (word, style) keeping trailing spaces attached.
+        let mut tokens: Vec<(String, Style)> = Vec::new();
+        for span in line.spans {
+            let style = span.style;
+            let mut cur = String::new();
+            for ch in span.content.chars() {
+                if ch == ' ' {
+                    cur.push(ch);
+                    tokens.push((std::mem::take(&mut cur), style));
+                } else {
+                    cur.push(ch);
+                }
+            }
+            if !cur.is_empty() {
+                tokens.push((cur, style));
+            }
+        }
+        if tokens.is_empty() {
+            out.push(Line::raw(""));
+            continue;
+        }
+        let mut cur_spans: Vec<Span<'static>> = Vec::new();
+        let mut cur_w = 0usize;
+        let flush = |spans: &mut Vec<Span<'static>>, out: &mut Vec<Line<'static>>| {
+            // rtrim trailing spaces of the wrapped line
+            while let Some(last) = spans.last_mut() {
+                let trimmed = last.content.trim_end().to_string();
+                if trimmed.is_empty() {
+                    spans.pop();
+                } else {
+                    last.content = trimmed.into();
+                    break;
+                }
+            }
+            out.push(Line::from(std::mem::take(spans)));
+        };
+        for (word, style) in tokens {
+            let ww = width_of(&word);
+            if ww > width {
+                // hard-split
+                if cur_w > 0 {
+                    flush(&mut cur_spans, &mut out);
+                    cur_w = 0;
+                }
+                let mut cur = String::new();
+                let mut cur_w2 = 0usize;
+                for ch in word.chars() {
+                    let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if cur_w2 + cw > width && !cur.is_empty() {
+                        out.push(Line::from(Span::styled(std::mem::take(&mut cur), style)));
+                        cur_w2 = 0;
+                    }
+                    cur.push(ch);
+                    cur_w2 += cw;
+                }
+                if !cur.is_empty() {
+                    cur_spans.push(Span::styled(cur, style));
+                    cur_w = cur_w2;
+                }
+                continue;
+            }
+            if cur_w + ww > width && cur_w > 0 {
+                flush(&mut cur_spans, &mut out);
+                cur_w = 0;
+                if word.starts_with(' ') {
+                    continue; // leading space at wrap point drops
+                }
+            }
+            cur_w += ww;
+            cur_spans.push(Span::styled(word, style));
+        }
+        flush(&mut cur_spans, &mut out);
+    }
+    out
+}
