@@ -3,3 +3,4 @@
 
 pub mod accumulator;
 pub mod assembly;
+pub mod sse;

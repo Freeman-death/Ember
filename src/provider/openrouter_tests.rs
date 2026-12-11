@@ -1,5 +1,6 @@
 use super::*;
 use infinity_provider_protocol::message::{AssistantContent, ToolCall as TC, UserContent};
+use infinity_provider_protocol::{StreamChunk, Usage};
 
 #[test]
 fn catalog_filters_tool_capable() {

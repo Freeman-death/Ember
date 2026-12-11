@@ -3,18 +3,15 @@
 //! usage reporting). This is Ember's provider seam — a future provider
 //! implements the same trait and registers alongside this one.
 
-use super::stream::accumulator::ToolAccumulator;
-use super::stream::assembly::{classify_status, truncate};
-use super::{ProviderUsageExtra, UsageExtraSink};
+use super::stream::assembly::{classify_status, drive_sse_stream, truncate};
+use super::UsageExtraSink;
 
 pub use super::stream::accumulator::{parse_usage_chunk, ParsedUsage};
 use async_trait::async_trait;
 use infinity_provider_protocol::message::{AssistantContent, Message, UserContent};
 use infinity_provider_protocol::{
-    CompletionError, CompletionRequest, ErrorClass, FinalResponse, ModelEntry, ModelProvider,
-    ModelStream, StreamChunk, ToolCall, Usage,
+    CompletionError, CompletionRequest, ErrorClass, ModelEntry, ModelProvider, ModelStream,
 };
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -177,83 +174,87 @@ pub fn parse_catalog(value: &serde_json::Value) -> Vec<ModelEntry> {
 /// Convert one Infinity message into one or more OpenAI-style messages.
 fn message_to_openai(msg: &Message) -> Vec<serde_json::Value> {
     match msg {
-        Message::User { content } => {
-            let mut out = Vec::new();
-            let mut text_parts: Vec<String> = Vec::new();
-            for part in content {
-                match part {
-                    UserContent::Text(t) => text_parts.push(t.text.clone()),
-                    UserContent::ToolResult(tr) => {
-                        if !text_parts.is_empty() {
-                            out.push(serde_json::json!({
-                                "role": "user",
-                                "content": text_parts.join("\n"),
-                            }));
-                            text_parts.clear();
-                        }
-                        let text: Vec<String> = tr
-                            .content
-                            .iter()
-                            .map(|c| match c {
-                                infinity_provider_protocol::message::ToolResultContent::Text(t) => {
-                                    t.text.clone()
-                                }
-                                infinity_provider_protocol::message::ToolResultContent::Image(
-                                    _,
-                                ) => "[image tool result]".into(),
-                            })
-                            .collect();
-                        out.push(serde_json::json!({
-                            "role": "tool",
-                            "tool_call_id": tr.id,
-                            "content": text.join("\n"),
-                        }));
-                    }
-                    UserContent::Image(_) => text_parts.push("[image omitted by Ember v1]".into()),
+        Message::User { content } => user_message_to_openai(content),
+        Message::Assistant { content } => assistant_message_to_openai(content),
+    }
+}
+
+fn user_message_to_openai(content: &[UserContent]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let mut text_parts: Vec<String> = Vec::new();
+    for part in content {
+        match part {
+            UserContent::Text(t) => text_parts.push(t.text.clone()),
+            UserContent::ToolResult(tr) => {
+                if !text_parts.is_empty() {
+                    out.push(serde_json::json!({
+                        "role": "user",
+                        "content": text_parts.join("\n"),
+                    }));
+                    text_parts.clear();
                 }
-            }
-            if !text_parts.is_empty() {
+                let text: Vec<String> = tr
+                    .content
+                    .iter()
+                    .map(|c| match c {
+                        infinity_provider_protocol::message::ToolResultContent::Text(t) => {
+                            t.text.clone()
+                        }
+                        infinity_provider_protocol::message::ToolResultContent::Image(_) => {
+                            "[image tool result]".into()
+                        }
+                    })
+                    .collect();
                 out.push(serde_json::json!({
-                    "role": "user",
-                    "content": text_parts.join("\n"),
+                    "role": "tool",
+                    "tool_call_id": tr.id,
+                    "content": text.join("\n"),
                 }));
             }
-            if out.is_empty() {
-                out.push(serde_json::json!({"role": "user", "content": ""}));
-            }
-            out
-        }
-        Message::Assistant { content } => {
-            let mut text = String::new();
-            let mut tool_calls = Vec::new();
-            for part in content {
-                match part {
-                    AssistantContent::Text(t) => text.push_str(&t.text),
-                    AssistantContent::ToolCall(tc) => {
-                        tool_calls.push(serde_json::json!({
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": serde_json::to_string(&tc.function.arguments).unwrap_or_else(|_| "{}".into()),
-                            },
-                        }));
-                    }
-                    AssistantContent::Reasoning(_) => {
-                        // Reasoning blocks are not replayed to OpenRouter in v1.
-                    }
-                }
-            }
-            let mut value = serde_json::json!({
-                "role": "assistant",
-                "content": if text.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(text) },
-            });
-            if !tool_calls.is_empty() {
-                value["tool_calls"] = serde_json::Value::Array(tool_calls);
-            }
-            vec![value]
+            UserContent::Image(_) => text_parts.push("[image omitted by Ember v1]".into()),
         }
     }
+    if !text_parts.is_empty() {
+        out.push(serde_json::json!({
+            "role": "user",
+            "content": text_parts.join("\n"),
+        }));
+    }
+    if out.is_empty() {
+        out.push(serde_json::json!({"role": "user", "content": ""}));
+    }
+    out
+}
+
+fn assistant_message_to_openai(content: &[AssistantContent]) -> Vec<serde_json::Value> {
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    for part in content {
+        match part {
+            AssistantContent::Text(t) => text.push_str(&t.text),
+            AssistantContent::ToolCall(tc) => {
+                tool_calls.push(serde_json::json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": serde_json::to_string(&tc.function.arguments).unwrap_or_else(|_| "{}".into()),
+                    },
+                }));
+            }
+            AssistantContent::Reasoning(_) => {
+                // Reasoning blocks are not replayed to OpenRouter in v1.
+            }
+        }
+    }
+    let mut value = serde_json::json!({
+        "role": "assistant",
+        "content": if text.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(text) },
+    });
+    if !tool_calls.is_empty() {
+        value["tool_calls"] = serde_json::Value::Array(tool_calls);
+    }
+    vec![value]
 }
 
 pub fn request_to_openai_body(model_id: &str, request: &CompletionRequest) -> serde_json::Value {
@@ -302,6 +303,28 @@ pub fn request_to_openai_body(model_id: &str, request: &CompletionRequest) -> se
     body
 }
 
+async fn send_chat_completion(
+    client: &reqwest::Client,
+    base_url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &serde_json::Value,
+) -> Result<reqwest::Response, CompletionError> {
+    client
+        .post(format!("{base_url}/chat/completions"))
+        .headers(headers)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| {
+            let class = if e.is_timeout() || e.is_connect() {
+                ErrorClass::Transient
+            } else {
+                ErrorClass::Fatal
+            };
+            CompletionError::provider(class, format!("OpenRouter request failed: {e}"))
+        })
+}
+
 #[async_trait]
 impl ModelProvider for OpenRouterProvider {
     async fn list_models(
@@ -329,21 +352,10 @@ impl ModelProvider for OpenRouterProvider {
         let base_url = self.base_url.clone();
         let body = request_to_openai_body(&model_id, &request);
         let stream = async_stream::stream! {
-            let resp_result = client
-                .post(format!("{base_url}/chat/completions"))
-                .headers(headers)
-                .json(&body)
-                .send()
-                .await;
-            let mut resp = match resp_result {
+            let resp = match send_chat_completion(&client, &base_url, headers, &body).await {
                 Ok(r) => r,
                 Err(e) => {
-                    let class = if e.is_timeout() || e.is_connect() {
-                        ErrorClass::Transient
-                    } else {
-                        ErrorClass::Fatal
-                    };
-                    yield Err(CompletionError::provider(class, format!("OpenRouter request failed: {e}")));
+                    yield Err(e);
                     return;
                 }
             };
@@ -353,112 +365,10 @@ impl ModelProvider for OpenRouterProvider {
                 yield Err(classify_status(status, &text));
                 return;
             }
-            let mut tools: BTreeMap<usize, ToolAccumulator> = BTreeMap::new();
-            let mut usage: Option<Usage> = None;
-            let mut parsed_usage: Option<ParsedUsage> = None;
-            let mut buffer = String::new();
-            loop {
-                let chunk = match resp.chunk().await {
-                    Ok(Some(c)) => c,
-                    Ok(None) => break,
-                    Err(e) => {
-                        yield Err(CompletionError::provider(ErrorClass::Transient, format!("OpenRouter stream read failed: {e}")));
-                        return;
-                    }
-                };
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(idx) = buffer.find('\n') {
-                    let line: String = buffer.drain(..=idx).collect::<String>().trim().to_string();
-                    if line.is_empty() || line.starts_with(':') {
-                        continue;
-                    }
-                    let Some(data) = line.strip_prefix("data:") else { continue };
-                    let data = data.trim();
-                    if data == "[DONE]" {
-                        continue;
-                    }
-                    let value: serde_json::Value = match serde_json::from_str(data) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                    if let Some(p) = parse_usage_chunk(&value) {
-                        // Upstream Usage is non-optional u64s, so missing
-                        // fields default to 0 HERE — but the authoritative
-                        // Option-fidelity record is `parsed_usage`, pushed
-                        // to the sink below. CountingProvider prefers the
-                        // sink entry, so unreported fields persist as NULL,
-                        // never as these placeholder zeros.
-                        usage = Some(Usage {
-                            input_tokens: p.input_tokens.unwrap_or(0),
-                            output_tokens: p.output_tokens.unwrap_or(0),
-                            total_tokens: p.total_tokens.unwrap_or(0),
-                            cached_input_tokens: p.cache_read_tokens.unwrap_or(0),
-                        });
-                        parsed_usage = Some(p);
-                    }
-                    let Some(choices) = value.get("choices").and_then(|c| c.as_array()) else { continue };
-                    for choice in choices {
-                        let Some(delta) = choice.get("delta") else { continue };
-                        if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
-                            if !text.is_empty() {
-                                yield Ok(StreamChunk::Text(text.to_string()));
-                            }
-                        }
-                        if let Some(reasoning) = delta
-                            .get("reasoning")
-                            .and_then(|r| r.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            yield Ok(StreamChunk::ReasoningDelta { id: None, text: reasoning.to_string() });
-                        }
-                        if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
-                            for call in calls {
-                                let idx = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                let acc = tools.entry(idx).or_default();
-                                if let Some(id) = call.get("id").and_then(|v| v.as_str()) {
-                                    if !id.is_empty() { acc.id = id.to_string(); }
-                                }
-                                if let Some(func) = call.get("function") {
-                                    if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
-                                        if !name.is_empty() { acc.name = name.to_string(); }
-                                    }
-                                    if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
-                                        acc.arguments.push_str(args);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            let mut inner = drive_sse_stream(resp, usage_sink, model_id);
+            while let Some(item) = futures_util::StreamExt::next(&mut inner).await {
+                yield item;
             }
-            for (_idx, acc) in tools.into_iter() {
-                if acc.name.is_empty() { continue; }
-                let arguments: serde_json::Value = if acc.arguments.trim().is_empty() {
-                    serde_json::json!({})
-                } else {
-                    serde_json::from_str(&acc.arguments).unwrap_or(serde_json::json!({}))
-                };
-                yield Ok(StreamChunk::ToolCall(ToolCall::new(
-                    if acc.id.is_empty() { format!("call_{}", uuid::Uuid::new_v4().simple()) } else { acc.id },
-                    acc.name,
-                    arguments,
-                )));
-            }
-            if let Some(p) = &parsed_usage {
-                usage_sink.push(
-                    &model_id,
-                    ProviderUsageExtra {
-                        input_tokens: p.input_tokens,
-                        output_tokens: p.output_tokens,
-                        total_tokens: p.total_tokens,
-                        cache_read_tokens: p.cache_read_tokens,
-                        cache_write_tokens: p.cache_write_tokens,
-                        reasoning_tokens: p.reasoning_tokens,
-                        cost: p.cost,
-                    },
-                );
-            }
-            yield Ok(StreamChunk::Final(FinalResponse { usage }));
         };
         Ok(Box::pin(stream))
     }
