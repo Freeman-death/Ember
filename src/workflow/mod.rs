@@ -29,6 +29,7 @@ use crate::store::{
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 pub mod manifest;
 use manifest::copy_tree;
@@ -258,6 +259,19 @@ fn handle_failure(
     Ok(())
 }
 
+/// Wall-clock limit for one workflow test command. Configurable via
+/// `EMBER_WORKFLOW_TEST_TIMEOUT_SECS` (positive integer seconds);
+/// defaults to 1800s. Invalid/zero values fall back to the default so a
+/// typo cannot disable the guard (T00b A4).
+fn test_command_timeout() -> Duration {
+    let secs = std::env::var("EMBER_WORKFLOW_TEST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(1800);
+    Duration::from_secs(secs)
+}
+
 /// Run the exact test command, capture its log, and record evidence bound
 /// to the current artifact revision.
 pub fn run_test_evidence(
@@ -282,16 +296,34 @@ pub fn run_test_evidence(
         )));
     }
     let revision = current_revision(&run)?;
+    let timeout = test_command_timeout();
     let mut test_cmd = Command::new("sh");
     test_cmd.arg("-c").arg(command).current_dir(work_dir);
     // T00 Q6: workflow test commands get the same allowlisted env
     // (PATH/HOME/LC_* plus EMBER_SHELL_ENV_ALLOW) as the shell tool.
     crate::sys::env::apply_allowlisted_env(&mut test_cmd);
-    let output = test_cmd.output()?;
-    let exit_code = output.status.code().unwrap_or(-1);
-    let mut log_bytes = output.stdout.clone();
-    log_bytes.extend_from_slice(b"\n--- stderr ---\n");
-    log_bytes.extend_from_slice(&output.stderr);
+    // T00b A4: a hanging test must not block the workflow forever. The
+    // command runs in its own process group; on timeout the whole group
+    // is terminated and failed evidence is recorded with exit code -1.
+    let (exit_code, log_bytes) = match crate::sys::process::output_with_timeout(test_cmd, timeout)?
+    {
+        Some(output) => {
+            let exit_code = output.status.code().unwrap_or(-1);
+            let mut bytes = output.stdout;
+            bytes.extend_from_slice(b"\n--- stderr ---\n");
+            bytes.extend_from_slice(&output.stderr);
+            (exit_code, bytes)
+        }
+        None => {
+            let secs = timeout.as_secs();
+            let mut bytes = format!("timed out after {secs}s\n").into_bytes();
+            bytes.extend_from_slice(b"\n--- stderr ---\n");
+            bytes.extend_from_slice(
+                format!("timed out after {secs}s (process group was terminated)").as_bytes(),
+            );
+            (-1, bytes)
+        }
+    };
     let log_dir = log_root.join(run_id);
     std::fs::create_dir_all(&log_dir)?;
     let existing = db.list_workflow_evidence(run_id)?.len();

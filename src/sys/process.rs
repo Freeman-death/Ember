@@ -183,7 +183,7 @@ pub fn output_with_timeout(
     let pid_shared = Arc::new(Mutex::new(None::<i32>));
     let pid_for_thread = Arc::clone(&pid_shared);
     let handle = std::thread::spawn(move || {
-        let mut child = match cmd.spawn() {
+        let child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
                 let _ = tx.send(Err(e));
