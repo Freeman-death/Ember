@@ -591,3 +591,332 @@ fn record_usage_partial_fields_stay_null() {
     assert_eq!(row.3, None, "unreported reasoning must persist as NULL");
     assert_eq!(row.4, None);
 }
+
+// ---- T01 slice 2: durable event queue store ----
+
+fn new_test_event(dedup_key: &str, now: i64) -> NewEvent {
+    NewEvent::new(Some("run-1".into()), "node.completed", "{}", dedup_key, now)
+}
+
+fn event_count(db: &Db) -> i64 {
+    let conn = db.conn.lock().expect("lock");
+    conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .expect("count events")
+}
+
+fn enqueue_inserted(db: &Db, ev: &NewEvent) -> i64 {
+    let result = db.enqueue_event(ev).expect("enqueue");
+    assert!(
+        matches!(result, EnqueueResult::Inserted(_)),
+        "expected Inserted for {}",
+        ev.dedup_key
+    );
+    match result {
+        EnqueueResult::Inserted(id) => id,
+        // Unreachable: the assert above fails the test first.
+        EnqueueResult::Duplicate => 0,
+    }
+}
+
+#[test]
+fn event_enqueue_dedups_by_key_including_after_claim() {
+    let (_dir, db) = open_test_db();
+    let ev = new_test_event("dup-1", 100);
+    let id = enqueue_inserted(&db, &ev);
+    assert_eq!(
+        db.enqueue_event(&ev).expect("dup"),
+        EnqueueResult::Duplicate
+    );
+    assert_eq!(event_count(&db), 1);
+    // Defaults on the stored row.
+    let row = db.get_event(id).expect("get").expect("row");
+    assert_eq!(row.status, EVENT_STATUS_PENDING);
+    assert_eq!(row.attempts, 0);
+    assert_eq!(row.max_attempts, DEFAULT_EVENT_MAX_ATTEMPTS);
+    assert_eq!(row.available_at, 100);
+    assert_eq!(row.created_at, 100);
+    assert_eq!(row.run_id.as_deref(), Some("run-1"));
+    // Even after the event is claimed, the same dedup_key is a duplicate.
+    let claimed = db.claim_batch(10, 100, 300).expect("claim");
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(
+        db.enqueue_event(&ev).expect("dup after claim"),
+        EnqueueResult::Duplicate
+    );
+    assert_eq!(event_count(&db), 1);
+    // Explicit available_at/max_attempts overrides land on the row.
+    let mut later = new_test_event("dup-2", 100);
+    later.available_at = Some(123);
+    later.max_attempts = Some(2);
+    let id2 = enqueue_inserted(&db, &later);
+    let row2 = db.get_event(id2).expect("get2").expect("row2");
+    assert_eq!(row2.available_at, 123);
+    assert_eq!(row2.max_attempts, 2);
+}
+
+#[test]
+fn event_claim_only_due_pending_respects_limit_and_stamps_lease() {
+    let (_dir, db) = open_test_db();
+    let a = new_test_event("a", 100);
+    let id_a = enqueue_inserted(&db, &a);
+    let mut b = new_test_event("b", 100);
+    b.available_at = Some(90);
+    let id_b = enqueue_inserted(&db, &b);
+    let mut c = new_test_event("c", 100);
+    c.available_at = Some(200);
+    let id_c = enqueue_inserted(&db, &c);
+    let d = new_test_event("d", 100);
+    let id_d = enqueue_inserted(&db, &d);
+    // LIMIT 2 at now=150: due rows ordered by (available_at, id): b(90), a(100).
+    let claimed = db.claim_batch(2, 150, 300).expect("claim");
+    let ids: Vec<i64> = claimed.iter().map(|e| e.id).collect();
+    assert_eq!(ids, [id_b, id_a]);
+    for ev in &claimed {
+        assert_eq!(ev.status, EVENT_STATUS_CLAIMED);
+        assert_eq!(ev.claimed_at, Some(150));
+        assert_eq!(ev.lease_until, Some(450));
+        assert_eq!(ev.attempts, 0, "claim does not count an attempt");
+    }
+    // Second claim takes only the remaining due row, never re-returns claimed/future.
+    let claimed2 = db.claim_batch(10, 150, 300).expect("claim2");
+    let ids2: Vec<i64> = claimed2.iter().map(|e| e.id).collect();
+    assert_eq!(ids2, [id_d]);
+    assert!(db.claim_batch(0, 150, 300).expect("claim0").is_empty());
+    assert!(db
+        .claim_batch(10, 199, 300)
+        .expect("claim future")
+        .is_empty());
+    // The future row becomes claimable exactly at its available_at.
+    let claimed3 = db.claim_batch(10, 200, 300).expect("claim at due");
+    assert_eq!(claimed3.len(), 1);
+    assert_eq!(claimed3[0].id, id_c);
+}
+
+#[test]
+fn event_concurrent_claims_never_return_same_event() {
+    let (_dir, db) = open_test_db();
+    for i in 0..20 {
+        enqueue_inserted(&db, &new_test_event(&format!("conc-{i}"), 100));
+    }
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let db = db.clone();
+        handles.push(std::thread::spawn(move || {
+            db.claim_batch(10, 100, 300)
+                .expect("concurrent claim")
+                .into_iter()
+                .map(|e| e.id)
+                .collect::<Vec<i64>>()
+        }));
+    }
+    let mut all: Vec<i64> = handles
+        .into_iter()
+        .flat_map(|h| h.join().expect("claim thread"))
+        .collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        (1..=20).collect::<Vec<i64>>(),
+        "claims must be disjoint and complete"
+    );
+    assert!(db
+        .claim_batch(10, 100, 300)
+        .expect("third claim")
+        .is_empty());
+}
+
+#[test]
+fn event_lease_expiry_reclaimed_exactly_once_and_reclaimable() {
+    let (_dir, db) = open_test_db();
+    let id1 = enqueue_inserted(&db, &new_test_event("lease-1", 100));
+    let claimed = db.claim_batch(10, 100, 10).expect("claim1"); // lease_until 110
+    assert_eq!(claimed[0].id, id1);
+    let id2 = enqueue_inserted(&db, &new_test_event("lease-2", 105));
+    let claimed2 = db.claim_batch(10, 105, 100).expect("claim2"); // lease_until 205
+    assert_eq!(claimed2[0].id, id2);
+    // Unexpired leases are untouched.
+    assert_eq!(db.reclaim_expired_leases(109).expect("reclaim early"), 0);
+    assert_eq!(
+        db.get_event(id1).expect("get1").expect("row1").status,
+        EVENT_STATUS_CLAIMED
+    );
+    // At lease_until the first lease has expired: reclaimed exactly once.
+    assert_eq!(
+        db.reclaim_expired_leases(110).expect("reclaim at expiry"),
+        1
+    );
+    let row1 = db.get_event(id1).expect("get1").expect("row1");
+    assert_eq!(row1.status, EVENT_STATUS_PENDING);
+    assert_eq!(row1.claimed_at, None);
+    assert_eq!(row1.lease_until, None);
+    assert_eq!(row1.attempts, 0, "expiry is not a handler failure");
+    assert_eq!(db.reclaim_expired_leases(110).expect("reclaim again"), 0);
+    let row2 = db.get_event(id2).expect("get2").expect("row2");
+    assert_eq!(
+        row2.status, EVENT_STATUS_CLAIMED,
+        "unexpired lease untouched"
+    );
+    assert_eq!(row2.lease_until, Some(205));
+    // Reclaimed row is claimable again; the still-leased row is not returned.
+    let again = db.claim_batch(10, 110, 30).expect("reclaim claim");
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].id, id1);
+    // The re-claimed row's new lease expires at 140, the second at 205.
+    assert_eq!(
+        db.reclaim_expired_leases(139).expect("reclaim before 140"),
+        0
+    );
+    assert_eq!(db.reclaim_expired_leases(140).expect("reclaim at 140"), 1);
+    assert_eq!(
+        db.reclaim_expired_leases(204).expect("reclaim before 205"),
+        0
+    );
+    assert_eq!(db.reclaim_expired_leases(205).expect("reclaim at 205"), 1);
+    assert_eq!(
+        db.reclaim_expired_leases(205)
+            .expect("reclaim at 205 again"),
+        0
+    );
+}
+
+#[test]
+fn event_retry_records_outcome_and_dead_letters_at_max_attempts() {
+    let (_dir, db) = open_test_db();
+    let mut ev = new_test_event("retry-1", 100);
+    ev.max_attempts = Some(2);
+    let id = enqueue_inserted(&db, &ev);
+    // Transitions out of pending are no-ops until the event is claimed.
+    assert!(!db.retry_event(id, "early", 500).expect("retry pending"));
+    assert!(!db.complete_event(id, 500).expect("complete pending"));
+    assert!(!db.fail_event(id, "early").expect("fail pending"));
+    let row = db.get_event(id).expect("get").expect("row");
+    assert_eq!(row.status, EVENT_STATUS_PENDING);
+    assert_eq!(row.attempts, 0);
+
+    db.claim_batch(10, 100, 300).expect("claim");
+    assert!(db.retry_event(id, "boom-1", 500).expect("retry1"));
+    let row = db.get_event(id).expect("get").expect("row");
+    assert_eq!(row.status, EVENT_STATUS_PENDING);
+    assert_eq!(row.attempts, 1);
+    assert_eq!(row.last_error.as_deref(), Some("boom-1"));
+    assert_eq!(row.available_at, 500);
+    assert_eq!(row.claimed_at, None);
+    assert_eq!(row.lease_until, None);
+    assert!(db
+        .claim_batch(10, 499, 300)
+        .expect("claim early")
+        .is_empty());
+    let reclaimed = db.claim_batch(10, 500, 300).expect("claim at retry time");
+    assert_eq!(reclaimed.len(), 1);
+
+    assert!(db.retry_event(id, "boom-2", 999).expect("retry2"));
+    let row = db.get_event(id).expect("get").expect("row");
+    assert_eq!(row.status, EVENT_STATUS_DEAD);
+    assert_eq!(row.attempts, 2);
+    assert_eq!(row.last_error.as_deref(), Some("boom-2"));
+    assert_eq!(
+        row.available_at, 500,
+        "dead transition leaves available_at unchanged"
+    );
+    // Dead is terminal: never claimed, no further transitions.
+    assert!(db
+        .claim_batch(10, 10_000, 300)
+        .expect("claim dead")
+        .is_empty());
+    assert!(!db.retry_event(id, "again", 10_000).expect("retry dead"));
+    assert!(!db.complete_event(id, 10_000).expect("complete dead"));
+    assert!(!db.fail_event(id, "again").expect("fail dead"));
+}
+
+#[test]
+fn event_complete_and_fail_transitions_are_claimed_only() {
+    let (_dir, db) = open_test_db();
+    let done_id = enqueue_inserted(&db, &new_test_event("done-1", 100));
+    let fail_id = enqueue_inserted(&db, &new_test_event("fail-1", 100));
+    let claimed = db.claim_batch(10, 100, 300).expect("claim");
+    assert_eq!(claimed.len(), 2);
+
+    assert!(db.complete_event(done_id, 777).expect("complete"));
+    let row = db.get_event(done_id).expect("get done").expect("row");
+    assert_eq!(row.status, EVENT_STATUS_DONE);
+    assert_eq!(row.done_at, Some(777));
+    assert_eq!(row.claimed_at, None);
+    assert_eq!(row.lease_until, None);
+    assert!(!db.complete_event(done_id, 778).expect("complete again"));
+
+    assert!(db.fail_event(fail_id, "permanent").expect("fail"));
+    let row = db.get_event(fail_id).expect("get fail").expect("row");
+    assert_eq!(row.status, EVENT_STATUS_FAILED);
+    assert_eq!(row.attempts, 1);
+    assert_eq!(row.last_error.as_deref(), Some("permanent"));
+    assert_eq!(row.done_at, None);
+    assert!(!db.fail_event(fail_id, "again").expect("fail again"));
+    assert!(!db
+        .retry_event(fail_id, "again", 1000)
+        .expect("retry failed"));
+
+    assert!(db
+        .claim_batch(10, 10_000, 300)
+        .expect("claim terminal")
+        .is_empty());
+    assert_eq!(db.get_event(9999).expect("get unknown"), None);
+}
+
+#[test]
+fn event_backoff_and_setting_helpers() {
+    assert_eq!(event_retry_backoff_secs(-3), 5);
+    assert_eq!(event_retry_backoff_secs(0), 5);
+    assert_eq!(event_retry_backoff_secs(1), 10);
+    assert_eq!(event_retry_backoff_secs(2), 20);
+    assert_eq!(event_retry_backoff_secs(3), 40);
+    assert_eq!(event_retry_backoff_secs(4), 80);
+    assert_eq!(event_retry_backoff_secs(5), 160);
+    assert_eq!(event_retry_backoff_secs(6), 320);
+    assert_eq!(event_retry_backoff_secs(7), 600);
+    assert_eq!(event_retry_backoff_secs(100), 600);
+    assert_eq!(event_retry_available_at(1_000, 1), 1_010);
+    assert_eq!(event_retry_available_at(1_000, 7), 1_600);
+
+    assert_eq!(event_lease_secs_setting(None), 300);
+    assert_eq!(event_lease_secs_setting(Some("42")), 42);
+    assert_eq!(event_lease_secs_setting(Some(" 7 ")), 7);
+    assert_eq!(event_lease_secs_setting(Some("0")), 300);
+    assert_eq!(event_lease_secs_setting(Some("-1")), 300);
+    assert_eq!(event_lease_secs_setting(Some("abc")), 300);
+    assert_eq!(event_lease_secs_setting(Some("")), 300);
+
+    assert_eq!(event_max_attempts_setting(None), 5);
+    assert_eq!(event_max_attempts_setting(Some("2")), 2);
+    assert_eq!(event_max_attempts_setting(Some("0")), 5);
+    assert_eq!(event_max_attempts_setting(Some("-3")), 5);
+    assert_eq!(event_max_attempts_setting(Some("nope")), 5);
+}
+
+#[test]
+fn daemon_state_roundtrip_upserts() {
+    let (_dir, db) = open_test_db();
+    assert_eq!(db.get_daemon_state("global_paused").expect("get"), None);
+    db.set_daemon_state("global_paused", "1").expect("set");
+    assert_eq!(
+        db.get_daemon_state("global_paused")
+            .expect("get")
+            .as_deref(),
+        Some("1")
+    );
+    db.set_daemon_state("global_paused", "0")
+        .expect("overwrite");
+    assert_eq!(
+        db.get_daemon_state("global_paused")
+            .expect("get")
+            .as_deref(),
+        Some("0")
+    );
+    db.set_daemon_state("instance_pid", "4242")
+        .expect("set pid");
+    assert_eq!(
+        db.get_daemon_state("instance_pid")
+            .expect("get pid")
+            .as_deref(),
+        Some("4242")
+    );
+}
