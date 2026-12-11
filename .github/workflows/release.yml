@@ -1,0 +1,411 @@
+# Ember release pipeline (GitHub Actions).
+#
+# Automates the release runbook for Freeman-death/Ember: on every merge or
+# commit to `main` it runs the quality gate, cross-builds the two platform
+# artifacts with the exact asset contract, and attaches them to the run as
+# evidence. A GitHub Release is only ever created through an explicit,
+# environment-gated `workflow_dispatch` run — never automatically — so this
+# workflow can never race the VPS watcher (`scripts/release/*`, Path A in
+# docs/RELEASES.md) against the same tag. Exactly one publisher path owns a
+# tag at a time (see docs/RELEASES.md "Key invariants").
+#
+# Asset contract (must not change — src/update.rs and scripts/install.sh
+# depend on it), mirrored from scripts/release/build.sh:
+#   ember-<version>-linux-x86_64.tar.gz   + .sha256 (one line, bare filename)
+#   ember-<version>-macos-arm64.tar.gz    + .sha256 (one line, bare filename)
+#   install.sh
+#
+# Prerequisites for the run:
+#   * macOS arm64 artifact is built on the macos-14 (Apple Silicon) runner
+#     natively — Docker cannot emit macOS binaries and the VPS uses osxcross;
+#     a native runner produces a first-class arm64 Mach-O instead.
+#   * Toolchain pinned to EMBER_RUST_TOOLCHAIN (1.100.1), builds are --locked.
+#   * Publishing creates the release as a DRAFT, uploads without --clobber,
+#     re-downloads every asset and verifies its checksum, and only then flips
+#     the draft to published (fail-closed, matching publish.sh).
+
+name: Release
+
+on:
+  # Merge or commit on main: gate + build only (publish is manual).
+  push:
+    branches: [main]
+  # Explicit, environment-gated release. Enabling `publish` creates/refreshes
+  # the GitHub Release; the `release` environment's required reviewers are the
+  # owner-confirmation STOP gate from the runbook.
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "preview -> prerelease (excluded from latest); stable -> latest"
+        type: choice
+        options: [preview, stable]
+        default: preview
+      publish:
+        description: "Create/refresh the GitHub Release (needs 'release' env approval)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Never cancel an in-flight release; releases are serialised per ref.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  EMBER_RUST_TOOLCHAIN: "1.100.1"
+  EMBER_MACOS_FLOOR: "11.0"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Resolve the release identity (channel + version + tag) once.
+  # ---------------------------------------------------------------------------
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      channel: ${{ steps.v.outputs.channel }}
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      short_sha: ${{ steps.v.outputs.short_sha }}
+      cargo_version: ${{ steps.v.outputs.cargo_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve channel, version and tag
+        id: v
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            CHANNEL='${{ inputs.channel }}'
+          else
+            # A plain push/merge on main is always a preview build.
+            CHANNEL="preview"
+          fi
+          CARGO_V="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          [ -n "$CARGO_V" ] || { echo "could not read [package] version from Cargo.toml" >&2; exit 1; }
+          SHORT="${GITHUB_SHA::7}"
+          if [ "$CHANNEL" = "preview" ]; then
+            VERSION="${CARGO_V}-preview.${SHORT}"
+          else
+            VERSION="${CARGO_V}"
+          fi
+          echo "event=${GITHUB_SHA} channel=${CHANNEL} cargo=${CARGO_V} version=${VERSION}"
+          {
+            echo "channel=${CHANNEL}"
+            echo "version=${VERSION}"
+            echo "tag=v${VERSION}"
+            echo "short_sha=${SHORT}"
+            echo "cargo_version=${CARGO_V}"
+          } >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Quality gate: fmt + clippy (-D warnings) + full test suite (the ci.sh
+  # default tier). The existing linux-ci.yml runs fmt + test; this adds the
+  # clippy -D warnings gate that the local release gate enforces.
+  # ---------------------------------------------------------------------------
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.EMBER_RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.EMBER_RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test suite
+        run: cargo test --locked
+
+  # ---------------------------------------------------------------------------
+  # Linux x86_64 artifact.
+  # ---------------------------------------------------------------------------
+  build-linux:
+    needs: [version, gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CHANNEL: ${{ needs.version.outputs.channel }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.EMBER_RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.EMBER_RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Inject version (preview adds a SHA-suffixed prerelease)
+        run: |
+          set -euo pipefail
+          . .github/scripts/inject-version.sh
+          inject_version Cargo.toml Cargo.lock "${VERSION}"
+
+      - name: Build (locked, release)
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Verify version is embedded in the binary
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-gnu/release/ember"
+          OUT="$("$BIN" --version 2>/dev/null || true)"
+          echo "binary --version: ${OUT}"
+          case "$OUT" in *"${VERSION}"*) ;; *) echo "binary --version '${OUT}' lacks ${VERSION}" >&2; exit 1 ;; esac
+
+      - name: Package + checksum
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          cp target/x86_64-unknown-linux-gnu/release/ember "$STAGE/ember"
+          cp README.md "$STAGE/README.md"
+          chmod +x "$STAGE/ember"
+          TARBALL="ember-${VERSION}-linux-x86_64.tar.gz"
+          tar -czf "$TARBALL" -C "$STAGE" ember README.md
+          sha256sum "$TARBALL" > "${TARBALL}.sha256"
+          cat "${TARBALL}.sha256"
+          ls -l "$TARBALL" "${TARBALL}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            ember-*-linux-x86_64.tar.gz
+            ember-*-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # macOS arm64 artifact — built natively on the Apple Silicon runner.
+  # ---------------------------------------------------------------------------
+  build-macos:
+    needs: [version, gate]
+    runs-on: macos-14
+    timeout-minutes: 60
+    env:
+      CHANNEL: ${{ needs.version.outputs.channel }}
+      VERSION: ${{ needs.version.outputs.version }}
+      # Literal (not the env context, which is unavailable at job-level env);
+      # keep in sync with the workflow-level EMBER_MACOS_FLOOR.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.EMBER_RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.EMBER_RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Inject version (preview adds a SHA-suffixed prerelease)
+        run: |
+          set -euo pipefail
+          . .github/scripts/inject-version.sh
+          inject_version Cargo.toml Cargo.lock "${VERSION}"
+
+      - name: Build (locked, release)
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Verify Mach-O (arm64, minos == floor) and embedded version
+        run: |
+          set -euo pipefail
+          BIN="target/aarch64-apple-darwin/release/ember"
+          [ -f "$BIN" ] || { echo "no macOS binary at $BIN" >&2; exit 1; }
+          # Architecture must be arm64.
+          case "$(file "$BIN")" in *arm64*) ;; *) echo "not arm64: $(file "$BIN")" >&2; exit 1 ;; esac
+          # The build-version load command must carry the pinned deployment floor.
+          INFO="$(otool -l "$BIN")"
+          MINOS="$(printf '%s\n' "$INFO" | sed -n 's/^[[:space:]]*minos[[:space:]]*\([0-9.]*\).*/\1/p' | head -n1)"
+          [ -n "$MINOS" ] || MINOS="$(printf '%s\n' "$INFO" | sed -n 's/^[[:space:]]*version[[:space:]]*\([0-9.]*\).*/\1/p' | head -n1)"
+          echo "macOS Mach-O minos=${MINOS}"
+          [ "$MINOS" = "${EMBER_MACOS_FLOOR}" ] || { echo "minos ${MINOS} != floor ${EMBER_MACOS_FLOOR}" >&2; exit 1; }
+          # The version is a compile-time string literal; assert it is embedded.
+          grep -aqF -- "${VERSION}" "$BIN" || { echo "version ${VERSION} not embedded" >&2; exit 1; }
+
+      - name: Package + checksum
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          cp target/aarch64-apple-darwin/release/ember "$STAGE/ember"
+          cp README.md "$STAGE/README.md"
+          chmod +x "$STAGE/ember"
+          TARBALL="ember-${VERSION}-macos-arm64.tar.gz"
+          tar -czf "$TARBALL" -C "$STAGE" ember README.md
+          shasum -a 256 "$TARBALL" > "${TARBALL}.sha256"
+          cat "${TARBALL}.sha256"
+          ls -l "$TARBALL" "${TARBALL}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: |
+            ember-*-macos-arm64.tar.gz
+            ember-*-macos-arm64.tar.gz.sha256
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Assemble the full, verified asset set + build manifest.
+  # ---------------------------------------------------------------------------
+  assemble:
+    needs: [version, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SHORT_SHA: ${{ needs.version.outputs.short_sha }}
+      CHANNEL: ${{ needs.version.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify downloaded checksums + add install.sh + manifest
+        run: |
+          set -euo pipefail
+          cd dist
+          for plat in linux-x86_64 macos-arm64; do
+            TARBALL="ember-${VERSION}-${plat}.tar.gz"
+            [ -f "$TARBALL" ] || { echo "missing $TARBALL" >&2; exit 1; }
+            [ -f "${TARBALL}.sha256" ] || { echo "missing ${TARBALL}.sha256" >&2; exit 1; }
+            sha256sum -c "${TARBALL}.sha256"
+          done
+          cp ../scripts/install.sh install.sh
+          LINUX_SHA="$(cut -d' ' -f1 ember-${VERSION}-linux-x86_64.tar.gz.sha256)"
+          MACOS_SHA="$(cut -d' ' -f1 ember-${VERSION}-macos-arm64.tar.gz.sha256)"
+          SHA256SUM_L="$(sha256sum ember-${VERSION}-linux-x86_64.tar.gz.sha256 | cut -d' ' -f1)"
+          SHA256SUM_M="$(sha256sum ember-${VERSION}-macos-arm64.tar.gz.sha256 | cut -d' ' -f1)"
+          INSTALL_SHA="$(sha256sum install.sh | cut -d' ' -f1)"
+          cat > build-manifest.json <<EOF
+          {
+            "sha": "${GITHUB_SHA}",
+            "tag": "v${VERSION}",
+            "version": "${VERSION}",
+            "channel": "${CHANNEL}",
+            "rustc_version": "${EMBER_RUST_TOOLCHAIN}",
+            "macos_floor": "${EMBER_MACOS_FLOOR}",
+            "assets": [
+              {"name": "ember-${VERSION}-linux-x86_64.tar.gz", "sha256": "${LINUX_SHA}"},
+              {"name": "ember-${VERSION}-linux-x86_64.tar.gz.sha256", "sha256": "${SHA256SUM_L}"},
+              {"name": "ember-${VERSION}-macos-arm64.tar.gz", "sha256": "${MACOS_SHA}"},
+              {"name": "ember-${VERSION}-macos-arm64.tar.gz.sha256", "sha256": "${SHA256SUM_M}"},
+              {"name": "install.sh", "sha256": "${INSTALL_SHA}"}
+            ]
+          }
+          EOF
+          echo "=== build-manifest.json ==="; cat build-manifest.json
+          echo "=== checksums ==="; cat ember-${VERSION}-*.sha256
+          {
+            echo "### Ember ${CHANNEL} build — v${VERSION}"
+            echo ""
+            echo "| asset | sha256 |"
+            echo "| --- | --- |"
+            echo "| ember-${VERSION}-linux-x86_64.tar.gz | ${LINUX_SHA} |"
+            echo "| ember-${VERSION}-macos-arm64.tar.gz | ${MACOS_SHA} |"
+            echo "| install.sh | ${INSTALL_SHA} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Publish — DRAFT first, verify, then flip. Manual dispatch + env approval
+  # only, so it can never race the VPS watcher on the same tag.
+  # ---------------------------------------------------------------------------
+  publish:
+    needs: [version, assemble]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      CHANNEL: ${{ needs.version.outputs.channel }}
+      CARGO_VERSION: ${{ needs.version.outputs.cargo_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Stable eligibility (committed version must exceed the latest stable)
+        if: ${{ inputs.channel == 'stable' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          LATEST="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || true)"
+          echo "latest published stable: ${LATEST:-<none>}"
+          # Numeric-core compare: cargo_version must be strictly greater.
+          LATEST_V="${LATEST#v}"; LATEST_V="${LATEST_V%%-*}"
+          CUR="${CARGO_VERSION%%-*}"
+          gt() { [ "$(printf '%s\n%s\n' "$CUR" "$1" | sort -V | tail -n1)" = "$CUR" ] && [ "$CUR" != "$1" ]; }
+          if [ -n "$LATEST_V" ] && ! gt "$LATEST_V"; then
+            echo "stable HOLD: committed ${CARGO_VERSION} is not strictly greater than latest stable ${LATEST_V}" >&2
+            exit 1
+          fi
+
+      - name: Create/resume DRAFT, upload, verify, flip
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ASSETS=(
+            "ember-${VERSION}-linux-x86_64.tar.gz"
+            "ember-${VERSION}-linux-x86_64.tar.gz.sha256"
+            "ember-${VERSION}-macos-arm64.tar.gz"
+            "ember-${VERSION}-macos-arm64.tar.gz.sha256"
+            "install.sh"
+          )
+          for a in "${ASSETS[@]}"; do [ -f "$a" ] || { echo "missing asset $a" >&2; exit 1; }; done
+
+          EXISTING="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft 2>/dev/null || true)"
+          if [ -n "$EXISTING" ]; then
+            echo "$EXISTING" | grep -q '"isDraft":true' || { echo "release $TAG already PUBLISHED; refusing to clobber (publish a newer version)" >&2; exit 1; }
+            echo "Resuming existing DRAFT $TAG"
+          else
+            echo "Creating DRAFT $TAG"
+            ARGS=(--draft --verify-tag --title "Ember ${TAG}")
+            [ "$CHANNEL" = "preview" ] && ARGS+=(--prerelease)
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${ARGS[@]}"
+          fi
+
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${ASSETS[@]}"
+
+          VD="$(mktemp -d)"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'ember-*.tar.gz' --pattern 'ember-*.sha256' --pattern 'install.sh' --dir "$VD"
+          for plat in linux-x86_64 macos-arm64; do
+            ( cd "$VD" && sha256sum -c "ember-${VERSION}-${plat}.tar.gz.sha256" )
+          done
+
+          FLIP=(--draft=false)
+          [ "$CHANNEL" = "preview" ] && FLIP+=(--prerelease)
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" "${FLIP[@]}"
+
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,assets,url
