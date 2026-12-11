@@ -35,28 +35,134 @@ pub mod manifest;
 use manifest::copy_tree;
 pub use manifest::{compute_manifest, revision_hash, sha256_hex, ManifestEntry};
 
-#[derive(Debug)]
-pub struct WorkflowError(pub String);
+/// Typed workflow errors (T00b B4; formerly a String wrapper).
+///
+/// `Display` is the text shown at the CLI and tool-result boundaries,
+/// so it carries only structured context — run/stage/action ids,
+/// revision hashes, and paths *relative* to the artifact root (or a
+/// sanitized source basename). Underlying io/serde errors are reduced
+/// to a static operation + kind label at conversion time; their raw
+/// messages (which can embed absolute paths) are never displayed.
+/// Store errors delegate to `SqliteStoreError`'s already-sanitized
+/// `Display`.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum WorkflowError {
+    #[error("workflow: unknown workflow kind '{kind}' (expected app|service)")]
+    UnknownKind { kind: String },
+    #[error("workflow: unknown workflow run: {run_id}")]
+    UnknownRun { run_id: String },
+    #[error(
+        "workflow: run {run_id} is escalated to the operator (rework cap reached); approve/promote/preview are blocked"
+    )]
+    Escalated { run_id: String },
+    #[error("workflow: evidence refused: run {run_id} is in terminal state '{status}'")]
+    Terminal { run_id: String, status: String },
+    #[error("workflow: run {run_id} has no artifact snapshot yet")]
+    NoArtifactSnapshot { run_id: String },
+    #[error("workflow: snapshot store corruption for revision {revision}")]
+    SnapshotCorruption { revision: String },
+    #[error(
+        "workflow: test evidence refused in stage '{stage}' (run status '{status}'): test evidence is only accepted in the test stage or rework build stage"
+    )]
+    TestStageRefused { stage: String, status: String },
+    #[error("workflow: review verdict must be pass|fail, got '{verdict}'")]
+    InvalidVerdict { verdict: String },
+    #[error(
+        "workflow: independent review required: reviewer '{reviewer}' must differ from builder '{creator}'"
+    )]
+    ReviewerNotIndependent { reviewer: String, creator: String },
+    #[error(
+        "workflow: review pass refused: latest test evidence for current revision {revision} is {status} (evidence {evidence_id}); a passing test is required before review pass"
+    )]
+    ReviewPassTestNotPass {
+        revision: String,
+        status: String,
+        evidence_id: i64,
+    },
+    #[error(
+        "workflow: review pass refused: no test evidence recorded for current revision {revision}; a passing test is required before review pass"
+    )]
+    ReviewPassNoTestEvidence { revision: String },
+    #[error(
+        "workflow: blocked: latest {kind} evidence for revision {revision} is {status} (evidence {evidence_id})"
+    )]
+    GateLatestNotPass {
+        kind: String,
+        revision: String,
+        status: String,
+        evidence_id: i64,
+    },
+    #[error("workflow: blocked: no {kind} evidence recorded for revision {revision}")]
+    GateNoEvidence { kind: String, revision: String },
+    #[error("workflow: unknown approval action '{action}'")]
+    UnknownApprovalAction { action: String },
+    #[error("workflow: approver identity is required")]
+    ApproverRequired,
+    #[error(
+        "workflow: stale approval: artifact revision changed (current {current}, expected {expected}); prior approval is invalidated"
+    )]
+    StaleApproval { current: String, expected: String },
+    #[error("workflow: blocked: no {action} approval for current revision {revision}")]
+    MissingApproval { action: String, revision: String },
+    #[error(
+        "workflow: separate authorization required: no '{action}' approval for current revision {revision}"
+    )]
+    MissingExternalApproval { action: String, revision: String },
+    #[error("workflow: {what} hash mismatch: expected {expected}, got {got}")]
+    HashMismatch {
+        what: String,
+        expected: String,
+        got: String,
+    },
+    #[error("workflow: no staging deployment for run {run_id}")]
+    NoStagingDeployment { run_id: String },
+    #[error("workflow: private preview is only for service briefs")]
+    PreviewServiceOnly,
+    #[error("workflow: external action must be send|publish|dns, got '{action}'")]
+    InvalidExternalAction { action: String },
+    #[error("workflow: artifact source is not a directory: {source_name}")]
+    SourceNotDirectory { source_name: String },
+    #[error("workflow: artifact source tree is empty: {source_name}")]
+    EmptySourceTree { source_name: String },
+    #[error("workflow: artifact tree contains a symlink: {path}")]
+    Symlink { path: PathBuf },
+    #[error("workflow: artifact tree contains a non-regular file: {path}")]
+    NonRegularFile { path: PathBuf },
+    #[error("workflow: path escapes artifact root: {path}")]
+    PathEscapesRoot { path: PathBuf },
+    #[error("workflow: unsafe path component in artifact: {path}")]
+    UnsafePathComponent { path: PathBuf },
+    #[error("workflow: {0}")]
+    Store(#[from] SqliteStoreError),
+    #[error("workflow: {operation} failed ({kind})")]
+    Io {
+        operation: &'static str,
+        kind: &'static str,
+    },
+    #[error("workflow: data serialization failed ({kind})")]
+    Serialization { kind: &'static str },
+}
 
-impl std::fmt::Display for WorkflowError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "workflow: {}", self.0)
+/// Convert an io error at a known call site into a sanitized
+/// `Io` variant (static operation + kind; no path-bearing message).
+pub(crate) fn io_with(operation: &'static str, e: &std::io::Error) -> WorkflowError {
+    WorkflowError::Io {
+        operation,
+        kind: crate::store::errors::io_kind(e),
     }
 }
-impl std::error::Error for WorkflowError {}
 
-fn werr(msg: impl Into<String>) -> WorkflowError {
-    WorkflowError(msg.into())
-}
-
-impl From<SqliteStoreError> for WorkflowError {
-    fn from(e: SqliteStoreError) -> Self {
-        WorkflowError(e.0)
-    }
-}
 impl From<std::io::Error> for WorkflowError {
     fn from(e: std::io::Error) -> Self {
-        WorkflowError(e.to_string())
+        io_with("filesystem operation", &e)
+    }
+}
+
+impl From<serde_json::Error> for WorkflowError {
+    fn from(e: serde_json::Error) -> Self {
+        WorkflowError::Serialization {
+            kind: crate::store::errors::serde_kind(&e),
+        }
     }
 }
 
@@ -83,9 +189,9 @@ pub fn stage_template(kind: &str) -> Result<Vec<&'static str>, WorkflowError> {
             "approve",
             "private_preview",
         ]),
-        other => Err(werr(format!(
-            "unknown workflow kind '{other}' (expected app|service)"
-        ))),
+        other => Err(WorkflowError::UnknownKind {
+            kind: other.to_string(),
+        }),
     }
 }
 
@@ -128,16 +234,16 @@ pub fn create_run(
 
 pub fn get_run(db: &Db, run_id: &str) -> Result<WorkflowRunRecord, WorkflowError> {
     db.get_workflow_run(run_id)?
-        .ok_or_else(|| werr(format!("unknown workflow run: {run_id}")))
+        .ok_or_else(|| WorkflowError::UnknownRun {
+            run_id: run_id.to_string(),
+        })
 }
 
 fn ensure_not_escalated(run: &WorkflowRunRecord) -> Result<(), WorkflowError> {
     if run.status == "escalated" {
-        return Err(werr(format!(
-            "run {} is escalated to the operator (rework cap reached); \
-             approve/promote/preview are blocked",
-            run.run_id
-        )));
+        return Err(WorkflowError::Escalated {
+            run_id: run.run_id.clone(),
+        });
     }
     Ok(())
 }
@@ -146,10 +252,10 @@ fn ensure_not_escalated(run: &WorkflowRunRecord) -> Result<(), WorkflowError> {
 /// the recorded artifact, evidence, and outcome are final.
 fn ensure_not_terminal(run: &WorkflowRunRecord) -> Result<(), WorkflowError> {
     if run.status == "deployed" || run.status == "previewed" {
-        return Err(werr(format!(
-            "evidence refused: run {} is in terminal state '{}'",
-            run.run_id, run.status
-        )));
+        return Err(WorkflowError::Terminal {
+            run_id: run.run_id.clone(),
+            status: run.status.clone(),
+        });
     }
     Ok(())
 }
@@ -170,14 +276,12 @@ pub fn snapshot_artifact(
     if snapshot_dir.exists() {
         let existing = compute_manifest(&snapshot_dir)?;
         if revision_hash(&existing) != revision {
-            return Err(werr(format!(
-                "snapshot store corruption for revision {revision}"
-            )));
+            return Err(WorkflowError::SnapshotCorruption { revision });
         }
     } else {
         copy_tree(source_dir, &snapshot_dir)?;
     }
-    let manifest_json = serde_json::to_string(&entries).map_err(|e| werr(e.to_string()))?;
+    let manifest_json = serde_json::to_string(&entries)?;
     db.update_workflow_run_artifact(
         run_id,
         &revision,
@@ -206,7 +310,9 @@ pub fn snapshot_artifact(
 fn current_revision(run: &WorkflowRunRecord) -> Result<String, WorkflowError> {
     run.artifact_revision
         .clone()
-        .ok_or_else(|| werr(format!("run {} has no artifact snapshot yet", run.run_id)))
+        .ok_or_else(|| WorkflowError::NoArtifactSnapshot {
+            run_id: run.run_id.clone(),
+        })
 }
 
 fn handle_failure(
@@ -290,10 +396,10 @@ pub fn run_test_evidence(
     // In review/approve/deploy stages the test outcome for the current
     // revision is already decided; a late test row would rewrite history.
     if run.current_stage != "test" && run.current_stage != "build" {
-        return Err(werr(format!(
-            "test evidence refused in stage '{}' (run status '{}'): test evidence is only accepted in the test stage or rework build stage",
-            run.current_stage, run.status
-        )));
+        return Err(WorkflowError::TestStageRefused {
+            stage: run.current_stage,
+            status: run.status,
+        });
     }
     let revision = current_revision(&run)?;
     let timeout = test_command_timeout();
@@ -325,10 +431,10 @@ pub fn run_test_evidence(
         }
     };
     let log_dir = log_root.join(run_id);
-    std::fs::create_dir_all(&log_dir)?;
+    std::fs::create_dir_all(&log_dir).map_err(|e| io_with("create evidence log directory", &e))?;
     let existing = db.list_workflow_evidence(run_id)?.len();
     let log_path = log_dir.join(format!("test-{}.log", existing + 1));
-    std::fs::write(&log_path, &log_bytes)?;
+    std::fs::write(&log_path, &log_bytes).map_err(|e| io_with("write evidence log", &e))?;
     let status = if exit_code == 0 { "pass" } else { "fail" };
     let ev = WorkflowEvidenceRecord {
         id: 0,
@@ -380,15 +486,15 @@ pub fn record_review_evidence(
     ensure_not_escalated(&run)?;
     ensure_not_terminal(&run)?;
     if verdict != "pass" && verdict != "fail" {
-        return Err(werr(format!(
-            "review verdict must be pass|fail, got '{verdict}'"
-        )));
+        return Err(WorkflowError::InvalidVerdict {
+            verdict: verdict.to_string(),
+        });
     }
     if reviewer.trim().is_empty() || reviewer == run.created_by {
-        return Err(werr(format!(
-            "independent review required: reviewer '{reviewer}' must differ from builder '{}'",
-            run.created_by
-        )));
+        return Err(WorkflowError::ReviewerNotIndependent {
+            reviewer: reviewer.to_string(),
+            creator: run.created_by,
+        });
     }
     let revision = current_revision(&run)?;
     // Stage order: a review *pass* transition requires passing test
@@ -401,15 +507,14 @@ pub fn record_review_evidence(
         match latest_evidence(&evidence, "test", &revision) {
             Some(ev) if ev.status == "pass" => {}
             Some(ev) => {
-                return Err(werr(format!(
-                    "review pass refused: latest test evidence for current revision {revision} is {} (evidence {}); a passing test is required before review pass",
-                    ev.status, ev.id
-                )))
+                return Err(WorkflowError::ReviewPassTestNotPass {
+                    revision,
+                    status: ev.status.clone(),
+                    evidence_id: ev.id,
+                });
             }
             None => {
-                return Err(werr(format!(
-                    "review pass refused: no test evidence recorded for current revision {revision}; a passing test is required before review pass"
-                )))
+                return Err(WorkflowError::ReviewPassNoTestEvidence { revision });
             }
         }
     }
@@ -468,15 +573,18 @@ pub fn gates_pass(db: &Db, run: &WorkflowRunRecord) -> Result<(), WorkflowError>
         match latest_evidence(&evidence, kind, &revision) {
             Some(ev) if ev.status == "pass" => {}
             Some(ev) => {
-                return Err(werr(format!(
-                    "blocked: latest {kind} evidence for revision {revision} is {} (evidence {})",
-                    ev.status, ev.id
-                )))
+                return Err(WorkflowError::GateLatestNotPass {
+                    kind: kind.to_string(),
+                    revision: revision.clone(),
+                    status: ev.status.clone(),
+                    evidence_id: ev.id,
+                });
             }
             None => {
-                return Err(werr(format!(
-                    "blocked: no {kind} evidence recorded for revision {revision}"
-                )))
+                return Err(WorkflowError::GateNoEvidence {
+                    kind: kind.to_string(),
+                    revision,
+                });
             }
         }
     }
@@ -502,18 +610,21 @@ pub fn approve(
     expected_revision: &str,
 ) -> Result<i64, WorkflowError> {
     if !APPROVE_ACTIONS.contains(&action) {
-        return Err(werr(format!("unknown approval action '{action}'")));
+        return Err(WorkflowError::UnknownApprovalAction {
+            action: action.to_string(),
+        });
     }
     if approver.trim().is_empty() {
-        return Err(werr("approver identity is required"));
+        return Err(WorkflowError::ApproverRequired);
     }
     let run = get_run(db, run_id)?;
     ensure_not_escalated(&run)?;
     let revision = current_revision(&run)?;
     if expected_revision != revision {
-        return Err(werr(format!(
-            "stale approval: artifact revision changed (current {revision}, expected {expected_revision}); prior approval is invalidated"
-        )));
+        return Err(WorkflowError::StaleApproval {
+            current: revision,
+            expected: expected_revision.to_string(),
+        });
     }
     gates_pass(db, &run)?;
     let id = db.insert_workflow_approval(run_id, action, &revision, approver)?;
@@ -539,10 +650,12 @@ pub fn approval_for(
 }
 
 fn snapshot_dir_of(run: &WorkflowRunRecord) -> Result<PathBuf, WorkflowError> {
-    let snapshot = run
-        .artifact_snapshot
-        .clone()
-        .ok_or_else(|| werr("run has no artifact snapshot"))?;
+    let snapshot =
+        run.artifact_snapshot
+            .clone()
+            .ok_or_else(|| WorkflowError::NoArtifactSnapshot {
+                run_id: run.run_id.clone(),
+            })?;
     Ok(PathBuf::from(snapshot))
 }
 
@@ -550,9 +663,11 @@ fn verify_tree_hash(dir: &Path, expected: &str, what: &str) -> Result<(), Workfl
     let entries = compute_manifest(dir)?;
     let got = revision_hash(&entries);
     if got != expected {
-        return Err(werr(format!(
-            "{what} hash mismatch: expected {expected}, got {got}"
-        )));
+        return Err(WorkflowError::HashMismatch {
+            what: what.to_string(),
+            expected: expected.to_string(),
+            got,
+        });
     }
     Ok(())
 }
@@ -569,15 +684,16 @@ pub fn promote_to_staging(
     let revision = current_revision(&run)?;
     gates_pass(db, &run)?;
     if approval_for(db, run_id, "staging_deploy", &revision)?.is_none() {
-        return Err(werr(format!(
-            "blocked: no staging_deploy approval for current revision {revision}"
-        )));
+        return Err(WorkflowError::MissingApproval {
+            action: "staging_deploy".to_string(),
+            revision,
+        });
     }
     let snapshot = snapshot_dir_of(&run)?;
     verify_tree_hash(&snapshot, &revision, "artifact snapshot")?;
     let dest = staging_root.join(run_id);
     if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
+        std::fs::remove_dir_all(&dest).map_err(|e| io_with("clear staging destination", &e))?;
     }
     copy_tree(&snapshot, &dest)?;
     let verified = match verify_tree_hash(&dest, &revision, "staging") {
@@ -623,7 +739,9 @@ pub fn verify_staging(db: &Db, run_id: &str, staging_root: &Path) -> Result<Stri
         .iter()
         .filter(|d| d.status == "deployed")
         .max_by_key(|d| d.id)
-        .ok_or_else(|| werr(format!("no staging deployment for run {run_id}")))?;
+        .ok_or_else(|| WorkflowError::NoStagingDeployment {
+            run_id: run_id.to_string(),
+        })?;
     let dest = staging_root.join(run_id);
     verify_tree_hash(&dest, &latest.revision_hash, "staging")?;
     Ok(latest.revision_hash.clone())
@@ -639,14 +757,15 @@ pub fn create_private_preview(
     let run = get_run(db, run_id)?;
     ensure_not_escalated(&run)?;
     if run.kind != "service" {
-        return Err(werr("private preview is only for service briefs"));
+        return Err(WorkflowError::PreviewServiceOnly);
     }
     let revision = current_revision(&run)?;
     gates_pass(db, &run)?;
     if approval_for(db, run_id, "private_preview", &revision)?.is_none() {
-        return Err(werr(format!(
-            "blocked: no private_preview approval for current revision {revision}"
-        )));
+        return Err(WorkflowError::MissingApproval {
+            action: "private_preview".to_string(),
+            revision,
+        });
     }
     let snapshot = snapshot_dir_of(&run)?;
     verify_tree_hash(&snapshot, &revision, "artifact snapshot")?;
@@ -654,7 +773,8 @@ pub fn create_private_preview(
     if dest.exists() {
         verify_tree_hash(&dest, &revision, "private preview")?;
     } else {
-        std::fs::create_dir_all(preview_root)?;
+        std::fs::create_dir_all(preview_root)
+            .map_err(|e| io_with("create preview directory", &e))?;
         copy_tree(&snapshot, &dest)?;
         verify_tree_hash(&dest, &revision, "private preview")?;
         // Manifest sidecar lives next to (not inside) the preview tree so
@@ -666,8 +786,9 @@ pub fn create_private_preview(
         });
         std::fs::write(
             preview_root.join(format!("{run_id}.json")),
-            serde_json::to_string_pretty(&manifest).map_err(|e| werr(e.to_string()))?,
-        )?;
+            serde_json::to_string_pretty(&manifest)?,
+        )
+        .map_err(|e| io_with("write preview manifest", &e))?;
     }
     db.set_workflow_stage_status(run_id, "private_preview", "done")?;
     db.set_workflow_run_status(run_id, "previewed", "private_preview")?;
@@ -683,9 +804,9 @@ pub fn authorize_external_action(
     action: &str,
 ) -> Result<ExternalActionRecord, WorkflowError> {
     if !["send", "publish", "dns"].contains(&action) {
-        return Err(werr(format!(
-            "external action must be send|publish|dns, got '{action}'"
-        )));
+        return Err(WorkflowError::InvalidExternalAction {
+            action: action.to_string(),
+        });
     }
     let run = get_run(db, run_id)?;
     ensure_not_escalated(&run)?;
@@ -695,9 +816,10 @@ pub fn authorize_external_action(
     // revision) must block the external action until gates pass again.
     gates_pass(db, &run)?;
     let approval = approval_for(db, run_id, action, &revision)?.ok_or_else(|| {
-        werr(format!(
-            "separate authorization required: no '{action}' approval for current revision {revision}"
-        ))
+        WorkflowError::MissingExternalApproval {
+            action: action.to_string(),
+            revision: revision.clone(),
+        }
     })?;
     let id = db.insert_external_action(run_id, action, &revision, approval.id)?;
     Ok(ExternalActionRecord {

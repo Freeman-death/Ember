@@ -15,6 +15,7 @@
 
 use crate::approver::{Approver, Decision};
 use crate::store::Db;
+use crate::tools::errors::WorkspacePathError;
 use async_trait::async_trait;
 use infinity_agent_core::system::local::ChannelSender;
 use infinity_agent_core::tools::{Tool, ToolContext};
@@ -67,9 +68,8 @@ impl Workspace {
     /// All file-tool access goes through this handle — never through
     /// resolved absolute paths — so `cap-std` revalidates confinement
     /// at open time.
-    pub fn root_dir(&self) -> Result<cap_std::fs::Dir, String> {
-        let open_err =
-            |e: std::io::Error| format!("cannot open workspace root {}: {e}", self.root.display());
+    pub fn root_dir(&self) -> Result<cap_std::fs::Dir, WorkspacePathError> {
+        let open_err = |e: std::io::Error| WorkspacePathError::root_open(&e);
         if self.dir_for_root.as_ref() == Some(&self.root) {
             if let Some(dir) = &self.dir {
                 return dir.try_clone().map_err(open_err);
@@ -87,13 +87,13 @@ impl Workspace {
     /// and then only relative to the [`Workspace::root_dir`] handle,
     /// which revalidates confinement when opening. The resolved absolute
     /// path is never opened through ambient authority.
-    fn confine(&self, path: &str) -> Result<(PathBuf, PathBuf), String> {
+    fn confine(&self, path: &str) -> Result<(PathBuf, PathBuf), WorkspacePathError> {
         let resolved = self.resolve_inside(path)?;
         self.run_after_resolve_hook();
         let root_canon = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         let rel = resolved
             .strip_prefix(&root_canon)
-            .map_err(|_| format!("path '{path}' escapes workspace {}", self.root.display()))?;
+            .map_err(|_| WorkspacePathError::escapes_workspace(path))?;
         let rel = if rel.as_os_str().is_empty() {
             PathBuf::from(".")
         } else {
@@ -106,7 +106,7 @@ impl Workspace {
     /// workspace root). Pair with [`Workspace::root_dir`]; never join
     /// the result onto `root` and open it via `std::fs` — that would
     /// reintroduce the check-then-open race this exists to close.
-    pub fn confined_relative_path(&self, path: &str) -> Result<PathBuf, String> {
+    pub fn confined_relative_path(&self, path: &str) -> Result<PathBuf, WorkspacePathError> {
         Ok(self.confine(path)?.1)
     }
 
@@ -147,7 +147,7 @@ impl Workspace {
     /// Since T00b B3 this is a display/approval-text helper only: its
     /// result must not be opened via ambient paths. I/O uses
     /// [`Workspace::confine`] + [`Workspace::root_dir`] instead.
-    pub fn resolve_inside(&self, path: &str) -> Result<PathBuf, String> {
+    pub fn resolve_inside(&self, path: &str) -> Result<PathBuf, WorkspacePathError> {
         let raw = Path::new(path);
         let joined = if raw.is_absolute() {
             raw.to_path_buf()
@@ -177,13 +177,10 @@ impl Workspace {
                         Ok(md) if md.file_type().is_symlink() => {
                             links_followed += 1;
                             if links_followed > 40 {
-                                return Err(format!(
-                                    "path '{path}' has too many symlinks (possible loop)"
-                                ));
+                                return Err(WorkspacePathError::too_many_symlinks(path));
                             }
-                            let target = std::fs::read_link(&next).map_err(|e| {
-                                format!("path '{path}': cannot resolve symlink: {e}")
-                            })?;
+                            let target = std::fs::read_link(&next)
+                                .map_err(|e| WorkspacePathError::resolve_symlink(path, &e))?;
                             for p in path_parts(&target).into_iter().rev() {
                                 queue.push_front(p);
                             }
@@ -202,10 +199,7 @@ impl Workspace {
         if cur == root_canon || cur.starts_with(&root_canon) {
             Ok(cur)
         } else {
-            Err(format!(
-                "path '{path}' escapes workspace {}",
-                self.root.display()
-            ))
+            Err(WorkspacePathError::escapes_workspace(path))
         }
     }
 }

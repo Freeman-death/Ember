@@ -1,6 +1,5 @@
 //! Workflow tables (moved verbatim from store.rs, T00 Q5).
 
-use super::errors::err;
 use super::{
     now_unix, Db, ExternalActionRecord, SqliteStoreError, StagingDeploymentRecord,
     WorkflowApprovalRecord, WorkflowEvidenceRecord, WorkflowRunRecord, WorkflowStageRecord,
@@ -14,20 +13,20 @@ impl Db {
         stages: &[(i64, &str)],
     ) -> Result<(), SqliteStoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(err)?;
+        let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO workflow_runs (run_id, kind, title, created_by, template_version, status, current_stage, artifact_revision, artifact_manifest_json, artifact_source, artifact_snapshot, rework_attempts, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![run.run_id, run.kind, run.title, run.created_by, run.template_version, run.status, run.current_stage, run.artifact_revision, run.artifact_manifest_json, run.artifact_source, run.artifact_snapshot, run.rework_attempts, run.created_at, run.updated_at],
         )
-        .map_err(err)?;
+        ?;
         for (ordinal, key) in stages {
             tx.execute(
                 "INSERT INTO workflow_stages (run_id, stage_key, ordinal, template_version, status, created_at, updated_at) VALUES (?1,?2,?3,?4,'pending',?5,?5)",
                 params![run.run_id, key, ordinal, run.template_version, run.created_at],
             )
-            .map_err(err)?;
+            ?;
         }
-        tx.commit().map_err(err)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -60,7 +59,7 @@ impl Db {
                 },
             )
             .optional()
-            .map_err(err)?;
+            ?;
         Ok(row)
     }
 
@@ -82,7 +81,7 @@ impl Db {
             "UPDATE workflow_runs SET artifact_revision=?2, artifact_manifest_json=?3, artifact_source=?4, artifact_snapshot=?5, status=?6, current_stage=?7, updated_at=?8 WHERE run_id=?1",
             params![run_id, revision, manifest_json, source, snapshot, status, current_stage, now_unix()],
         )
-        .map_err(err)?;
+        ?;
         Ok(())
     }
 
@@ -96,8 +95,7 @@ impl Db {
         conn.execute(
             "UPDATE workflow_runs SET status=?2, current_stage=?3, updated_at=?4 WHERE run_id=?1",
             params![run_id, status, current_stage, now_unix()],
-        )
-        .map_err(err)?;
+        )?;
         Ok(())
     }
 
@@ -110,23 +108,21 @@ impl Db {
             .prepare(
                 "SELECT run_id, stage_key, ordinal, template_version, status, created_at, updated_at FROM workflow_stages WHERE run_id=?1 ORDER BY ordinal ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![run_id], |r| {
-                Ok(WorkflowStageRecord {
-                    run_id: r.get(0)?,
-                    stage_key: r.get(1)?,
-                    ordinal: r.get(2)?,
-                    template_version: r.get(3)?,
-                    status: r.get(4)?,
-                    created_at: r.get(5)?,
-                    updated_at: r.get(6)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(WorkflowStageRecord {
+                run_id: r.get(0)?,
+                stage_key: r.get(1)?,
+                ordinal: r.get(2)?,
+                template_version: r.get(3)?,
+                status: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -141,8 +137,7 @@ impl Db {
         conn.execute(
             "UPDATE workflow_stages SET status=?3, updated_at=?4 WHERE run_id=?1 AND stage_key=?2",
             params![run_id, stage_key, status, now_unix()],
-        )
-        .map_err(err)?;
+        )?;
         Ok(())
     }
 
@@ -155,7 +150,7 @@ impl Db {
             "INSERT INTO workflow_evidence (run_id, stage_key, kind, status, revision_hash, actor, command, exit_code, log_path, log_hash, summary, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![ev.run_id, ev.stage_key, ev.kind, ev.status, ev.revision_hash, ev.actor, ev.command, ev.exit_code, ev.log_path, ev.log_hash, ev.summary, ev.created_at],
         )
-        .map_err(err)?;
+        ?;
         Ok(conn.last_insert_rowid())
     }
 
@@ -168,29 +163,27 @@ impl Db {
             .prepare(
                 "SELECT id, run_id, stage_key, kind, status, revision_hash, actor, command, exit_code, log_path, log_hash, summary, created_at FROM workflow_evidence WHERE run_id=?1 ORDER BY id ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![run_id], |r| {
-                Ok(WorkflowEvidenceRecord {
-                    id: r.get(0)?,
-                    run_id: r.get(1)?,
-                    stage_key: r.get(2)?,
-                    kind: r.get(3)?,
-                    status: r.get(4)?,
-                    revision_hash: r.get(5)?,
-                    actor: r.get(6)?,
-                    command: r.get(7)?,
-                    exit_code: r.get(8)?,
-                    log_path: r.get(9)?,
-                    log_hash: r.get(10)?,
-                    summary: r.get(11)?,
-                    created_at: r.get(12)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(WorkflowEvidenceRecord {
+                id: r.get(0)?,
+                run_id: r.get(1)?,
+                stage_key: r.get(2)?,
+                kind: r.get(3)?,
+                status: r.get(4)?,
+                revision_hash: r.get(5)?,
+                actor: r.get(6)?,
+                command: r.get(7)?,
+                exit_code: r.get(8)?,
+                log_path: r.get(9)?,
+                log_hash: r.get(10)?,
+                summary: r.get(11)?,
+                created_at: r.get(12)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -207,7 +200,7 @@ impl Db {
             "INSERT INTO workflow_approvals (run_id, stage_key, action, revision_hash, approver, created_at) VALUES (?1,'approve',?2,?3,?4,?5)",
             params![run_id, action, revision_hash, approver, now_unix()],
         )
-        .map_err(err)?;
+        ?;
         Ok(conn.last_insert_rowid())
     }
 
@@ -220,23 +213,21 @@ impl Db {
             .prepare(
                 "SELECT id, run_id, stage_key, action, revision_hash, approver, created_at FROM workflow_approvals WHERE run_id=?1 ORDER BY id ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![run_id], |r| {
-                Ok(WorkflowApprovalRecord {
-                    id: r.get(0)?,
-                    run_id: r.get(1)?,
-                    stage_key: r.get(2)?,
-                    action: r.get(3)?,
-                    revision_hash: r.get(4)?,
-                    approver: r.get(5)?,
-                    created_at: r.get(6)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(WorkflowApprovalRecord {
+                id: r.get(0)?,
+                run_id: r.get(1)?,
+                stage_key: r.get(2)?,
+                action: r.get(3)?,
+                revision_hash: r.get(4)?,
+                approver: r.get(5)?,
+                created_at: r.get(6)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -254,19 +245,19 @@ impl Db {
         current_stage: &str,
     ) -> Result<i64, SqliteStoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(err)?;
+        let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO workflow_rework (run_id, stage_key, attempt, reason, evidence_id, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
             params![run_id, stage_key, attempt, reason, evidence_id, now_unix()],
         )
-        .map_err(err)?;
+        ?;
         let id = tx.last_insert_rowid();
         tx.execute(
             "UPDATE workflow_runs SET rework_attempts=?2, status=?3, current_stage=?4, updated_at=?5 WHERE run_id=?1",
             params![run_id, attempt, status, current_stage, now_unix()],
         )
-        .map_err(err)?;
-        tx.commit().map_err(err)?;
+        ?;
+        tx.commit()?;
         Ok(id)
     }
 
@@ -279,7 +270,7 @@ impl Db {
             "INSERT INTO staging_deployments (run_id, environment, revision_hash, staging_path, verified_hash, status, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![d.run_id, d.environment, d.revision_hash, d.staging_path, d.verified_hash, d.status, d.created_at],
         )
-        .map_err(err)?;
+        ?;
         Ok(conn.last_insert_rowid())
     }
 
@@ -292,24 +283,22 @@ impl Db {
             .prepare(
                 "SELECT id, run_id, environment, revision_hash, staging_path, verified_hash, status, created_at FROM staging_deployments WHERE run_id=?1 ORDER BY id ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![run_id], |r| {
-                Ok(StagingDeploymentRecord {
-                    id: r.get(0)?,
-                    run_id: r.get(1)?,
-                    environment: r.get(2)?,
-                    revision_hash: r.get(3)?,
-                    staging_path: r.get(4)?,
-                    verified_hash: r.get(5)?,
-                    status: r.get(6)?,
-                    created_at: r.get(7)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(StagingDeploymentRecord {
+                id: r.get(0)?,
+                run_id: r.get(1)?,
+                environment: r.get(2)?,
+                revision_hash: r.get(3)?,
+                staging_path: r.get(4)?,
+                verified_hash: r.get(5)?,
+                status: r.get(6)?,
+                created_at: r.get(7)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -326,7 +315,7 @@ impl Db {
             "INSERT INTO workflow_external_actions (run_id, action, revision_hash, approval_id, external_effect, created_at) VALUES (?1,?2,?3,?4,0,?5)",
             params![run_id, action, revision_hash, approval_id, now_unix()],
         )
-        .map_err(err)?;
+        ?;
         Ok(conn.last_insert_rowid())
     }
 
@@ -339,23 +328,21 @@ impl Db {
             .prepare(
                 "SELECT id, run_id, action, revision_hash, approval_id, external_effect, created_at FROM workflow_external_actions WHERE run_id=?1 ORDER BY id ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![run_id], |r| {
-                Ok(ExternalActionRecord {
-                    id: r.get(0)?,
-                    run_id: r.get(1)?,
-                    action: r.get(2)?,
-                    revision_hash: r.get(3)?,
-                    approval_id: r.get(4)?,
-                    external_effect: r.get(5)?,
-                    created_at: r.get(6)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![run_id], |r| {
+            Ok(ExternalActionRecord {
+                id: r.get(0)?,
+                run_id: r.get(1)?,
+                action: r.get(2)?,
+                revision_hash: r.get(3)?,
+                approval_id: r.get(4)?,
+                external_effect: r.get(5)?,
+                created_at: r.get(6)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }

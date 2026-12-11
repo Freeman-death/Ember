@@ -48,23 +48,25 @@ impl Tool<ChannelSender> for LoadSkillTool {
         match self.db.is_worker_thread(&caller) {
             Ok(false) => {}
             _ => {
-                return send_tool_result(
+                send_tool_result(
                     context,
                     &id,
                     call_id,
                     "Error: worker threads are read-only: load_skill is root-only in P1".into(),
                 )
-                .await;
+                .await?;
+                return Ok(());
             }
         }
         let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
-            return send_tool_result(
+            send_tool_result(
                 context,
                 &id,
                 call_id,
                 "Error: load_skill requires string arg 'name'".into(),
             )
-            .await;
+            .await?;
+            return Ok(());
         };
         let name = name.trim().to_string();
         match self.db.skill_by_name(&name) {
@@ -83,16 +85,18 @@ impl Tool<ChannelSender> for LoadSkillTool {
                 } else {
                     format!("Error: unknown skill '{name}'. Available skills: {available}")
                 };
-                return send_tool_result(context, &id, call_id, text).await;
+                send_tool_result(context, &id, call_id, text).await?;
+                return Ok(());
             }
             Err(e) => {
-                return send_tool_result(
+                send_tool_result(
                     context,
                     &id,
                     call_id,
                     format!("Error: load_skill failed: {e}"),
                 )
-                .await;
+                .await?;
+                return Ok(());
             }
         }
         match self.db.activate_skill(&caller, &name) {
@@ -105,7 +109,7 @@ impl Tool<ChannelSender> for LoadSkillTool {
                         "Skill {name} activated for this thread; applies from the next resolve (thread reload)"
                     ),
                 )
-                .await
+                .await?;
             }
             Ok(false) => {
                 send_tool_result(
@@ -114,12 +118,18 @@ impl Tool<ChannelSender> for LoadSkillTool {
                     call_id,
                     format!("Skill {name} is already active for this thread"),
                 )
-                .await
+                .await?;
             }
             Err(e) => {
-                send_tool_result(context, &id, call_id, format!("Error: load_skill failed: {e}"))
-                    .await
+                send_tool_result(
+                    context,
+                    &id,
+                    call_id,
+                    format!("Error: load_skill failed: {e}"),
+                )
+                .await?;
             }
         }
+        Ok(())
     }
 }

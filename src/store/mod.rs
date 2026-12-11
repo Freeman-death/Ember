@@ -29,7 +29,6 @@ pub mod workflow;
 #[cfg(test)]
 mod tests;
 
-use errors::err;
 pub use errors::SqliteStoreError;
 pub use messages::{SqliteConversationStore, SqliteStateStore};
 
@@ -263,17 +262,19 @@ pub struct ExternalActionRecord {
 impl Db {
     pub fn open(path: &Path) -> Result<Db, SqliteStoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(err)?;
+            std::fs::create_dir_all(parent).map_err(|e| SqliteStoreError::CreateDir {
+                kind: errors::io_kind(&e),
+            })?;
         }
-        let mut conn = Connection::open(path).map_err(err)?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(err)?;
-        conn.pragma_update(None, "busy_timeout", 5000)
-            .map_err(err)?;
+        let mut conn = Connection::open(path).map_err(|e| SqliteStoreError::Open {
+            kind: errors::rusqlite_kind(&e),
+        })?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         // T00 Q4: numbered migrations (src/migrate.rs) replace the
         // former SCHEMA batch + ad-hoc ALTER/rebuild blocks. 0001 is
         // the old SCHEMA verbatim; 0002/0003 are the old ad-hoc repairs.
-        crate::migrate::run(&mut conn).map_err(|e| err(e.to_string()))?;
+        crate::migrate::run(&mut conn)?;
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
@@ -282,7 +283,7 @@ impl Db {
     }
 
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, SqliteStoreError> {
-        self.conn.lock().map_err(|_| err("mutex poisoned"))
+        self.conn.lock().map_err(|_| SqliteStoreError::LockPoisoned)
     }
 
     // ---- job ledger (Ember-owned) ----

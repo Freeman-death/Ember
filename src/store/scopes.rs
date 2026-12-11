@@ -1,6 +1,5 @@
 //! Thread-scope accounting (moved verbatim from store.rs, T00 Q5).
 
-use super::errors::err;
 use super::{now_unix, Db, SqliteStoreError, ThreadScope};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
@@ -23,8 +22,7 @@ impl Db {
                     params![current],
                     |r| r.get::<_, Option<String>>(0),
                 )
-                .optional()
-                .map_err(err)?
+                .optional()?
                 .flatten();
             match parent {
                 Some(p) => {
@@ -48,8 +46,7 @@ impl Db {
                 params![thread_id],
                 |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
             )
-            .optional()
-            .map_err(err)?;
+            .optional()?;
         let (parent, root, depth) = match row {
             Some((p, r)) => {
                 let d = Self::ancestor_count(conn, thread_id)?;
@@ -61,7 +58,7 @@ impl Db {
             "INSERT OR IGNORE INTO thread_scopes (thread_id, parent_thread_id, root_thread_id, role, depth, spawned_at) VALUES (?1,?2,?3,?4,?5,?6)",
             params![thread_id, parent, root, role, depth, now_unix()],
         )
-        .map_err(err)?;
+        ?;
         Ok(())
     }
 
@@ -73,8 +70,7 @@ impl Db {
                 params![thread_id],
                 |r| r.get::<_, Option<String>>(0),
             )
-            .optional()
-            .map_err(err)?;
+            .optional()?;
         Ok(v.flatten())
     }
 
@@ -104,7 +100,7 @@ impl Db {
                 },
             )
             .optional()
-            .map_err(err)?;
+            ?;
         Ok(row)
     }
 
@@ -114,15 +110,12 @@ impl Db {
         conn.execute(
             "UPDATE thread_scopes SET tool_calls=tool_calls+1 WHERE thread_id=?1",
             params![thread_id],
-        )
-        .map_err(err)?;
-        let n: i64 = conn
-            .query_row(
-                "SELECT tool_calls FROM thread_scopes WHERE thread_id=?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .map_err(err)?;
+        )?;
+        let n: i64 = conn.query_row(
+            "SELECT tool_calls FROM thread_scopes WHERE thread_id=?1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
         Ok(n.max(0) as u64)
     }
 
@@ -141,7 +134,7 @@ impl Db {
                 i64::try_from(total_tokens).unwrap_or(i64::MAX)
             ],
         )
-        .map_err(err)?;
+        ?;
         Ok(())
     }
 
@@ -153,14 +146,12 @@ impl Db {
     /// siblings' rows are untouched.
     pub fn purge_thread_scope(&self, thread_id: &str) -> Result<bool, SqliteStoreError> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction().map_err(err)?;
+        let tx = conn.transaction()?;
         let now = now_unix();
-        let n = tx
-            .execute(
-                "UPDATE threads SET closed=1, deleted_at=?2 WHERE thread_id=?1",
-                params![thread_id, now],
-            )
-            .map_err(err)?;
+        let n = tx.execute(
+            "UPDATE threads SET closed=1, deleted_at=?2 WHERE thread_id=?1",
+            params![thread_id, now],
+        )?;
         if n != 1 {
             return Ok(false);
         }
@@ -173,14 +164,13 @@ impl Db {
             "DELETE FROM pending_choices WHERE thread_id=?1",
             "DELETE FROM skill_activations WHERE thread_id=?1",
         ] {
-            tx.execute(sql, params![thread_id]).map_err(err)?;
+            tx.execute(sql, params![thread_id])?;
         }
         tx.execute(
             "UPDATE memory SET deleted_at=?2 WHERE scope_thread_id=?1 AND deleted_at IS NULL",
             params![thread_id, now],
-        )
-        .map_err(err)?;
-        tx.commit().map_err(err)?;
+        )?;
+        tx.commit()?;
         Ok(true)
     }
 

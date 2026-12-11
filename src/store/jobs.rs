@@ -1,6 +1,5 @@
 //! Job ledger methods (moved verbatim from store.rs, T00 Q5).
 
-use super::errors::err;
 use super::{now_unix, Db, JobRecord, SqliteStoreError};
 use infinity_agent_core::message::{InputMessage, InputMessageContent};
 use infinity_agent_core::ThreadId;
@@ -21,7 +20,7 @@ impl Db {
                     job.executions, job.label, job.seconds
                 ],
             )
-            .map_err(err)?;
+            ?;
         Ok(n == 1)
     }
 
@@ -56,7 +55,7 @@ impl Db {
                 },
             )
             .optional()
-            .map_err(err)?;
+            ?;
         Ok(row)
     }
 
@@ -69,31 +68,29 @@ impl Db {
             .prepare(
                 "SELECT thread_id, tool_call_id, provider_call_id, name, args_json, status, result_text, error_text, created_at, updated_at, delivered_at, worker_pid, executions, label, seconds FROM jobs WHERE thread_id=?1 AND delivered_at IS NULL ORDER BY created_at ASC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![thread_id], |r| {
-                Ok(JobRecord {
-                    thread_id: r.get(0)?,
-                    tool_call_id: r.get(1)?,
-                    provider_call_id: r.get(2)?,
-                    name: r.get(3)?,
-                    args_json: r.get(4)?,
-                    status: r.get(5)?,
-                    result_text: r.get(6)?,
-                    error_text: r.get(7)?,
-                    created_at: r.get(8)?,
-                    updated_at: r.get(9)?,
-                    delivered_at: r.get(10)?,
-                    worker_pid: r.get(11)?,
-                    executions: r.get(12)?,
-                    label: r.get(13)?,
-                    seconds: r.get(14)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![thread_id], |r| {
+            Ok(JobRecord {
+                thread_id: r.get(0)?,
+                tool_call_id: r.get(1)?,
+                provider_call_id: r.get(2)?,
+                name: r.get(3)?,
+                args_json: r.get(4)?,
+                status: r.get(5)?,
+                result_text: r.get(6)?,
+                error_text: r.get(7)?,
+                created_at: r.get(8)?,
+                updated_at: r.get(9)?,
+                delivered_at: r.get(10)?,
+                worker_pid: r.get(11)?,
+                executions: r.get(12)?,
+                label: r.get(13)?,
+                seconds: r.get(14)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(err)?);
+            out.push(row?);
         }
         Ok(out)
     }
@@ -111,7 +108,7 @@ impl Db {
                 "UPDATE jobs SET status='running', worker_pid=?3, executions=executions+1, updated_at=?4 WHERE thread_id=?1 AND tool_call_id=?2 AND status='dispatched'",
                 params![thread_id, tool_call_id, pid, now_unix()],
             )
-            .map_err(err)?;
+            ?;
         Ok(n == 1)
     }
 
@@ -125,8 +122,7 @@ impl Db {
         conn.execute(
             "UPDATE jobs SET worker_pid=?3, updated_at=?4 WHERE thread_id=?1 AND tool_call_id=?2",
             params![thread_id, tool_call_id, pid, now_unix()],
-        )
-        .map_err(err)?;
+        )?;
         Ok(())
     }
 
@@ -141,7 +137,7 @@ impl Db {
             "UPDATE jobs SET status='done', result_text=?3, updated_at=?4 WHERE thread_id=?1 AND tool_call_id=?2",
             params![thread_id, tool_call_id, result, now_unix()],
         )
-        .map_err(err)?;
+        ?;
         Ok(())
     }
 
@@ -156,7 +152,7 @@ impl Db {
             "UPDATE jobs SET status='failed', error_text=?3, updated_at=?4 WHERE thread_id=?1 AND tool_call_id=?2",
             params![thread_id, tool_call_id, error, now_unix()],
         )
-        .map_err(err)?;
+        ?;
         Ok(())
     }
 
@@ -170,7 +166,7 @@ impl Db {
             "UPDATE jobs SET delivered_at=?3, updated_at=?3 WHERE thread_id=?1 AND tool_call_id=?2 AND delivered_at IS NULL",
             params![thread_id, tool_call_id, now_unix()],
         )
-        .map_err(err)?;
+        ?;
         Ok(())
     }
 

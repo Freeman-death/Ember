@@ -1,6 +1,5 @@
 //! Scoped memory (moved verbatim from store.rs, T00 Q5).
 
-use super::errors::err;
 use super::{now_unix, Db, MemoryRow, SqliteStoreError};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -25,7 +24,7 @@ impl Db {
             "INSERT INTO memory (root_thread_id, scope_thread_id, key, value, created_at, deleted_at) VALUES (?1,?2,?3,?4,?5,NULL)",
             params![root_thread_id, scope_thread_id, key, value, now_unix()],
         )
-        .map_err(err)?;
+        ?;
         Ok(conn.last_insert_rowid())
     }
 
@@ -54,7 +53,7 @@ impl Db {
                 },
             )
             .optional()
-            .map_err(err)?;
+            ?;
         let Some((root, mut parent, fresh, link_seq, deleted_at)) = row else {
             // Unknown thread: only rows scoped to itself (its own root).
             let rows = Self::live_memory_rows(&conn, thread_id, thread_id)?;
@@ -81,8 +80,7 @@ impl Db {
                     params![p],
                     |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
                 )
-                .optional()
-                .map_err(err)?;
+                .optional()?;
             match prow {
                 Some((pparent, pfresh)) => {
                     parent = pparent;
@@ -98,8 +96,7 @@ impl Db {
                     params![p],
                     |r| r.get::<_, Option<i64>>(0),
                 )
-                .optional()
-                .map_err(err)?
+                .optional()?
                 .flatten();
             current_link_seq = current_link_seq.min(pseq.unwrap_or(0));
         }
@@ -107,22 +104,20 @@ impl Db {
             .prepare(
                 "SELECT id, root_thread_id, scope_thread_id, key, value, created_at FROM memory WHERE root_thread_id=?1 AND deleted_at IS NULL ORDER BY id DESC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![root], |r| {
-                Ok(MemoryRow {
-                    id: r.get(0)?,
-                    root_thread_id: r.get(1)?,
-                    scope_thread_id: r.get(2)?,
-                    key: r.get(3)?,
-                    value: r.get(4)?,
-                    created_at: r.get(5)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![root], |r| {
+            Ok(MemoryRow {
+                id: r.get(0)?,
+                root_thread_id: r.get(1)?,
+                scope_thread_id: r.get(2)?,
+                key: r.get(3)?,
+                value: r.get(4)?,
+                created_at: r.get(5)?,
             })
-            .map_err(err)?;
+        })?;
         let mut all: Vec<MemoryRow> = Vec::new();
         for row in rows {
-            all.push(row.map_err(err)?);
+            all.push(row?);
         }
         // Closest scope first (visible[0] is the thread itself), then
         // newest id first; first row per key wins.
@@ -149,22 +144,20 @@ impl Db {
             .prepare(
                 "SELECT id, root_thread_id, scope_thread_id, key, value, created_at FROM memory WHERE root_thread_id=?1 AND scope_thread_id=?2 AND deleted_at IS NULL ORDER BY id DESC",
             )
-            .map_err(err)?;
-        let rows = stmt
-            .query_map(params![root_thread_id, scope_thread_id], |r| {
-                Ok(MemoryRow {
-                    id: r.get(0)?,
-                    root_thread_id: r.get(1)?,
-                    scope_thread_id: r.get(2)?,
-                    key: r.get(3)?,
-                    value: r.get(4)?,
-                    created_at: r.get(5)?,
-                })
+            ?;
+        let rows = stmt.query_map(params![root_thread_id, scope_thread_id], |r| {
+            Ok(MemoryRow {
+                id: r.get(0)?,
+                root_thread_id: r.get(1)?,
+                scope_thread_id: r.get(2)?,
+                key: r.get(3)?,
+                value: r.get(4)?,
+                created_at: r.get(5)?,
             })
-            .map_err(err)?;
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            let row = row.map_err(err)?;
+            let row = row?;
             // Append-only writes: newest row per key wins (id DESC).
             if !out.iter().any(|o: &MemoryRow| o.key == row.key) {
                 out.push(row);
