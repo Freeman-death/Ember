@@ -1,0 +1,68 @@
+# Ember architecture
+
+Module map after the T00 hardening pass (Q5 splits done for
+`store/`, `workflow/manifest`, and the trailing test modules;
+remaining large files are listed in [QUALITY.md](QUALITY.md)).
+One diagram, one turn's data flow, and where state lives.
+
+## Module map (`src/`)
+
+| Module | Responsibility |
+|---|---|
+| `main.rs` | CLI entry: parse args, dispatch modes (`--once`, REPL, TUI host, `--doctor`, `--models`, `workflow`, `update`, `__job-worker`), owns the process runtime. (Q5 split into `cli/` modules still pending.) |
+| `lib.rs` | Library root + T00 Q2 lint baseline (no `unwrap`/`expect`/`panic` outside tests). |
+| `agent.rs` | Infinity wiring: `Session` (system slot, thread attach-or-launch/resume), per-thread config source (root vs read-only worker toolsets + prompts), turn driving, budget supervisor, child stop path. |
+| `store/` | SQLite persistence, split by area (T00 Q5): `mod` (types + `Db::open`), `errors`, `jobs` (job ledger), `scopes`/`threads` (scope accounting + thread lifecycle), `usage`, `memory`, `skills`, `workflow` (workflow tables), `messages` (Infinity conversation/state stores), `tests`. Schema itself is owned by `migrate.rs`. |
+| `migrate.rs` + `migrations/*.sql` | Numbered migrations (0001 initial schema verbatim, 0002 memory append-only rebuild, 0003 legacy columns), `schema_migrations` ledger with checksums, transactional apply, refuse-on-mismatch/future. |
+| `config.rs` | Env/file configuration, credential resolution (key never logged), data-dir/db-path resolution, budgets. |
+| `provider/` | `ModelProvider` implementations: OpenRouter streaming (`openrouter.rs`) and the offline `ScriptedProvider` (`--fake`, test driver). |
+| `tools/` | Model tools: `local` (workspace-confined read/list/search/write/edit/shell + worker gate), `job` (delayed-job ledger + detached worker), `subagent` (`stop_child` via control channel), `memory`, `skill`, `workflow` shells. |
+| `approver.rs` | Bound approvals: decision binds (tool, args, thread, call id) hash; prompt on `/dev/tty`, audit log, fail-closed without terminal. TUI variant in `tui/approver.rs` (same audit format). |
+| `workflow/` | P2 workflow engine: `mod` (runs, evidence gates, approval bound to exact revision, staging-only promotion) + `manifest` (artifact manifest/revision SHA-256 via `sha2`). |
+| `ingress.rs` + `bin/ember-ingress.rs` | P3 authenticated ingress on axum: pure `handle()` (auth → tenant → idempotent ledger), `CallbackStore`. Hand parser `read_request` retained only for the frozen security service. |
+| `update.rs` | Self-update: GitHub release selection, SHA-256 verification, tar.gz extraction, atomic install + `--version` smoke check. |
+| `backup.rs` | SQLite online backup/restore helpers used by `ember-ingress`. |
+| `skills.rs`, `picker.rs` | Skill discovery/frontmatter/hash verification; terminal model picker. |
+| `tui/` | Ratatui state machine (`app`), rendering (`render`), events, plain sink, approver slot. Pure `App::update` → effects; host loop in `main.rs`. |
+| `sys/` | System-boundary helpers: `env` (child-process env allowlist, Q6), `process` (unix kill/probe/detach wrappers — the only `unsafe` in the crate, Q7). |
+| `security*.rs`, `bin/ember-security-service.rs` | P5–P7 security mode. **FROZEN**, compiled only with `--features security` (T00 Q11). |
+
+## Data flow of a turn
+
+```
+user prompt ─▶ Session::send_and_drive (agent.rs, LocalSet task)
+  ─▶ Infinity router ─▶ ThreadConfigSource::resolve
+       root thread: full toolset + SYSTEM_PROMPT (+ skills catalogue,
+                    activated skill bodies, scoped memory recall)
+       worker:      read/list/search only + worker preamble
+  ─▶ provider stream (OpenRouter SSE or ScriptedProvider)
+  ─▶ tool calls: worker gate (fail-closed) ─▶ bound approval
+       (mutating tools) ─▶ tool execute (workspace-confined;
+       shell/job children get allowlisted env, Q6)
+  ─▶ tool results appended ─▶ next model round … ─▶ CompletionFinished
+  ─▶ usage row + thread stats persisted (store.rs)
+  ─▶ UI sink events (plain REPL text or TUI effects)
+```
+
+Delayed jobs (`run_delayed_job`) persist dispatch intent first,
+spawn a detached `ember __job-worker` process, and deliver the
+ledger result back as a tool result with the tool-call id as dedup
+id — restart reconciles instead of rerunning (P0 proof).
+
+## Where state lives
+
+All under the data dir (`EMBER_DATA_DIR`, else `$XDG_DATA_HOME/ember`,
+else `~/.ember`):
+
+| Path | Contents |
+|---|---|
+| `ember.db` | Everything in `store.rs` (conversations, jobs, scopes, memory, skills, workflow runs/evidence/approvals, usage), schema-versioned by `schema_migrations` (see `migrate.rs`). |
+| `settings.json` | Provider/model/thread selection (not secrets). |
+| `approvals.log` | Bound-approval audit lines. |
+| `jobs/*.log` | Detached worker stdout/stderr. |
+| `ingress.db` (service) | P3 callback ledger (`ingress_callbacks`, one row per idempotency key) — separate DB, own backup/restore. |
+| security DB (feature-gated) | Frozen P5–P7 state under the sibling security root; default builds never open it. Root separation is enforced fail-closed when the `security` feature is on. |
+
+Workflow artifacts/evidence logs live under the workflow store
+root chosen per run (snapshots are content-addressed by revision
+hash; promotion re-verifies by read-back hash).

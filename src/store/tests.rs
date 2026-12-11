@@ -1,0 +1,593 @@
+use super::*;
+// Imports previously satisfied via the parent module's glob
+// (moved verbatim in the T00 Q5 split; wiring only).
+use infinity_agent_core::message::InfinityMessage;
+use infinity_agent_core::traits::{ConversationStore as _, SpawnContext, StateStore as _};
+use infinity_agent_core::ThreadId;
+use rusqlite::params;
+
+#[tokio::test]
+async fn sqlite_store_roundtrip_and_ledger() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Db::open(&dir.path().join("t.db")).expect("open");
+    let conv = SqliteConversationStore::new(db.clone());
+    let state = SqliteStateStore(db.clone());
+    let tid = ThreadId::from("thread-1".to_string());
+    conv.ensure_root_thread(&tid).await.expect("ensure");
+    assert!(conv.thread_exists(&tid).await.expect("exists"));
+    let m1 = InfinityMessage::from_message(infinity_provider_protocol::Message::user("hello"));
+    conv.append_messages(&tid, vec![(m1, "d1".into())])
+        .await
+        .expect("append");
+    let hist = conv
+        .load_history_up_to(&tid, None, None)
+        .await
+        .expect("load");
+    assert_eq!(hist.len(), 1);
+    let sliced = conv
+        .load_history_up_to(&tid, Some(0), Some(0))
+        .await
+        .expect("slice");
+    assert!(sliced.is_empty());
+    state
+        .add_processed_message_ids(&tid, vec!["d1".into()])
+        .await
+        .expect("processed");
+    let ids = state.get_processed_ids(&tid).await.expect("get ids");
+    assert!(ids.contains("d1"));
+
+    let job = JobRecord {
+        thread_id: "thread-1".into(),
+        tool_call_id: "call-1".into(),
+        provider_call_id: None,
+        name: "run_delayed_job".into(),
+        args_json: "{}".into(),
+        status: "dispatched".into(),
+        result_text: None,
+        error_text: None,
+        created_at: now_unix(),
+        updated_at: now_unix(),
+        delivered_at: None,
+        worker_pid: None,
+        executions: 0,
+        label: "proof".into(),
+        seconds: 1,
+    };
+    assert!(db.insert_job(&job).expect("insert"));
+    assert!(!db.insert_job(&job).expect("insert dup"));
+    assert!(db
+        .mark_job_running("thread-1", "call-1", 4242)
+        .expect("running"));
+    assert!(!db
+        .mark_job_running("thread-1", "call-1", 4242)
+        .expect("running again"));
+    db.complete_job("thread-1", "call-1", "done")
+        .expect("complete");
+    let pending = db.pending_jobs_for_thread("thread-1").expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].executions, 1);
+    db.mark_job_delivered("thread-1", "call-1")
+        .expect("delivered");
+    assert!(db
+        .pending_jobs_for_thread("thread-1")
+        .expect("pending2")
+        .is_empty());
+}
+
+fn open_test_db() -> (tempfile::TempDir, Db) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Db::open(&dir.path().join("t.db")).expect("open");
+    (dir, db)
+}
+
+async fn spawn_child(
+    conv: &SqliteConversationStore,
+    parent: &str,
+    call_id: &str,
+) -> Result<ThreadId, SqliteStoreError> {
+    let parent_id = ThreadId::from(parent.to_string());
+    let tool_call_id = rap_protocol::ToolCallId::from(call_id.to_string());
+    conv.spawn_thread(&parent_id, &tool_call_id, false, SpawnContext::Fresh)
+        .await
+}
+
+async fn ensure_root(conv: &SqliteConversationStore, root: &str) {
+    let root_id = ThreadId::from(root.to_string());
+    conv.ensure_root_thread(&root_id)
+        .await
+        .expect("ensure root");
+}
+
+#[tokio::test]
+async fn depth_guard_rejects_grandchild_at_max_depth_1() {
+    let (_dir, db) = open_test_db();
+    let conv = SqliteConversationStore::with_limits(db.clone(), 1, 4);
+    ensure_root(&conv, "root-depth").await;
+    let child = spawn_child(&conv, "root-depth", "call-child")
+        .await
+        .expect("child at depth 1");
+    assert_eq!(
+        conv.get_ancestor_chain(&child).await.expect("chain").len(),
+        1
+    );
+    let scope = db
+        .thread_scope(child.as_str())
+        .expect("scope")
+        .expect("scope row");
+    assert_eq!(scope.depth, 1);
+    let err = spawn_child(&conv, child.as_str(), "call-grandchild")
+        .await
+        .expect_err("grandchild rejected");
+    assert!(err.to_string().contains("depth limit"), "{err}");
+    assert!(err.to_string().contains("max_depth=1"), "{err}");
+}
+
+#[tokio::test]
+async fn concurrency_guard_blocks_second_child_until_first_closed() {
+    let (_dir, db) = open_test_db();
+    let conv = SqliteConversationStore::with_limits(db.clone(), 1, 1);
+    ensure_root(&conv, "root-conc").await;
+    let first = spawn_child(&conv, "root-conc", "call-first")
+        .await
+        .expect("first child");
+    let err = spawn_child(&conv, "root-conc", "call-second")
+        .await
+        .expect_err("second child rejected");
+    assert!(err.to_string().contains("concurrency limit"), "{err}");
+    assert!(err.to_string().contains("max_concurrent=1"), "{err}");
+    assert!(db
+        .close_thread_if_open(first.as_str())
+        .expect("close first"));
+    let second = spawn_child(&conv, "root-conc", "call-second")
+        .await
+        .expect("second child after first closed");
+    assert_eq!(
+        db.open_children_of_root("root-conc")
+            .expect("open children"),
+        vec![second.as_str().to_string()]
+    );
+}
+
+#[tokio::test]
+async fn scope_row_created_on_spawn_and_bump_tool_calls_increments() {
+    let (_dir, db) = open_test_db();
+    let conv = SqliteConversationStore::new(db.clone());
+    ensure_root(&conv, "root-scope").await;
+    assert_eq!(db.thread_parent("root-scope").expect("root parent"), None);
+    assert!(!db.is_worker_thread("root-scope").expect("root worker"));
+    assert!(!db.is_worker_thread("unknown").expect("unknown worker"));
+    let child = spawn_child(&conv, "root-scope", "call-scope")
+        .await
+        .expect("child");
+    let scope = db
+        .thread_scope(child.as_str())
+        .expect("scope")
+        .expect("scope row after spawn");
+    assert_eq!(scope.thread_id, child.as_str());
+    assert_eq!(scope.parent_thread_id.as_deref(), Some("root-scope"));
+    assert_eq!(scope.root_thread_id.as_deref(), Some("root-scope"));
+    assert_eq!(scope.role, "worker");
+    assert_eq!(scope.depth, 1);
+    assert_eq!(scope.rounds, 0);
+    assert_eq!(scope.total_tokens, 0);
+    assert_eq!(scope.tool_calls, 0);
+    assert!(scope.spawned_at > 0);
+    assert_eq!(scope.stopped_reason, None);
+    assert_eq!(
+        db.thread_parent(child.as_str()).expect("child parent"),
+        Some("root-scope".to_string())
+    );
+    assert!(db.is_worker_thread(child.as_str()).expect("child worker"));
+    assert_eq!(db.bump_tool_calls(child.as_str()).expect("bump 1"), 1);
+    assert_eq!(db.bump_tool_calls(child.as_str()).expect("bump 2"), 2);
+    db.add_child_usage(child.as_str(), 2, 150).expect("usage");
+    let scope = db
+        .thread_scope(child.as_str())
+        .expect("scope")
+        .expect("scope row after bumps");
+    assert_eq!(scope.tool_calls, 2);
+    assert_eq!(scope.rounds, 2);
+    assert_eq!(scope.total_tokens, 150);
+    // bump_tool_calls creates a minimal worker scope for a pre-ledger thread.
+    ensure_root(&conv, "legacy-root").await;
+    assert_eq!(db.thread_scope("legacy-root").expect("legacy scope"), None);
+    assert_eq!(db.bump_tool_calls("legacy-root").expect("legacy bump"), 1);
+    let legacy = db
+        .thread_scope("legacy-root")
+        .expect("legacy scope")
+        .expect("legacy scope created");
+    assert_eq!(legacy.role, "worker");
+    assert_eq!(legacy.depth, 0);
+    assert_eq!(legacy.tool_calls, 1);
+}
+
+#[tokio::test]
+async fn close_thread_if_open_flips_exactly_once() {
+    let (_dir, db) = open_test_db();
+    let conv = SqliteConversationStore::new(db.clone());
+    ensure_root(&conv, "root-close").await;
+    let child = spawn_child(&conv, "root-close", "call-close")
+        .await
+        .expect("child");
+    assert!(db
+        .close_thread_if_open(child.as_str())
+        .expect("first close"));
+    assert!(!db
+        .close_thread_if_open(child.as_str())
+        .expect("second close"));
+    assert!(!db.close_thread_if_open("unknown").expect("unknown close"));
+    assert!(conv.is_thread_closed(&child).await.expect("is closed"));
+}
+
+#[tokio::test]
+async fn record_stop_is_first_wins() {
+    let (_dir, db) = open_test_db();
+    let conv = SqliteConversationStore::new(db.clone());
+    ensure_root(&conv, "root-stop").await;
+    let child = spawn_child(&conv, "root-stop", "call-stop")
+        .await
+        .expect("child");
+    assert!(db
+        .record_stop(child.as_str(), "budget exceeded")
+        .expect("record stop"));
+    assert!(!db
+        .record_stop(child.as_str(), "other reason")
+        .expect("record stop again"));
+    let scope = db
+        .thread_scope(child.as_str())
+        .expect("scope")
+        .expect("scope row");
+    assert_eq!(scope.stopped_reason.as_deref(), Some("budget exceeded"));
+}
+
+#[tokio::test]
+async fn mark_compaction_flips_scope_role() {
+    let (_dir, db) = open_test_db();
+    let conv = SqliteConversationStore::new(db.clone());
+    ensure_root(&conv, "root-compact").await;
+    let child = spawn_child(&conv, "root-compact", "call-compact")
+        .await
+        .expect("child");
+    conv.mark_thread_as_compaction(&child)
+        .await
+        .expect("mark compaction");
+    let scope = db
+        .thread_scope(child.as_str())
+        .expect("scope")
+        .expect("scope row");
+    assert_eq!(scope.role, "compaction");
+}
+
+fn usage_row(
+    model: &str,
+    input: u64,
+    output: u64,
+    cached: u64,
+    reasoning: Option<u64>,
+    cost: Option<f64>,
+    created_at: f64,
+) -> NewMessageUsage {
+    NewMessageUsage {
+        model: model.into(),
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        cache_read_tokens: Some(cached),
+        cache_write_tokens: None,
+        reasoning_tokens: reasoning,
+        cost_usd: cost,
+        created_at,
+    }
+}
+
+#[test]
+fn usage_aggregates_per_thread_model_and_day() {
+    let (_dir, db) = open_test_db();
+    let day1 = 86400.0 * 20_000.0 + 3600.0;
+    let day2 = day1 + 86400.0;
+    db.record_usage(
+        "thread-a",
+        0,
+        &usage_row("m/1", 100, 40, 10, Some(7), Some(0.5), day1),
+    )
+    .expect("row1");
+    db.record_usage(
+        "thread-a",
+        1,
+        &usage_row("m/1", 200, 60, 20, None, None, day1),
+    )
+    .expect("row2");
+    db.record_usage(
+        "thread-b",
+        0,
+        &usage_row("m/2", 50, 25, 0, Some(3), Some(0.25), day2),
+    )
+    .expect("row3");
+
+    let total = db.usage_totals().expect("totals");
+    assert_eq!(total.api_calls, 3);
+    assert_eq!(total.input_tokens, 350);
+    assert_eq!(total.output_tokens, 125);
+    assert_eq!(total.cache_read_tokens, 30);
+    assert_eq!(total.reasoning_tokens, 10);
+    assert_eq!(total.cost_usd, Some(0.75));
+
+    let a = db.usage_for_thread("thread-a").expect("thread a");
+    assert_eq!(a.api_calls, 2);
+    assert_eq!(a.input_tokens, 300);
+    assert_eq!(a.cost_usd, Some(0.5));
+    let none = db.usage_for_thread("thread-unknown").expect("unknown");
+    assert_eq!(none.api_calls, 0);
+    assert_eq!(none.cost_usd, None);
+
+    let by_model = db.usage_by_model().expect("by model");
+    assert_eq!(by_model.len(), 2);
+    assert_eq!(by_model[0].model, "m/1");
+    assert_eq!(by_model[0].api_calls, 2);
+    assert_eq!(by_model[0].sessions, 1);
+    assert_eq!(by_model[0].input_tokens, 300);
+    assert_eq!(by_model[0].cache_read_tokens, 30);
+    assert_eq!(by_model[0].reasoning_tokens, 7);
+    assert_eq!(by_model[1].model, "m/2");
+    assert_eq!(by_model[1].sessions, 1);
+    assert_eq!(by_model[1].cost_usd, Some(0.25));
+
+    let days = db.usage_by_day(day1).expect("by day");
+    assert_eq!(days.len(), 2);
+    assert_eq!(days[0].day, (day1 / 86400.0) as i64);
+    assert_eq!(days[0].api_calls, 2);
+    assert_eq!(days[0].input_tokens, 300);
+    assert_eq!(days[0].sessions, 1);
+    assert_eq!(days[1].day, (day1 / 86400.0) as i64 + 1);
+    assert_eq!(days[1].input_tokens, 50);
+    assert_eq!(days[1].sessions, 1);
+}
+
+#[tokio::test]
+async fn prechange_db_opens_with_rows_intact_and_zero_usage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("old.db");
+    {
+        let conn = Connection::open(&path).expect("raw open");
+        conn.execute_batch(
+            "CREATE TABLE threads (
+                thread_id TEXT PRIMARY KEY,
+                parent_thread_id TEXT,
+                root_thread_id TEXT NOT NULL,
+                spawn_message_order INTEGER,
+                spawn_tool_call_id TEXT,
+                closed INTEGER NOT NULL DEFAULT 0,
+                is_subscription INTEGER NOT NULL DEFAULT 0,
+                is_compaction INTEGER NOT NULL DEFAULT 0,
+                fresh_context INTEGER NOT NULL DEFAULT 0,
+                deleted_at INTEGER,
+                spawn_memory_seq INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE messages (
+                thread_id TEXT NOT NULL,
+                ord INTEGER NOT NULL,
+                dedup_id TEXT NOT NULL,
+                message_json TEXT NOT NULL,
+                PRIMARY KEY (thread_id, ord)
+            );",
+        )
+        .expect("old schema");
+        conn.execute(
+            "INSERT INTO threads (thread_id, root_thread_id) VALUES ('legacy', 'legacy')",
+            [],
+        )
+        .expect("old thread");
+        let msg = InfinityMessage::from_message(infinity_provider_protocol::Message::user(
+            "legacy hello",
+        ));
+        let json = serde_json::to_string(&msg).expect("json");
+        conn.execute(
+            "INSERT INTO messages (thread_id, ord, dedup_id, message_json) VALUES ('legacy',0,'d0',?1)",
+            params![json],
+        )
+        .expect("old message");
+    }
+    let db = Db::open(&path).expect("migrated open");
+    let conv = SqliteConversationStore::new(db.clone());
+    let tid = ThreadId::from("legacy".to_string());
+    let hist = conv
+        .load_history_up_to(&tid, None, None)
+        .await
+        .expect("load legacy");
+    assert_eq!(hist.len(), 1);
+    let totals = db.usage_totals().expect("totals");
+    assert_eq!(totals.api_calls, 0);
+    assert_eq!(totals.input_tokens, 0);
+    assert!(db.usage_by_model().expect("by model").is_empty());
+}
+
+#[tokio::test]
+async fn append_persists_queued_usage_with_assistant_only() {
+    use infinity_provider_protocol::message::{AssistantContent, Text};
+    let (_dir, db) = open_test_db();
+    let conv = SqliteConversationStore::new(db.clone());
+    let tid = ThreadId::from("thread-link".to_string());
+    conv.ensure_root_thread(&tid).await.expect("ensure");
+    db.queue_pending_usage(
+        "thread-link",
+        usage_row("m/1", 10, 5, 2, Some(1), None, now_unix() as f64),
+    );
+    let user = InfinityMessage::from_message(infinity_provider_protocol::Message::user("hi"));
+    conv.append_messages(&tid, vec![(user, "d-user".into())])
+        .await
+        .expect("append user");
+    assert_eq!(
+        db.usage_totals().expect("totals").api_calls,
+        0,
+        "user rows never consume usage"
+    );
+    let assistant = InfinityMessage::Assistant {
+        content: AssistantContent::Text(Text {
+            text: "reply".into(),
+        }),
+    };
+    conv.append_messages(&tid, vec![(assistant, "d-asst".into())])
+        .await
+        .expect("append assistant");
+    let totals = db.usage_totals().expect("totals");
+    assert_eq!(totals.api_calls, 1);
+    assert_eq!(totals.input_tokens, 10);
+    assert_eq!(totals.reasoning_tokens, 1);
+    let conn = db.conn.lock().expect("lock");
+    let ord: i64 = conn
+        .query_row(
+            "SELECT ord FROM message_usage WHERE thread_id='thread-link'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("ord row");
+    assert_eq!(ord, 1);
+    drop(conn);
+
+    assert!(db.purge_thread_scope("thread-link").expect("purge"));
+    assert_eq!(db.usage_totals().expect("totals").api_calls, 0);
+}
+
+fn pending_len(db: &Db, thread_id: &str) -> usize {
+    db.pending_usage
+        .lock()
+        .expect("pending lock")
+        .get(thread_id)
+        .map(|q| q.len())
+        .unwrap_or(0)
+}
+
+fn assistant_reply(text: &str) -> InfinityMessage {
+    use infinity_provider_protocol::message::{AssistantContent, Text};
+    InfinityMessage::Assistant {
+        content: AssistantContent::Text(Text { text: text.into() }),
+    }
+}
+
+#[tokio::test]
+async fn failed_append_preserves_pending_usage_for_retry() {
+    let (_dir, db) = open_test_db();
+    let conv = SqliteConversationStore::new(db.clone());
+    let tid = ThreadId::from("thread-retry".to_string());
+    conv.ensure_root_thread(&tid).await.expect("ensure");
+    db.queue_pending_usage(
+        "thread-retry",
+        usage_row("m/1", 10, 5, 2, Some(1), None, now_unix() as f64),
+    );
+    // Injected failure: every messages insert aborts.
+    {
+        let conn = db.conn.lock().expect("lock");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_messages BEFORE INSERT ON messages \
+             BEGIN SELECT RAISE(ABORT, 'injected append failure'); END;",
+        )
+        .expect("trigger");
+    }
+    let err = conv
+        .append_messages(&tid, vec![(assistant_reply("reply"), "d-asst".into())])
+        .await;
+    assert!(err.is_err(), "append must fail under injected trigger");
+    assert_eq!(
+        pending_len(&db, "thread-retry"),
+        1,
+        "failed append must not consume pending usage"
+    );
+    assert_eq!(db.usage_totals().expect("totals").api_calls, 0);
+    {
+        let conn = db.conn.lock().expect("lock");
+        conn.execute_batch("DROP TRIGGER fail_messages;")
+            .expect("drop trigger");
+    }
+    // Retry pairs the same queued entry with the retried message.
+    conv.append_messages(&tid, vec![(assistant_reply("reply"), "d-asst".into())])
+        .await
+        .expect("retry append");
+    assert_eq!(pending_len(&db, "thread-retry"), 0);
+    let totals = db.usage_totals().expect("totals");
+    assert_eq!(totals.api_calls, 1);
+    assert_eq!(totals.input_tokens, 10);
+}
+
+#[tokio::test]
+async fn usage_insert_failure_does_not_lose_message() {
+    let (_dir, db) = open_test_db();
+    let conv = SqliteConversationStore::new(db.clone());
+    let tid = ThreadId::from("thread-usage-fail".to_string());
+    conv.ensure_root_thread(&tid).await.expect("ensure");
+    db.queue_pending_usage(
+        "thread-usage-fail",
+        usage_row("m/1", 10, 5, 2, Some(1), None, now_unix() as f64),
+    );
+    // Injected failure: every message_usage insert aborts (RAISE(ABORT)
+    // errors even under INSERT OR IGNORE).
+    {
+        let conn = db.conn.lock().expect("lock");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_usage BEFORE INSERT ON message_usage \
+             BEGIN SELECT RAISE(ABORT, 'injected usage failure'); END;",
+        )
+        .expect("trigger");
+    }
+    conv.append_messages(&tid, vec![(assistant_reply("reply"), "d-asst".into())])
+        .await
+        .expect("message append must succeed despite usage failure");
+    {
+        let conn = db.conn.lock().expect("lock");
+        let messages: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE thread_id='thread-usage-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count messages");
+        assert_eq!(messages, 1, "message must survive usage insert failure");
+    }
+    assert_eq!(db.usage_totals().expect("totals").api_calls, 0);
+    assert_eq!(
+        pending_len(&db, "thread-usage-fail"),
+        0,
+        "failed usage entry is dropped so later pairings stay aligned"
+    );
+}
+
+#[test]
+fn pending_usage_queue_is_bounded() {
+    let (_dir, db) = open_test_db();
+    for _ in 0..(MAX_PENDING_USAGE_PER_THREAD + 5) {
+        db.queue_pending_usage(
+            "thread-cap",
+            usage_row("m/1", 1, 1, 0, None, None, now_unix() as f64),
+        );
+    }
+    assert_eq!(pending_len(&db, "thread-cap"), MAX_PENDING_USAGE_PER_THREAD);
+}
+
+#[test]
+fn record_usage_partial_fields_stay_null() {
+    let (_dir, db) = open_test_db();
+    let mut u = usage_row("m/1", 10, 5, 2, Some(1), None, now_unix() as f64);
+    u.output_tokens = None;
+    u.cache_read_tokens = None;
+    u.reasoning_tokens = None;
+    db.record_usage("thread-nulls", 0, &u).expect("record");
+    type PartialRow = (
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<f64>,
+    );
+    let conn = db.conn.lock().expect("lock");
+    let row: PartialRow = conn
+        .query_row(
+            "SELECT input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, cost_usd \
+             FROM message_usage WHERE thread_id='thread-nulls'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .expect("row");
+    assert_eq!(row.0, Some(10));
+    assert_eq!(row.1, None, "unreported output must persist as NULL");
+    assert_eq!(row.2, None, "unreported cache_read must persist as NULL");
+    assert_eq!(row.3, None, "unreported reasoning must persist as NULL");
+    assert_eq!(row.4, None);
+}

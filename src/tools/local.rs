@@ -5,7 +5,8 @@
 //! * every path is confined to the workspace root (symlinks resolved on the
 //!   existing prefix; `..` escapes rejected),
 //! * write/edit/shell require approval through the shared `Approver`,
-//! * shell children do not inherit secret-looking environment variables,
+//! * shell children inherit only an allowlisted environment
+//!   (`crate::sys::env`; extra names via `EMBER_SHELL_ENV_ALLOW`),
 //! * outputs are truncated, shell runs time out.
 
 use crate::approver::{Approver, Decision};
@@ -31,8 +32,19 @@ impl Workspace {
     }
 
     /// Resolve `path` (relative to workspace or absolute) and verify the
-    /// result stays inside the workspace. For not-yet-existing files the
-    /// parent is canonicalized and the final component appended.
+    /// result stays inside the workspace.
+    ///
+    /// Resolution is component-wise, like the kernel's: each
+    /// existing component is canonicalized, symlinks are followed
+    /// (bounded, like the kernel's 40), and `..` pops the
+    /// *resolved* prefix. The previous implementation rebuilt the
+    /// path from a canonicalized existing prefix plus a lexical
+    /// suffix, which silently reset to the lexical path whenever
+    /// the suffix was absolute — so `ws/link -> /outside` resolved
+    /// back inside the workspace and writes followed the link out
+    /// (found by the T00 Q10 symlink property test). For
+    /// not-yet-existing tails the components cannot be symlinks,
+    /// so lexical appends there are exact.
     pub fn resolve_inside(&self, path: &str) -> Result<PathBuf, String> {
         let raw = Path::new(path);
         let joined = if raw.is_absolute() {
@@ -40,27 +52,53 @@ impl Workspace {
         } else {
             self.root.join(raw)
         };
-        let resolved = resolve_lexically(&joined);
-        let mut existing = resolved.clone();
-        while !existing.exists() {
-            existing = existing
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("/"));
-            if existing.exists() {
-                break;
+        let joined = if joined.is_absolute() {
+            joined
+        } else {
+            std::env::current_dir()
+                .map(|d| d.join(&joined))
+                .unwrap_or(joined)
+        };
+        let mut queue: std::collections::VecDeque<PathPart> =
+            path_parts(&joined).into_iter().collect();
+        let mut cur = PathBuf::new();
+        let mut links_followed = 0usize;
+        while let Some(part) = queue.pop_front() {
+            match part {
+                PathPart::Anchor(a) => cur = a,
+                PathPart::Parent => {
+                    cur.pop();
+                }
+                PathPart::Name(name) => {
+                    let next = cur.join(&name);
+                    match std::fs::symlink_metadata(&next) {
+                        Ok(md) if md.file_type().is_symlink() => {
+                            links_followed += 1;
+                            if links_followed > 40 {
+                                return Err(format!(
+                                    "path '{path}' has too many symlinks (possible loop)"
+                                ));
+                            }
+                            let target = std::fs::read_link(&next).map_err(|e| {
+                                format!("path '{path}': cannot resolve symlink: {e}")
+                            })?;
+                            for p in path_parts(&target).into_iter().rev() {
+                                queue.push_front(p);
+                            }
+                        }
+                        Ok(_) => {
+                            cur = std::fs::canonicalize(&next).unwrap_or(next);
+                        }
+                        Err(_) => {
+                            cur = next;
+                        }
+                    }
+                }
             }
         }
-        let canon_existing = std::fs::canonicalize(&existing).unwrap_or(existing);
-        let suffix = resolved.strip_prefix(&canon_existing).unwrap_or(&resolved);
-        // Rebuild: canonical existing prefix + remaining suffix components.
-        let mut candidate = canon_existing;
-        for comp in suffix.components() {
-            candidate.push(comp.as_os_str());
-        }
-        let candidate = resolve_lexically(&candidate);
-        if candidate == self.root || candidate.starts_with(&self.root) {
-            Ok(candidate)
+        let root_canon = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        if cur == root_canon || cur.starts_with(&root_canon) {
+            Ok(cur)
         } else {
             Err(format!(
                 "path '{path}' escapes workspace {}",
@@ -70,24 +108,27 @@ impl Workspace {
     }
 }
 
-fn resolve_lexically(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+/// One component of a path being resolved by
+/// [`Workspace::resolve_inside`]; `.` components are dropped.
+enum PathPart {
+    /// Absolute anchor (`/` on unix, prefix/root on windows).
+    Anchor(PathBuf),
+    Parent,
+    Name(std::ffi::OsString),
+}
+
+fn path_parts(p: &Path) -> Vec<PathPart> {
+    let mut out = Vec::new();
     for comp in p.components() {
         match comp {
+            Component::RootDir => out.push(PathPart::Anchor(PathBuf::from("/"))),
+            Component::Prefix(pfx) => out.push(PathPart::Anchor(PathBuf::from(pfx.as_os_str()))),
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
+            Component::ParentDir => out.push(PathPart::Parent),
+            Component::Normal(name) => out.push(PathPart::Name(name.to_os_string())),
         }
     }
-    if out.as_os_str().is_empty() {
-        PathBuf::from("/")
-    } else if out.is_absolute() {
-        out
-    } else {
-        PathBuf::from(".").join(out)
-    }
+    out
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -146,60 +187,8 @@ pub fn worker_gate_error(
     None
 }
 
-/// Whether any process remains in the group whose pgid is `pgid`
-/// (`kill(-pgid, 0)`; EPERM counts as alive, ESRCH as dead).
 #[cfg(unix)]
-fn process_group_alive(pgid: i32) -> bool {
-    if pgid <= 1 {
-        return false;
-    }
-    let rc = unsafe { libc::kill(-pgid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// Terminate the shell child's whole process group: SIGTERM, poll up to
-/// ~2s for the group to disappear, then SIGKILL if anything remains.
-/// The pid may not have been published yet (spawn race) — poll briefly
-/// for it; a poisoned lock is recovered rather than panicking.
-#[cfg(unix)]
-fn terminate_process_group(pid_shared: &Arc<Mutex<Option<i32>>>) {
-    let read_pid = |pid_shared: &Arc<Mutex<Option<i32>>>| -> Option<i32> {
-        match pid_shared.lock() {
-            Ok(slot) => *slot,
-            Err(poisoned) => *poisoned.into_inner(),
-        }
-    };
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    let mut pid = read_pid(pid_shared);
-    while pid.is_none() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-        pid = read_pid(pid_shared);
-    }
-    let Some(pid) = pid else {
-        return;
-    };
-    if pid <= 1 {
-        return;
-    }
-    if !process_group_alive(pid) {
-        // Already exited (e.g. it finished just as the timeout fired).
-        return;
-    }
-    let _ = unsafe { libc::kill(-pid, libc::SIGTERM) };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if !process_group_alive(pid) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if process_group_alive(pid) {
-        let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
-    }
-}
+use crate::sys::process::terminate_process_group;
 
 pub struct LocalTools {
     pub workspace: Arc<Workspace>,
@@ -433,7 +422,7 @@ impl LocalTools {
         let pid_shared = Arc::new(Mutex::new(None::<i32>));
         let pid_for_thread = Arc::clone(&pid_shared);
         let command_owned = command.to_string();
-        let cwd_owned = cwd.clone();
+        let cwd_owned = cwd;
         let handle = std::thread::spawn(move || {
             // Prefer zsh (the macOS default), fall back to bash/sh so the
             // shell tool also works on stock Linux (e.g. minimal containers
@@ -444,37 +433,16 @@ impl LocalTools {
             for shell in SHELL_CANDIDATES {
                 let mut cmd = Command::new(shell);
                 cmd.arg("-lc").arg(&command_owned).current_dir(&cwd_owned);
-                // Strip secret-looking env vars from the child.
-                for (k, _) in std::env::vars_os() {
-                    let name = k.to_string_lossy().to_uppercase();
-                    if name.contains("API_KEY")
-                        || name.contains("SECRET")
-                        || name.contains("TOKEN")
-                        || name.contains("PASSWORD")
-                        || name.contains("PASSWD")
-                        || name.contains("CREDENTIAL")
-                        || name.contains("PRIVATE")
-                        || name.contains("ACCESS_KEY")
-                        || name.contains("DATABASE_URL")
-                        || name.contains("AUTH")
-                        || name.starts_with("AWS_")
-                    {
-                        cmd.env_remove(&k);
-                    }
-                }
+                // Allowlist-only child env (T00 Q6): clears the
+                // inherited env, then re-adds PATH/HOME/LC_*/… plus
+                // any EMBER_SHELL_ENV_ALLOW names. A denylist leaked
+                // e.g. MY_WEIRD_KEY; the allowlist cannot.
+                crate::sys::env::apply_allowlisted_env(&mut cmd);
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
                 #[cfg(unix)]
-                unsafe {
-                    use std::os::unix::process::CommandExt;
-                    cmd.pre_exec(|| {
-                        if libc::setsid() == -1 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
+                crate::sys::process::detach(&mut cmd);
                 match cmd.spawn() {
                     Ok(child) => {
                         child_opt = Some(child);
@@ -491,7 +459,9 @@ impl LocalTools {
                 }
             }
             let Some(child) = child_opt else {
-                let _ = tx.send(Err(last_err.expect("at least one shell candidate tried")));
+                let err = last_err
+                    .unwrap_or_else(|| std::io::Error::other("no shell candidate available"));
+                let _ = tx.send(Err(err));
                 return;
             };
             // Publish the pid before waiting so the waiting thread can
@@ -682,7 +652,7 @@ sync_impl!(EditTool, "edit",
     serde_json::json!({"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"}},"required":["path","old_string","new_string"]}),
     do_edit, true);
 sync_impl!(ShellTool, "shell",
-    "Run a shell command in the workspace with a timeout. Requires approval. Secret-looking env vars are stripped.",
+    "Run a shell command in the workspace with a timeout. Requires approval. Only allowlisted environment variables are inherited (see EMBER_SHELL_ENV_ALLOW).",
     serde_json::json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["command"]}),
     do_shell, true);
 
@@ -732,169 +702,5 @@ pub fn worker_tools(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::approver::{Decision, FixedApprover};
-
-    fn tools(dir: &Path) -> LocalTools {
-        LocalTools {
-            workspace: Arc::new(Workspace::new(dir.to_path_buf())),
-            approver: Arc::new(FixedApprover(Decision::Allow)),
-            db: Db::open(&dir.join("ember-local-test.db")).expect("open test db"),
-            child_max_tool_calls: 40,
-        }
-    }
-
-    #[test]
-    fn worker_gate_root_mutating_none() {
-        assert_eq!(worker_gate_error(false, true, 1, 40), None);
-    }
-
-    #[test]
-    fn worker_gate_root_read_none() {
-        assert_eq!(worker_gate_error(false, false, 1, 40), None);
-        // Root threads skip counting entirely, so even a huge count/cap 0 is fine.
-        assert_eq!(worker_gate_error(false, false, 999, 0), None);
-    }
-
-    #[test]
-    fn worker_gate_worker_mutating_scope_error() {
-        let err = worker_gate_error(true, true, 0, 40).expect("scope error");
-        assert!(
-            err.starts_with("Error: worker threads are read-only"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn worker_gate_worker_read_under_cap_none() {
-        assert_eq!(worker_gate_error(true, false, 1, 40), None);
-        // Exactly at the cap is still allowed.
-        assert_eq!(worker_gate_error(true, false, 40, 40), None);
-    }
-
-    #[test]
-    fn worker_gate_worker_read_over_cap_budget_error() {
-        let err = worker_gate_error(true, false, 41, 40).expect("budget error");
-        assert!(
-            err.starts_with("Error: worker tool-call budget exceeded"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn worker_gate_worker_read_cap_zero_budget_error() {
-        // Cap 0 means zero reads allowed: the first read errors.
-        let err = worker_gate_error(true, false, 1, 0).expect("budget error");
-        assert!(
-            err.starts_with("Error: worker tool-call budget exceeded"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn read_write_edit_search_roundtrip_and_escape_rejected() {
-        let dir = tempfile::tempdir().expect("td");
-        let t = tools(dir.path());
-        let w = t.do_write(
-            &serde_json::json!({"path":"a/b.txt","content":"hello ember\nsecond line\n"}),
-        );
-        assert!(w.starts_with("Wrote"), "{w}");
-        let r = t.do_read(&serde_json::json!({"path":"a/b.txt"}));
-        assert!(r.contains("hello ember"), "{r}");
-        let e = t.do_edit(
-            &serde_json::json!({"path":"a/b.txt","old_string":"second","new_string":"third"}),
-        );
-        assert!(e.starts_with("Edited"), "{e}");
-        let s = t.do_search(&serde_json::json!({"query":"third"}));
-        assert!(s.contains("b.txt:2"), "{s}");
-        let escape = t.do_read(&serde_json::json!({"path":"../outside.txt"}));
-        assert!(escape.starts_with("Error:"), "{escape}");
-        let abs_escape =
-            t.do_write(&serde_json::json!({"path":"/tmp/ember-escape.txt","content":"x"}));
-        assert!(abs_escape.starts_with("Error:"), "{abs_escape}");
-    }
-
-    #[cfg(unix)]
-    fn pid_is_alive(pid: i32) -> bool {
-        if pid <= 0 {
-            return false;
-        }
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            return true;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-
-    #[cfg(unix)]
-    fn read_pid_file(path: &Path) -> i32 {
-        let content = std::fs::read_to_string(path).expect("pid file written");
-        content
-            .trim()
-            .parse::<i32>()
-            .expect("pid file parses as pid")
-    }
-
-    #[cfg(unix)]
-    fn assert_pid_dead(pid: i32, what: &str) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if !pid_is_alive(pid) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            !pid_is_alive(pid),
-            "{what} pid {pid} still alive (kill(pid,0) did not report ESRCH)"
-        );
-    }
-
-    #[test]
-    fn shell_normal_command_returns_exit_code_0() {
-        let dir = tempfile::tempdir().expect("td");
-        let t = tools(dir.path());
-        let out = t.do_shell(&serde_json::json!({"command": "echo hello-ember"}));
-        assert!(out.starts_with("exit_code=0"), "{out}");
-        assert!(out.contains("hello-ember"), "{out}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn shell_timeout_kills_leader() {
-        let dir = tempfile::tempdir().expect("td");
-        let t = tools(dir.path());
-        let start = std::time::Instant::now();
-        let out = t.do_shell(
-            &serde_json::json!({"command": "echo $$ > pid.txt; sleep 30", "timeout_secs": 1}),
-        );
-        let elapsed = start.elapsed();
-        assert!(out.contains("timed out"), "{out}");
-        assert!(out.contains("process group was terminated"), "{out}");
-        assert!(!out.contains("may still be running"), "{out}");
-        assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}: {out}");
-        let pid = read_pid_file(&dir.path().join("pid.txt"));
-        assert_pid_dead(pid, "leader");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn shell_timeout_kills_grandchild() {
-        let dir = tempfile::tempdir().expect("td");
-        let t = tools(dir.path());
-        let start = std::time::Instant::now();
-        let out = t.do_shell(
-            &serde_json::json!({"command": "sleep 30 & echo $! > grandchild_pid.txt; echo $$ > pid.txt; wait", "timeout_secs": 1}),
-        );
-        let elapsed = start.elapsed();
-        assert!(out.contains("timed out"), "{out}");
-        assert!(out.contains("process group was terminated"), "{out}");
-        assert!(!out.contains("may still be running"), "{out}");
-        assert!(elapsed < Duration::from_secs(15), "took {elapsed:?}: {out}");
-        let leader = read_pid_file(&dir.path().join("pid.txt"));
-        let grandchild = read_pid_file(&dir.path().join("grandchild_pid.txt"));
-        assert_ne!(leader, grandchild);
-        assert_pid_dead(leader, "leader");
-        assert_pid_dead(grandchild, "grandchild");
-    }
-}
+#[path = "local_tests.rs"]
+mod tests;

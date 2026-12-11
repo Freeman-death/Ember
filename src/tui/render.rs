@@ -1279,13 +1279,13 @@ pub fn render(app: &App, area: Rect) -> Buffer {
             Overlay::Model(picker) => render_model(&mut buf, area, pal, picker),
             Overlay::Context { scroll } => {
                 if let Some(snap) = &app.context_snapshot {
-                    render_context(&mut buf, area, pal, app, snap, *scroll)
+                    render_context(&mut buf, area, pal, app, snap, *scroll);
                 }
             }
             Overlay::Usage { scroll } => render_usage(&mut buf, area, pal, app, *scroll),
             Overlay::Sessions { selected } => render_sessions(&mut buf, area, pal, app, *selected),
             Overlay::Memory { selected, expanded } => {
-                render_memory(&mut buf, area, pal, app, *selected, *expanded)
+                render_memory(&mut buf, area, pal, app, *selected, *expanded);
             }
             Overlay::Lines {
                 title,

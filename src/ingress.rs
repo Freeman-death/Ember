@@ -19,7 +19,7 @@
 //!   gateway token or bot token is ever consulted here.
 //! * Startup refuses to run without a token of at least 16 characters.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -370,6 +370,9 @@ fn handle_telegram(
 }
 
 /// Read one HTTP/1.1 request (Content-Length only; chunked is rejected).
+/// Kept for `security_service`, which still uses this parser; the
+/// ingress `serve` above runs on axum since T00 Q8 and does not
+/// call this. Removal lands with the Q11 security-feature freeze.
 /// Returns None on EOF/garbage — the caller simply closes the connection.
 pub fn read_request(stream: &mut std::net::TcpStream) -> Option<HttpRequest> {
     stream
@@ -435,55 +438,211 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Accept loop: one thread per connection. `stop` lets tests shut the
-/// fixture down cleanly; the real binary never sets it.
+/// Default per-request timeout for [`serve`]: a client that stalls
+/// mid-request (slowloris-style trickle) is cut off after this long.
+/// Matches the old hand-written parser's 10s read timeout.
+pub const REQUEST_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Clone)]
+struct AppState {
+    store: Arc<CallbackStore>,
+    config: Arc<IngressConfig>,
+}
+
+fn into_axum_response(resp: HttpResponse) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = axum::http::StatusCode::from_u16(resp.status)
+        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        resp.body,
+    )
+        .into_response()
+}
+
+/// axum adapter: converts a real HTTP request into the pure
+/// [`HttpRequest`] and delegates to [`handle`], preserving its
+/// exact semantics (auth before routing, idempotency, status
+/// codes). The whole router is this one fallback handler so the
+/// auth-first ordering of `handle` is unchanged.
+async fn axum_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    let method = req.method().as_str().to_string();
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    let headers: Vec<(String, String)> = req
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    // Cap collection at MAX_BODY_LEN + 1: anything larger is the
+    // same 413 `handle` would produce for an oversized body.
+    let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY_LEN + 1).await {
+        Ok(b) => b,
+        Err(_) => return into_axum_response(HttpResponse::error(413, "payload too large")),
+    };
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+    let resp = handle(
+        &state.store,
+        &state.config,
+        &HttpRequest {
+            method,
+            path,
+            headers,
+            body,
+        },
+    );
+    into_axum_response(resp)
+}
+
+/// Serve the ingress on a real HTTP stack (axum/hyper, T00 Q8).
+///
+/// Signature unchanged from the hand-written parser era: a std
+/// `TcpListener`, the store/config arcs, and a stop flag tests can
+/// flip to shut the server down (graceful shutdown). Internally a
+/// current-thread tokio runtime drives axum on this thread, so
+/// callers keep spawning it on a plain std thread.
 pub fn serve(
     listener: TcpListener,
     store: Arc<CallbackStore>,
     config: Arc<IngressConfig>,
     stop: Arc<AtomicBool>,
 ) {
-    listener.set_nonblocking(true).ok();
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let store = Arc::clone(&store);
-                let config = Arc::clone(&config);
-                std::thread::spawn(move || {
-                    // Accepted sockets may inherit O_NONBLOCK from the
-                    // listener on BSD/macOS; the reader expects blocking.
-                    let _ = stream.set_nonblocking(false);
-                    if let Some(req) = read_request(&mut stream) {
-                        let resp = handle(&store, &config, &req);
-                        let reason = match resp.status {
-                            200 => "OK",
-                            202 => "Accepted",
-                            400 => "Bad Request",
-                            401 => "Unauthorized",
-                            403 => "Forbidden",
-                            404 => "Not Found",
-                            409 => "Conflict",
-                            413 => "Payload Too Large",
-                            _ => "Internal Server Error",
-                        };
-                        let out = format!(
-                            "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            resp.status,
-                            reason,
-                            resp.body.len(),
-                            resp.body
-                        );
-                        let _ = stream.write_all(out.as_bytes());
-                        let _ = stream.flush();
-                    }
-                });
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+    serve_with_request_timeout(
+        listener,
+        store,
+        config,
+        stop,
+        Duration::from_secs(REQUEST_TIMEOUT_SECS),
+    );
+}
+
+/// [`serve`] with an explicit per-request timeout (slow-client
+/// cut-off). Tests use a short timeout for the slowloris case.
+pub fn serve_with_request_timeout(
+    listener: TcpListener,
+    store: Arc<CallbackStore>,
+    config: Arc<IngressConfig>,
+    stop: Arc<AtomicBool>,
+    timeout: Duration,
+) {
+    use axum::extract::DefaultBodyLimit;
+    use tower_http::timeout::TimeoutLayer;
+
+    let _ = listener.set_nonblocking(true);
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ember-ingress: cannot start tokio runtime: {e}");
+            return;
         }
+    };
+    let app = axum::Router::new()
+        .fallback(axum_handler)
+        .layer(DefaultBodyLimit::max(MAX_BODY_LEN))
+        .layer(TimeoutLayer::with_status_code(
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            timeout,
+        ))
+        .with_state(AppState { store, config });
+    runtime.block_on(async move {
+        let tokio_listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("ember-ingress: cannot convert listener: {e}");
+                return;
+            }
+        };
+        let shutdown = async move {
+            while !stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if let Err(e) = axum::serve(tokio_listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+        {
+            eprintln!("ember-ingress: server error: {e}");
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    fn pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = std::net::TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    #[test]
+    fn read_request_parses_content_length_body() {
+        let (mut client, mut server) = pair();
+        client
+            .write_all(b"POST /v1/callbacks HTTP/1.1\r\nhost: x\r\nContent-Length: 5\r\nx-custom: AbC\r\n\r\nhello")
+            .expect("write");
+        let req = read_request(&mut server).expect("parsed");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/v1/callbacks");
+        assert_eq!(req.body, "hello");
+        assert_eq!(req.header("X-CUSTOM"), Some("AbC"));
+        assert_eq!(req.header("content-length"), Some("5"));
+    }
+
+    #[test]
+    fn read_request_oversized_content_length_is_capped() {
+        let (mut client, mut server) = pair();
+        client
+            .write_all(
+                b"POST /v1/callbacks HTTP/1.1\r\nhost: x\r\ncontent-length: 70000\r\n\r\nshort",
+            )
+            .expect("write");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown");
+        let req = read_request(&mut server).expect("parsed");
+        assert_eq!(req.body, "short");
+    }
+
+    #[test]
+    fn read_request_garbage_is_none() {
+        let (mut client, mut server) = pair();
+        client.write_all(b"garbage\r\n\r\n").expect("write");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown");
+        assert!(read_request(&mut server).is_none());
+    }
+
+    #[test]
+    fn read_request_oversized_headers_rejected() {
+        let (mut client, mut server) = pair();
+        let writer = std::thread::spawn(move || {
+            let _ = client.write_all(&vec![b'a'; 200_000]);
+        });
+        assert!(read_request(&mut server).is_none());
+        let _ = writer.join();
+    }
+
+    #[test]
+    fn read_request_eof_is_none() {
+        let (client, mut server) = pair();
+        drop(client);
+        assert!(read_request(&mut server).is_none());
     }
 }

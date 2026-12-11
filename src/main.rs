@@ -11,6 +11,24 @@
 //! - `--version`          print the ember version and exit
 //! - `__job-worker ...`   detached worker process for `run_delayed_job` (internal)
 
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::dbg_macro,
+    unsafe_op_in_unsafe_fn
+)]
+// T00 Q2 selective pedantic lints (whole pedantic group not enabled).
+// `needless_pass_by_value` is deferred to Q5/Q8: current sites are
+// mostly pub `serve`/tool-constructor signatures those items rewrite.
+#![deny(
+    clippy::redundant_clone,
+    clippy::inefficient_to_string,
+    clippy::semicolon_if_nothing_returned
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 use ember::agent::{Session, TurnStats};
 use ember::approver::PolicyApprover;
 use ember::config::{
@@ -197,13 +215,22 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     Ok(cli)
 }
 
-fn build_config(cli: &Cli) -> Result<AppConfig, ember::security::ScopeError> {
+/// `build_config` error type: the security `ScopeError` when the
+/// `security` feature is compiled in, an infallible `String` when
+/// it is not (the mode-separation guard below is compiled out).
+#[cfg(feature = "security")]
+type BuildConfigError = ember::security::ScopeError;
+#[cfg(not(feature = "security"))]
+type BuildConfigError = String;
+
+fn build_config(cli: &Cli) -> Result<AppConfig, BuildConfigError> {
     let data_dir = resolve_data_dir();
     let db_path = resolve_db_path(&data_dir);
     // Reciprocal mode-separation guard (P5 M1 B2): personal entrypoints
     // refuse before reading personal settings or creating the data dir
     // when the configured personal roots overlap the security roots.
     // A no-op when security mode is unused (disjoint sibling defaults).
+    #[cfg(feature = "security")]
     ember::security::assert_mode_separation(
         &data_dir,
         &db_path,
@@ -598,6 +625,18 @@ fn snippet_from_message_json(json: &str) -> String {
     }
 }
 
+/// Lock the shared TUI app, recovering from poison (the app state
+/// stays consistent under the mutex; a panicked holder must not
+/// take the UI loop down with it).
+fn lock_app(
+    app: &std::sync::Arc<std::sync::Mutex<ember::tui::App>>,
+) -> std::sync::MutexGuard<'_, ember::tui::App> {
+    match app.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// P4 M3 ratatui host loop. Threading (§10 resolved in the TUI layer):
 /// `Session` is `!Send` upstream, so the turn-driving future runs as a
 /// `spawn_local` task on this (LocalSet) task and owns the session
@@ -727,7 +766,7 @@ async fn run_tui(
             }
             let mut key_effects: Vec<Effect> = Vec::new();
             {
-                let mut guard = ui_app.lock().expect("app mutex poisoned");
+                let mut guard = lock_app(&ui_app);
                 while let Ok(ev) = ui_rx.try_recv() {
                     guard.update(AppInput::Ui(ev));
                 }
@@ -764,7 +803,7 @@ async fn run_tui(
             }
             let _ = terminal.draw(|f| {
                 let area = f.area();
-                let guard = ui_app.lock().expect("app mutex poisoned");
+                let guard = lock_app(&ui_app);
                 *f.buffer_mut() = ember::tui::render::render(&guard, area);
                 if let Some(pos) = ember::tui::render::cursor_position(&guard, area) {
                     f.set_cursor_position(pos);
@@ -772,7 +811,7 @@ async fn run_tui(
             });
             // Wait briefly for the next key (bounds redraw latency).
             if let Ok(k) = key_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                let mut guard = ui_app.lock().expect("app mutex poisoned");
+                let mut guard = lock_app(&ui_app);
                 for eff in guard.update(AppInput::Key(k)) {
                     match eff {
                         Effect::ApprovalDecision(allow) => {
@@ -822,7 +861,9 @@ async fn run_tui(
             if let Some(eff) = queued.pop_front() {
                 match eff {
                     Effect::SendPrompt(prompt) => {
-                        let mut s = session_opt.take().expect("session idle");
+                        let Some(mut s) = session_opt.take() else {
+                            continue;
+                        };
                         let tx = ui_tx.clone();
                         turn = Some(tokio::task::spawn_local(async move {
                             if let Err(e) = s.send_and_drive(&prompt).await {
@@ -839,13 +880,9 @@ async fn run_tui(
                         continue;
                     }
                     other => {
-                        // Handled below with the session present.
-                        queued.push_front(other);
-                        // Fall through to the receive select with a
-                        // synthetic immediate handling:
-                        let eff = queued.pop_front().expect("queued");
+                        // Handled here with the session present.
                         handle_idle_effect(
-                            eff,
+                            other,
                             session_opt.as_ref(),
                             &selection_handle,
                             &config_handle,
@@ -866,7 +903,9 @@ async fn run_tui(
                         if turn.is_some() || session_opt.is_none() {
                             queued.push_back(Effect::SendPrompt(prompt));
                         } else {
-                            let mut s = session_opt.take().expect("session idle");
+                            let Some(mut s) = session_opt.take() else {
+                                continue;
+                            };
                             let tx = ui_tx.clone();
                             turn = Some(tokio::task::spawn_local(async move {
                                 if let Err(e) = s.send_and_drive(&prompt).await {
@@ -1101,9 +1140,7 @@ async fn run_repl(session: &mut Session) -> i32 {
                 println!("provider: {}", s.provider_id);
                 println!(
                     "model: {}",
-                    s.model_id
-                        .clone()
-                        .unwrap_or_else(|| "<first catalog entry>".into())
+                    s.model_id.as_deref().unwrap_or("<first catalog entry>")
                 );
                 println!("thread: {}", session.thread_id());
                 println!("workspace: {}", session.config.workspace.display());
@@ -1182,7 +1219,7 @@ async fn run_repl(session: &mut Session) -> i32 {
                         Ok(true) => {
                             println!(
                                 "skill {name} activated for this thread; applies from next resolve"
-                            )
+                            );
                         }
                         Ok(false) => println!("skill {name} is already active for this thread"),
                         Err(e) => println!("failed to activate skill {name}: {e}"),
@@ -1225,12 +1262,15 @@ async fn run_async(cli: Cli) -> i32 {
     let config = match build_config(&cli) {
         Ok(c) => c,
         Err(e) => {
+            #[cfg(feature = "security")]
             eprintln!(
                 "personal: {} code={} next: {}",
                 e,
                 e.code(),
                 e.next_action()
             );
+            #[cfg(not(feature = "security"))]
+            eprintln!("personal: {e}");
             return 1;
         }
     };
@@ -1357,6 +1397,8 @@ fn run_workflow_cli(args: &[String]) -> i32 {
     let db_path = resolve_db_path(&data_dir);
     // Reciprocal mode-separation guard (P5 M1 B2): workflow bypasses
     // build_config, so refuse here before Db::open creates anything.
+    // (Compiled out without the `security` feature, T00 Q11.)
+    #[cfg(feature = "security")]
     if let Err(e) = ember::security::assert_mode_separation(
         &data_dir,
         &db_path,
@@ -1498,6 +1540,7 @@ fn run_workflow_cli(args: &[String]) -> i32 {
 /// content) to the separate security database. In M1 it never opens
 /// evidence bytes: `validate-scope` proves the gate and the reference to
 /// the authorized path, and opens nothing.
+#[cfg(feature = "security")]
 fn run_security_cli(args: &[String]) -> i32 {
     use ember::security::{
         assert_mode_separation, load_security_settings, Clock, ExpectedScope, FixedClock,
@@ -1754,8 +1797,15 @@ fn main() {
     }
     // P5 security mode (M1): intercepted before parse_cli/agent runtime,
     // like `workflow`. Never resolves personal credentials or personal Db.
+    // T00 Q11: frozen behind the `security` cargo feature (default off).
+    #[cfg(feature = "security")]
     if args.get(1).map(|s| s.as_str()) == Some("security") {
         std::process::exit(run_security_cli(&args[2..]));
+    }
+    #[cfg(not(feature = "security"))]
+    if args.get(1).map(|s| s.as_str()) == Some("security") {
+        eprintln!("ember: security mode is not compiled in (build with --features security)");
+        std::process::exit(2);
     }
     // P2 workflow mode: must not start the agent runtime.
     if args.get(1).map(|s| s.as_str()) == Some("workflow") {
@@ -1782,10 +1832,16 @@ fn main() {
     let update_args = cli.update.then_some((cli.update_check, cli.update_force));
     // Keep referenced constants honest about the default provider wiring.
     let _ = SCRIPTED_MODEL_ID;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime");
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ember: cannot start tokio runtime: {e}");
+            std::process::exit(2);
+        }
+    };
     let local = tokio::task::LocalSet::new();
     let code = local.block_on(&runtime, async move {
         match update_args {

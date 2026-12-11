@@ -1,0 +1,30 @@
+[package]
+name = "ember-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+ember = { path = ".." }
+
+[[bin]]
+name = "skill_frontmatter"
+path = "targets/skill_frontmatter.rs"
+
+[[bin]]
+name = "workflow_manifest"
+path = "targets/workflow_manifest.rs"
+
+[workspace]
+members = ["."]
+
+[profile.dev]
+opt-level = 1
+debug = true
+debug-assertions = true
+overflow-checks = true

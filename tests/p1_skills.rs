@@ -195,7 +195,7 @@ fn catalogue_without_body_until_activation() {
             approver: Arc::new(CountingApprover::default()),
             child_max_tool_calls: 40,
             data_dir: h.session.config.data_dir.clone(),
-            system_slot: h.session.system_slot.clone(),
+            stop_sender: h.session.stop_sender.clone(),
         };
         use infinity_agent_core::system::ThreadConfigSource as _;
         let cfg = src
@@ -276,7 +276,7 @@ async fn resolved_root_prompt(h: &Harness) -> String {
         approver: Arc::new(CountingApprover::default()),
         child_max_tool_calls: 40,
         data_dir: h.session.config.data_dir.clone(),
-        system_slot: h.session.system_slot.clone(),
+        stop_sender: h.session.stop_sender.clone(),
     };
     use infinity_agent_core::system::ThreadConfigSource as _;
     let cfg = src

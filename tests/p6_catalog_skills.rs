@@ -2,6 +2,8 @@
 //! (P6-02) and first-party skills pack foundations (P6-01).
 //! Fixtures only — no installs, no downloads, no network.
 
+#![cfg(feature = "security")]
+
 use std::path::Path;
 
 use ember::security::{ExpectedScope, FixedClock, SecurityDb};
@@ -199,7 +201,7 @@ fn catalog_unknown_permission_and_bad_limits_refused() {
     );
     assert_eq!(
         parse_err(&mutated_entry(|e| {
-            e["resource_limits"]["memory_bytes"] = serde_json::json!(u64::MAX)
+            e["resource_limits"]["memory_bytes"] = serde_json::json!(u64::MAX);
         }))
         .code(),
         "CATALOG_ENTRY_INVALID"

@@ -14,6 +14,8 @@
 //! (7) bind-address validation: loopback/private literals only, wildcard/
 //! public refused fail-closed at the library and in the binary.
 
+#![cfg(feature = "security")]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -404,7 +406,7 @@ fn p7_retry_cap_lands_in_visible_dead_letter_after_exactly_max_attempts() {
     let out = s
         .submit(TENANT, "k-retry", &submit_req("k-retry"), 3, 100, 100)
         .expect("submit");
-    let job_id = out.job.job_id.clone();
+    let job_id = out.job.job_id;
 
     // Attempt 1 at t=100 fails transiently; backoff (5s) gates re-claim.
     let c1 = s.claim_next(TENANT, 4, 100).expect("claim").expect("job");

@@ -7,6 +7,7 @@ use ember::store::Db;
 use ember::workflow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn fixture_app() -> (TempDir, Db, PathBuf, PathBuf) {
@@ -68,6 +69,39 @@ fn sha256_known_vectors() {
     assert_eq!(
         workflow::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    // NIST multi-block vector: 1,000,000 x 'a' (T00 Q3).
+    assert_eq!(
+        workflow::sha256_hex(&vec![b'a'; 1_000_000]),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
+/// T00 Q3 golden: the revision hash of a fixed manifest must be
+/// byte-identical before/after replacing the hand-rolled SHA-256 with
+/// the `sha2` crate. Value computed from the pre-refactor canonical
+/// encoding `path \0 size \0 sha256 \n` (verified against hashlib).
+#[test]
+fn revision_hash_golden_unchanged() {
+    let entries = vec![
+        workflow::ManifestEntry {
+            path: "a.txt".into(),
+            size: 6,
+            sha256: workflow::sha256_hex(b"hello\n"),
+        },
+        workflow::ManifestEntry {
+            path: "dir/b.txt".into(),
+            size: 5,
+            sha256: workflow::sha256_hex(b"world"),
+        },
+    ];
+    assert_eq!(
+        entries[0].sha256,
+        "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
+    );
+    assert_eq!(
+        workflow::revision_hash(&entries),
+        "e111c20d475b24eb6a398cb56670f42c7ba8558f18409c3281dbf71acf714355"
     );
 }
 
@@ -828,4 +862,121 @@ fn binary_cli_pilot_end_to_end() {
     assert!(ok, "{out}");
     assert!(out.contains(&format!("artifact_revision={rev}")), "{out}");
     assert!(out.contains("status=deployed"), "{out}");
+}
+
+/// Restores process env vars on drop so env-mutating tests below cannot
+/// leak settings into (or read stale ones from) a sibling test.
+struct EnvRestore(Vec<(&'static str, Option<String>)>);
+
+impl EnvRestore {
+    fn capture(names: &[&'static str]) -> Self {
+        Self(names.iter().map(|n| (*n, std::env::var(n).ok())).collect())
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (name, value) in &self.0 {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+fn run_log(ev: &ember::store::WorkflowEvidenceRecord) -> String {
+    let path = ev.log_path.as_ref().expect("log path recorded");
+    std::fs::read_to_string(path).expect("read evidence log")
+}
+
+// T00b A3: workflow test commands inherit only the allowlisted env:
+// CARGO_HOME is absent by default and present when added to
+// EMBER_SHELL_ENV_ALLOW.
+#[test]
+fn test_command_env_allowlist() {
+    let _restore = EnvRestore::capture(&["EMBER_SHELL_ENV_ALLOW", "CARGO_HOME"]);
+    std::env::set_var("CARGO_HOME", "/q6/real-cargo-home");
+    std::env::remove_var("EMBER_SHELL_ENV_ALLOW");
+
+    let echo_cargo_home = "printf '%s' \"$CARGO_HOME\"";
+
+    // Default allowlist: CARGO_HOME is dropped, so the command sees "".
+    {
+        let (_tmp, db, app, store) = fixture_app();
+        let run = workflow::create_run(&db, "app", "env default", "builder-1").expect("create");
+        workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+        let ev = workflow::run_test_evidence(
+            &db,
+            &run,
+            echo_cargo_home,
+            &app,
+            &store.join("evidence"),
+            &WorkflowConfig::default(),
+        )
+        .expect("default-env test evidence");
+        assert_eq!(ev.status, "pass", "log: {}", run_log(&ev));
+        let log = run_log(&ev);
+        assert!(
+            !log.contains("/q6/real-cargo-home"),
+            "CARGO_HOME must not leak into the default env: {log:?}"
+        );
+    }
+
+    // Extended allowlist: the exact name is inherited.
+    {
+        std::env::set_var("EMBER_SHELL_ENV_ALLOW", "CARGO_HOME");
+        let (_tmp, db, app, store) = fixture_app();
+        let run = workflow::create_run(&db, "app", "env extended", "builder-1").expect("create");
+        workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+        let ev = workflow::run_test_evidence(
+            &db,
+            &run,
+            echo_cargo_home,
+            &app,
+            &store.join("evidence"),
+            &WorkflowConfig::default(),
+        )
+        .expect("extended-env test evidence");
+        assert_eq!(ev.status, "pass", "log: {}", run_log(&ev));
+        assert!(
+            run_log(&ev).contains("/q6/real-cargo-home"),
+            "allowlisted CARGO_HOME must be inherited: {:?}",
+            run_log(&ev)
+        );
+    }
+}
+
+// T00b A4: `sleep 30` under a 1s deadline fails fast with exit -1 and a
+// "timed out after Ns" log line instead of blocking the workflow.
+#[test]
+fn test_command_timeout_kills_group_and_records_failure() {
+    let _restore = EnvRestore::capture(&["EMBER_WORKFLOW_TEST_TIMEOUT_SECS"]);
+    std::env::set_var("EMBER_WORKFLOW_TEST_TIMEOUT_SECS", "1");
+
+    let (_tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "timeout", "builder-1").expect("create");
+    workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+    let started = Instant::now();
+    let ev = workflow::run_test_evidence(
+        &db,
+        &run,
+        "sleep 30",
+        &app,
+        &store.join("evidence"),
+        &WorkflowConfig::default(),
+    )
+    .expect("timed-out test evidence is recorded, not an error");
+    let elapsed = started.elapsed();
+    assert_eq!(ev.status, "fail");
+    assert_eq!(ev.exit_code, Some(-1));
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "timeout not enforced (took {elapsed:?})"
+    );
+    let log = run_log(&ev);
+    assert!(
+        log.contains("timed out after 1s"),
+        "timeout line missing from log: {log:?}"
+    );
 }

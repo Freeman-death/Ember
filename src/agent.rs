@@ -26,7 +26,7 @@ use infinity_agent_core::traits::ConversationStore as _;
 use infinity_agent_core::ThreadId;
 use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, UserContent};
 use infinity_provider_protocol::Usage;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,10 +65,11 @@ pub type EmberSystem = LaunchingSystem<SqliteConversationStore, SqliteStateStore
 
 /// Shared slot holding the running system. `LaunchingSystem` is not
 /// `Clone` (it owns the router task handle), so the one system instance
-/// lives here after `Session::start` builds it: the `stop_child` tool
-/// (via `tools::all_tools`), the budget supervisor, and `Session` itself
-/// all borrow it from this slot. `None` only before start completes and
-/// after `Session::shutdown` takes the system out to wind it down.
+/// lives here after `Session::start` builds it: the budget supervisor,
+/// the stop-child control task, and `Session` itself all borrow it
+/// from this slot (the `stop_child` *tool* only sends on a channel —
+/// T00 Q7). `None` only before start completes and after
+/// `Session::shutdown` takes the system out to wind it down.
 pub type SystemSlot = Arc<Mutex<Option<EmberSystem>>>;
 
 pub const WORKER_PREAMBLE: &str = "\
@@ -79,6 +80,11 @@ parent with close_thread (report_to_parent: ...) or report_to_parent.";
 
 pub struct Session {
     pub system_slot: SystemSlot,
+    /// Send half of the stop-child control channel (T00 Q7): the
+    /// receiver is driven by a LocalSet task spawned in
+    /// `Session::start` that owns interrupt delivery on the
+    /// non-`Send` system. Cloned into per-thread `stop_child` tools.
+    pub stop_sender: tools::subagent::StopChildSender,
     pub handle: ThreadHandle,
     pub db: Db,
     pub selection: Arc<Mutex<ModelSelection>>,
@@ -117,7 +123,7 @@ pub struct EmberThreadConfigSource {
     pub approver: Arc<dyn Approver>,
     pub child_max_tool_calls: u64,
     pub data_dir: PathBuf,
-    pub system_slot: SystemSlot,
+    pub stop_sender: tools::subagent::StopChildSender,
 }
 
 /// Byte lengths of the resolve-time prompt sections (P4 §3 `/context`:
@@ -234,7 +240,7 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
                 self.db.clone(),
                 self.data_dir.clone(),
                 self.child_max_tool_calls,
-                self.system_slot.clone(),
+                self.stop_sender.clone(),
             );
             Ok(ThreadConfig {
                 tools: tools.into_iter().map(Rc::from).collect(),
@@ -589,8 +595,7 @@ async fn supervisor_loop(system_slot: SystemSlot, db: Db, root_id: String, budge
             // events continuously, and an unbounded drain would chase them
             // forever without ever reaching the budget check below.
             let mut channel_closed = false;
-            {
-                let track = trackers.get_mut(child_id).expect("tracker inserted");
+            if let Some(track) = trackers.get_mut(child_id) {
                 let mut drained: u32 = 0;
                 loop {
                     if drained >= 128 {
@@ -618,10 +623,10 @@ async fn supervisor_loop(system_slot: SystemSlot, db: Db, root_id: String, budge
             // Rounds and tokens are counted authoritatively by
             // CountingProvider at invoke time and persisted into
             // thread_scopes; event-tracked counts are only fallbacks.
-            let (tracked_rounds, tracked_tokens) = {
-                let track = trackers.get(child_id).expect("tracker inserted");
-                (track.rounds, track.total_tokens)
-            };
+            let (tracked_rounds, tracked_tokens) = trackers
+                .get(child_id)
+                .map(|track| (track.rounds, track.total_tokens))
+                .unwrap_or((0, 0));
             let rounds = db_rounds.max(tracked_rounds);
             let total_tokens = db_tokens.max(tracked_tokens);
             let elapsed_secs = now_unix().saturating_sub(spawned_at);
@@ -791,18 +796,22 @@ impl Session {
             db: db.clone(),
         };
         let workspace = Arc::new(tools::local::Workspace::new(config.workspace.clone()));
-        // The system slot is shared with the per-thread config source (the
-        // root `stop_child` tool borrows the system from it), the budget
-        // supervisor, and this Session. It is filled right after `start()`
-        // and root attach-or-launch below.
+        // The system slot is shared with the budget supervisor and
+        // this Session (and the stop-child control task below). It is
+        // filled right after `start()` and root attach-or-launch
+        // below. Per-thread `stop_child` tools never see the slot:
+        // they hold only the send half of this control channel
+        // (T00 Q7), whose receiver runs in a LocalSet task.
         let system_slot: SystemSlot = Arc::new(Mutex::new(None));
+        let (stop_tx, mut stop_rx) =
+            tokio::sync::mpsc::unbounded_channel::<tools::subagent::StopChildRequest>();
         let thread_config_source = EmberThreadConfigSource {
             db: db.clone(),
             workspace,
             approver,
             child_max_tool_calls: config.budget.child_max_tool_calls,
             data_dir: config.data_dir.clone(),
-            system_slot: system_slot.clone(),
+            stop_sender: stop_tx.clone(),
         };
         let system = AgentSystemBuilder::new_local(
             SqliteConversationStore::with_limits(
@@ -871,8 +880,40 @@ impl Session {
                 supervisor_loop(slot, db_clone, root_clone, budget).await;
             });
         }
+        // Stop-child control task (T00 Q7): owns interrupt delivery
+        // on the !Send system for the process lifetime. The slot
+        // guard is held across the interrupt awaits on purpose (sole
+        // owner of the system; other slot users use try_lock)
+        // — the same discipline the former in-tool spawn_local had.
+        {
+            let slot = system_slot.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(req) = stop_rx.recv().await {
+                    let present = {
+                        let guard = match slot.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        match guard.as_ref() {
+                            Some(system) => {
+                                let tid = ThreadId::from(req.thread_id.clone());
+                                if let Ok(Some(handle)) = system.thread_handle(&tid).await {
+                                    let _ = handle
+                                        .send_user_text("interrupt: stop requested by parent")
+                                        .await;
+                                }
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    let _ = req.reply.send(present);
+                }
+            });
+        }
         Ok(Session {
             system_slot,
+            stop_sender: stop_tx,
             handle,
             db,
             selection,
@@ -1047,7 +1088,7 @@ impl Session {
                 self.db.clone(),
                 self.config.data_dir.clone(),
                 self.config.budget.child_max_tool_calls,
-                self.system_slot.clone(),
+                self.stop_sender.clone(),
             )
             .iter()
             .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))
@@ -1276,6 +1317,16 @@ impl Session {
     /// `child_timeout_secs`), wait for them to finish, then drive
     /// continuation turn(s) for their reports.
     ///
+    /// A child can finish *inside* the parent's turn (spawned and closed
+    /// before this function's first post-turn check), in which case the
+    /// open-children poll would see nothing even though the child's
+    /// report is queued for the parent. Closing the child is not the
+    /// observable end state — the report reaching the parent's persisted
+    /// history is. Each child first observed by this call is therefore
+    /// drained by one continuation turn after it closes, so the report is
+    /// consumed before returning (T00b A2; regression:
+    /// `spawn_worker_closed_before_parent_turn_end_still_delivers_report`).
+    ///
     /// Continuation attempts use a short timeout around `drive_turn`.
     /// That is safe here because `ThreadHandle::recv` is
     /// timeout-cancel-safe: upstream `handle.rs:100-102`
@@ -1296,6 +1347,16 @@ impl Session {
     pub async fn drive_until_quiet(
         &mut self,
     ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
+        // All child IDs (open + closed) before the first drive. A child
+        // spawned during the drive can close *and* complete its report
+        // round before the parent's turn ends, leaving that round's events
+        // buffered on the parent handle when `drive_turn` returns at the
+        // ack round. Neither the open-children poll nor `system_is_idle`
+        // observes buffered events, so a child first seen by this call is
+        // owed exactly one drain turn even when nothing looks live (T00b
+        // A2; regression:
+        // `spawn_worker_closed_before_parent_turn_end_still_delivers_report`).
+        let mut seen: HashSet<String> = self.all_child_ids();
         let mut merged = self.drive_turn().await?;
         if self.interrupted_turn.load(Ordering::SeqCst) {
             return Ok(merged);
@@ -1303,34 +1364,61 @@ impl Session {
         let wait_bound = Duration::from_secs(self.config.budget.child_timeout_secs.max(0) as u64);
         let deadline = Instant::now() + wait_bound;
         'outer: loop {
-            let mut waited_for_children = false;
+            // Wait for every open child to close.
             while !self.open_children_of_root().is_empty() && Instant::now() < deadline {
-                waited_for_children = true;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            if !waited_for_children {
-                break;
-            }
-            loop {
+            let children_now = self.all_child_ids();
+            let fresh: Vec<String> = children_now.difference(&seen).cloned().collect();
+            if self.system_is_idle() && self.open_children_of_root().is_empty() {
+                if fresh.is_empty() {
+                    break;
+                }
+                // Drain the report round(s) of children first observed by
+                // this call. When the round is still buffered this returns
+                // immediately; a genuine timeout means nothing is queued.
                 match tokio::time::timeout(Duration::from_secs(2), self.drive_turn()).await {
                     Ok(Ok(stats)) => {
                         merged.merge(stats);
-                        break;
+                        seen.extend(fresh);
+                        continue;
                     }
                     Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        if self.system_is_idle() && self.open_children_of_root().is_empty() {
-                            break 'outer;
-                        }
-                        if Instant::now() >= deadline {
-                            break 'outer;
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    Err(_) => break 'outer,
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_secs(2), self.drive_turn()).await {
+                Ok(Ok(stats)) => {
+                    merged.merge(stats);
+                    seen.extend(children_now);
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    if self.system_is_idle() && self.open_children_of_root().is_empty() {
+                        break 'outer;
                     }
+                    if Instant::now() >= deadline {
+                        break 'outer;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         }
         Ok(merged)
+    }
+
+    /// Every child of this session's root, open or closed (tombstoned
+    /// children excluded by the store query). Used to detect children
+    /// spawned during one `drive_until_quiet` call.
+    fn all_child_ids(&self) -> HashSet<String> {
+        let mut ids: Vec<String> = self.open_children_of_root();
+        if let Ok(closed) = self.db.closed_children_of_root(&self.thread_id()) {
+            ids.extend(closed.into_iter().map(|(child, _)| child));
+        }
+        ids.into_iter().collect()
     }
 
     pub async fn send_and_drive(
