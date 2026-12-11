@@ -47,7 +47,7 @@ covers the default build.
    prompt/audit show that binding, overlong args deny without
    prompting, and no-TTY is fail-closed. Workflow approvals
    additionally bind the exact artifact revision hash
-   (`src/workflow.rs`); a changed tree invalidates them.
+   (`src/workflow/`); a changed tree invalidates them.
 5. **Self-update verifies before installing** (`src/update.rs`):
    release asset + checksum from the same release, SHA-256
    compare, then `--version` smoke check on the new binary
@@ -61,7 +61,7 @@ covers the default build.
 | Secret env leak to shell children | Allowlist (not denylist) env | `src/sys/env.rs` |
 | Runaway shell/job processes | Process-group kill (TERM→KILL), pid probe | `src/sys/process.rs` |
 | Approval replay / confused deputy | Bound hash over tool+args+thread+call id; audit log | `src/approver.rs` |
-| Stale workflow approval | Revision-hash binding + use-time evidence recheck | `src/workflow.rs` |
+| Stale workflow approval | Revision-hash binding + use-time evidence recheck | `src/workflow/` |
 | Callback replay / duplicate effects | Idempotency ledger, transactional insert | `src/ingress.rs` |
 | Token guessing / timing | Constant-time compare, ≥16-char startup refusal | `src/ingress.rs` |
 | Slowloris / oversized bodies | Request timeout layer, `DefaultBodyLimit` | `src/ingress.rs` |
