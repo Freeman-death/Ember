@@ -9,7 +9,10 @@ description = "Ember — a local-first personal coding agent built on the Hydro 
 infinity-agent-core = "0.2"
 infinity-provider-protocol = "0.2"
 rap-protocol = "0.2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util", "net"] }
+# P3 ingress HTTP stack (T00 Q8): replaces the hand-written HTTP/1.1 parser.
+axum = "0.8"
+tower-http = { version = "0.6", features = ["timeout"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

@@ -375,3 +375,117 @@ fn backup_restore_roundtrip_on_disposable_data() {
     // Missing source is an error, not an empty database.
     assert!(backup_db(&dir.path().join("missing.db"), &dir.path().join("x.db")).is_err());
 }
+
+// ---- T00 Q8: axum stack protocol tests (real TCP) ----
+
+fn spawn_with_timeout(
+    db: &Path,
+    timeout: Duration,
+) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    let store = Arc::new(CallbackStore::open(db).expect("store"));
+    let cfg = Arc::new(config());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
+        ember::ingress::serve_with_request_timeout(listener, store, cfg, stop_thread, timeout);
+    });
+    (addr, stop, thread)
+}
+
+#[test]
+fn axum_chunked_body_accepted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("ingress.db");
+    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(10));
+    let body = r#"{"idempotency_key":"chunked-1"}"#;
+    let (a, b) = body.split_at(10);
+    let framed = format!("{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n", a.len(), b.len());
+    let raw = format!(
+        "POST /v1/callbacks HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {TOKEN}\r\nx-ember-tenant: staging\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{framed}"
+    );
+    let r = raw_http(&addr, &raw);
+    assert!(
+        r.starts_with("HTTP/1.1 202"),
+        "chunked must be accepted: {r}"
+    );
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+}
+
+#[test]
+fn axum_oversized_body_rejected_413() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("ingress.db");
+    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(10));
+    let body = format!(
+        "{{\"idempotency_key\":\"big-1\",\"pad\":\"{}\"}}",
+        "x".repeat(70_000)
+    );
+    let raw = format!(
+        "POST /v1/callbacks HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {TOKEN}\r\nx-ember-tenant: staging\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let r = raw_http(&addr, &raw);
+    assert!(
+        r.starts_with("HTTP/1.1 413"),
+        "oversized must be 413: {}",
+        &r[..r.len().min(120)]
+    );
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+}
+
+#[test]
+fn axum_header_names_case_insensitive() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("ingress.db");
+    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(10));
+    let body = r#"{"idempotency_key":"case-1"}"#;
+    let raw = format!(
+        "POST /v1/callbacks HTTP/1.1\r\nHOST: localhost\r\nAUTHORIZATION: Bearer {TOKEN}\r\nX-EMBER-TENANT: staging\r\nContent-Length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let r = raw_http(&addr, &raw);
+    assert!(
+        r.starts_with("HTTP/1.1 202"),
+        "upper-case headers must auth: {r}"
+    );
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+}
+
+#[test]
+fn axum_slow_body_trickle_times_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("ingress.db");
+    // 1s request timeout: a body that never finishes must be cut off
+    // well inside the client's 5s read timeout (slowloris-style).
+    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(1));
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let start = std::time::Instant::now();
+    stream
+        .write_all(format!("POST /v1/callbacks HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {TOKEN}\r\nx-ember-tenant: staging\r\ncontent-length: 100\r\n\r\n{{\"idempotency_key\":\"slow-1\"").as_bytes())
+        .expect("write partial");
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "trickled request not cut off in time ({elapsed:?}); resp: {resp}"
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 408") || resp.is_empty(),
+        "expected timeout response or closed connection, got: {resp}"
+    );
+    assert!(
+        !resp.starts_with("HTTP/1.1 202"),
+        "partial body must not be accepted: {resp}"
+    );
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+}
