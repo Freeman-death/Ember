@@ -16,9 +16,11 @@
 #   install.sh
 #
 # Prerequisites for the run:
-#   * macOS arm64 artifact is built on the macos-14 (Apple Silicon) runner
+#   * macOS arm64 artifact is built on the macos-15 (Apple Silicon) runner
 #     natively — Docker cannot emit macOS binaries and the VPS uses osxcross;
 #     a native runner produces a first-class arm64 Mach-O instead.
+#     (macos-14 is rejected by this account as an unsupported configuration;
+#     macos-15 = macos-15-arm64 is the working pinned label.)
 #   * Toolchain pinned to EMBER_RUST_TOOLCHAIN (1.100.1), builds are --locked.
 #   * Publishing creates the release as a DRAFT, uploads without --clobber,
 #     re-downloads every asset and verifies its checksum, and only then flips
@@ -192,7 +194,7 @@ jobs:
   # ---------------------------------------------------------------------------
   build-macos:
     needs: [version, gate]
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       CHANNEL: ${{ needs.version.outputs.channel }}
