@@ -33,7 +33,7 @@ pub use prompt::{
     assemble_prompt, is_worker_thread, EmberThreadConfigSource, PromptSectionBytes, SYSTEM_PROMPT,
     WORKER_PREAMBLE,
 };
-pub use session::{Session, TurnStats};
+pub use session::{Session, SessionError, TurnStats};
 
 #[cfg(test)]
 mod tests {

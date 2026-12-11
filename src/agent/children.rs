@@ -6,6 +6,7 @@ use infinity_agent_core::traits::ConversationStore as _;
 use infinity_agent_core::ThreadId;
 use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, UserContent};
 
+use super::session::SessionError;
 use super::EmberSystem;
 
 /// One shared stop path (supervisor budget stops, the `stop_child` model
@@ -25,7 +26,7 @@ pub async fn stop_child_on_system(
     parent_id: &str,
     target_id: &str,
     reason: &str,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<bool, SessionError> {
     match db.thread_parent(target_id)? {
         Some(actual) if actual == parent_id => {}
         Some(actual) => {
@@ -78,7 +79,7 @@ async fn deliver_thread_report(
     target_id: &str,
     text: &str,
     dedup_id: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), SessionError> {
     let target_tid = ThreadId::from(target_id.to_string());
     let spawn_tool_call_id = SqliteConversationStore::new(db.clone())
         .get_thread_parent_info(&target_tid)
@@ -140,7 +141,7 @@ pub async fn reconcile_children_on_startup(
     system: &EmberSystem,
     db: &Db,
     root_id: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), SessionError> {
     // Snapshot already-closed children BEFORE pass 1 flips open ones.
     let closed_before = db.closed_children_of_root(root_id)?;
     let open = db.open_children_of_root(root_id)?;

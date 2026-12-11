@@ -1,7 +1,7 @@
 use crate::approver::Approver;
 use crate::config::AppConfig;
 use crate::provider::{DynamicModelSource, ModelSelection, ProviderRegistry, ScriptedProvider};
-use crate::store::{now_unix, Db, SqliteConversationStore, SqliteStateStore};
+use crate::store::{now_unix, Db, SqliteConversationStore, SqliteStateStore, SqliteStoreError};
 use crate::tools;
 use crate::tui::events::{UiEvent, UsageExtra};
 use crate::tui::plain_sink::PlainSink;
@@ -21,6 +21,54 @@ use super::model::{build_registry, initial_selection};
 use super::prompt::EmberThreadConfigSource;
 use super::supervisor::supervisor_loop;
 use super::SystemSlot;
+
+/// Session-layer errors (T00b follow-up; formerly
+/// `Box<dyn Error>` across the agent→CLI boundary). `Display`
+/// preserves the pre-conversion text exactly: store errors keep
+/// their sanitized B4 wording, upstream boxed errors are flattened
+/// to their message string once at this boundary, and local
+/// refuses/timeouts are carried verbatim.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("{0}")]
+    Store(#[from] SqliteStoreError),
+    #[error("{message}")]
+    Message { message: String },
+    #[error("{0}")]
+    Upstream(String),
+}
+
+impl From<&str> for SessionError {
+    fn from(message: &str) -> Self {
+        SessionError::Message {
+            message: message.to_string(),
+        }
+    }
+}
+
+impl From<String> for SessionError {
+    fn from(message: String) -> Self {
+        SessionError::Message { message }
+    }
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for SessionError {
+    fn from(e: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        SessionError::Upstream(e.to_string())
+    }
+}
+
+impl From<infinity_agent_core::system::local::ChannelSendError> for SessionError {
+    fn from(e: infinity_agent_core::system::local::ChannelSendError) -> Self {
+        SessionError::Upstream(e.to_string())
+    }
+}
+
+impl From<std::io::Error> for SessionError {
+    fn from(e: std::io::Error) -> Self {
+        SessionError::Upstream(e.to_string())
+    }
+}
 
 pub struct Session {
     pub system_slot: SystemSlot,
@@ -96,7 +144,7 @@ fn tool_result_ok(summary: &str) -> bool {
 async fn attach_or_launch_root(
     system: &super::EmberSystem,
     config: &AppConfig,
-) -> Result<ThreadHandle, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<ThreadHandle, SessionError> {
     // Attach-or-launch the root: per-thread tools/prompt/model resolve
     // through the config source above on every thread load, so a thread
     // resumed after restart resolves the same (scoped) configuration.
@@ -162,7 +210,7 @@ fn finish_turn_round(
     usage: Option<Usage>,
     budget: &crate::config::BudgetConfig,
     ui_sink: &mut dyn UiSink,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<bool, SessionError> {
     state.stats.rounds += 1;
     if let Some(u) = usage {
         state.stats.input_tokens = state.stats.input_tokens.saturating_add(u.input_tokens);
@@ -199,7 +247,7 @@ fn handle_turn_event(
     state: &mut TurnDriveState,
     budget: &crate::config::BudgetConfig,
     ui_sink: &mut dyn UiSink,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<bool, SessionError> {
     match event {
         AgentEvent::CompletionStarted => {
             // A result echo for any previously pending call is
@@ -300,7 +348,7 @@ impl Session {
         approver: Arc<dyn Approver>,
         cli_provider: Option<String>,
         cli_model: Option<String>,
-    ) -> Result<Session, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Session, SessionError> {
         let db = Db::open(&config.db_path)?;
         // Slice-6 discovery: refresh the frontmatter-only registry
         // before the first resolve (bodies are never stored).
@@ -396,11 +444,7 @@ impl Session {
     /// stop path. Returns `Ok(true)` if this call stopped the child,
     /// `Ok(false)` if it was already closed.
     #[allow(clippy::await_holding_lock)]
-    pub async fn stop_child(
-        &self,
-        target_id: &str,
-        reason: &str,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn stop_child(&self, target_id: &str, reason: &str) -> Result<bool, SessionError> {
         let parent_id = self.thread_id();
         // `try_lock` with async retry instead of `lock()`: the supervisor
         // briefly holds the slot across awaits, and a blocking lock on
@@ -424,9 +468,7 @@ impl Session {
 
     /// Re-run skill discovery and refresh the registry (slice 6).
     /// Returns the number of registered skills.
-    pub fn refresh_skill_registry(
-        &self,
-    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn refresh_skill_registry(&self) -> Result<usize, SessionError> {
         let roots =
             crate::skills::skill_roots(&self.config.workspace, &self.config.user_skills_dir);
         let found = crate::skills::discover_skills(&roots);
@@ -436,10 +478,7 @@ impl Session {
     /// Explicitly activate a discovered skill for this session's root
     /// thread (slice 6; the CLI `/skill` path). Returns true when a new
     /// activation was recorded. Errors on unknown names.
-    pub fn activate_skill_for_current_thread(
-        &self,
-        name: &str,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn activate_skill_for_current_thread(&self, name: &str) -> Result<bool, SessionError> {
         let name = name.trim();
         if self.db.skill_by_name(name)?.is_none() {
             let available = self
@@ -459,10 +498,7 @@ impl Session {
     /// stays closed+deleted so the parent's spawn resolution still
     /// works. Only threads whose root is this session's root (or this
     /// thread itself) may be purged.
-    pub fn purge_thread_scope(
-        &self,
-        thread_id: &str,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn purge_thread_scope(&self, thread_id: &str) -> Result<bool, SessionError> {
         let root = self.thread_id();
         match self.db.thread_root(thread_id)? {
             Some(r) if r == root => Ok(self.db.purge_thread_scope(thread_id)?),
@@ -513,9 +549,7 @@ impl Session {
     /// `CompletionStarted`) clears it. This mirrors upstream's own TUI
     /// client. Note `close_thread` never produces a result, so it is not
     /// counted as pending.
-    pub async fn drive_turn(
-        &mut self,
-    ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn drive_turn(&mut self) -> Result<TurnStats, SessionError> {
         let mut state = TurnDriveState::default();
         let deadline_secs = self.config.budget.turn_timeout_secs;
         let started = now_unix();
@@ -585,9 +619,7 @@ impl Session {
     /// pending-tool counter (reset on the next attempt, whose
     /// `CompletionStarted` handling re-syncs it) — no channel event
     /// is lost. Stats merge across continuations.
-    pub async fn drive_until_quiet(
-        &mut self,
-    ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn drive_until_quiet(&mut self) -> Result<TurnStats, SessionError> {
         // All child IDs (open + closed) before the first drive. A child
         // spawned during the drive can close *and* complete its report
         // round before the parent's turn ends, leaving that round's events
@@ -662,10 +694,7 @@ impl Session {
         ids.into_iter().collect()
     }
 
-    pub async fn send_and_drive(
-        &mut self,
-        text: &str,
-    ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn send_and_drive(&mut self, text: &str) -> Result<TurnStats, SessionError> {
         self.handle.send_user_text(text.to_string()).await?;
         self.drive_until_quiet().await
     }
@@ -673,9 +702,7 @@ impl Session {
     /// Reconcile durable jobs for this thread: wait for running workers,
     /// deliver finished results (stable dedup id per job), and drive the
     /// continuation turn(s). Returns stats if a continuation ran.
-    pub async fn resume_pending_jobs(
-        &mut self,
-    ) -> Result<Option<TurnStats>, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn resume_pending_jobs(&mut self) -> Result<Option<TurnStats>, SessionError> {
         let thread_id = self.thread_id();
         let mut delivered_any = false;
         let mut waited_secs: i64 = 0;
