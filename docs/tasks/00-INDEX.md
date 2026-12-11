@@ -13,7 +13,7 @@ branch.
 | [T00b](T00b-quality-follow-ups.md) | Quality follow-ups B1–B6 + A2–A4: Q5 splits, ingress hardening, cap-std confinement, typed errors, lints/coverage, migrations guardrail | **Done** — landed on `development` via PR #16 |
 | [T00c](T00c-residual-closure.md) | Post-B5 residual closure: >80-line helper extractions, workflow errors split, shell-cwd cap-std confinement, `SessionError` | **Done** — landed on `development` via PR #16 |
 | [T00d](T00d-closeout.md) | PR #16 closeout D0–D5: DROP history decision, TUI screenshot suite, `detach_at_dir` fd ownership, housekeeping, PR #15 closure, canonical-history landing | **Done** — landed on `development` via PR #16 (D5-DROP) |
-| [T01](T01-daemon-event-queue.md) | Daemon, schema migrations and durable event queue | Not started — migrations slice (Q4) already delivered in T00; daemon/event queue not started |
+| [T01](T01-daemon-event-queue.md) | Daemon, schema migrations and durable event queue | Slice 1 (migrations framework) **done** (T00 Q4, `src/migrate.rs` — extend it, do not rebuild); slices 2–7 not started |
 | [T02](T02-workflow-definitions-tables.md) | Workflow definitions as database tables | Not started |
 | [T03](T03-workflow-runner.md) | Workflow runner (auto + step mode) | Not started |
 | [T04](T04-port-p2-gates-evidence.md) | Port P2 gates, evidence and rework into workflow nodes | Not started — carries the per-node `env_allow` requirement from T00b A3 |
@@ -29,7 +29,7 @@ branch.
 | [T14](T14-evolve-mode-settings.md) | Evolve mode: per-agent settings and `/evolve` control | Not started |
 | [T15](T15-evolve-engine.md) | Evolve engine: reflection, versioned changes, rollback | Not started |
 | [T16](T16-visual-workflow-editor.md) | Visual workflow editor (n8n-style) | Not started |
-| [T17](T17-cleanup-hermes-security-freeze.md) | Cleanup: Hermes decoupling and security-mode freeze | Not started |
+| [T17](T17-cleanup-hermes-security-freeze.md) | Cleanup: Hermes decoupling and security-mode freeze | **Open (partial)** — security freeze + CI tiers done; Hermes decoupling (config paths, `ember import hermes`) not done |
 
 ## Frozen areas
 

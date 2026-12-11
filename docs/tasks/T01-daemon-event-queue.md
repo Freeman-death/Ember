@@ -3,12 +3,22 @@
 - **Milestone:** M1 Core · **Depends on:** — · **Blocks:** T02, T03, T08, T12, T15
 - **Size:** L
 
-> **Status note (T00 Q4):** the migrations slice (Q4) already delivered
-> in T00 — numbered, checksummed migrations in `src/migrate.rs`
-> (`schema_migrations(version, applied_at, checksum)`), applied
-> transactionally on open. The rest of this card (daemon process,
-> durable event queue/dispatcher, control socket, pause/resume) is
-> **not started**.
+> **Status — Slice 1 (migrations framework) DONE.** Delivered in
+> T00 Q4 as `src/migrate.rs` with embedded numbered migrations
+> `src/migrations/0001_initial_schema.sql`,
+> `0002_memory_append_only.sql`, `0003_legacy_columns.sql`,
+> applied transactionally on open and recorded in
+> `schema_migrations(version, applied_at, checksum)` (checksum
+> mismatch or a newer-than-supported version refuses to start).
+> Covered by the `migrate` unit tests (fresh-DB shape + re-run
+> idempotence, legacy P0–P4 DB migrated in place, tampered
+> checksum, future version, version-3 conditional columns).
+> **Do not build a second migration system** — future schema
+> changes extend `src/migrate.rs` / `src/migrations/` (new
+> numbered migration; conditional `ADD COLUMN` is allowlisted
+> only to version 3, see `src/migrations/README.md`).
+> Slices 2–7 (event store, dispatcher, daemon process, control
+> socket/CLI, TUI client mode, ingress merge) are **not started**.
 
 ## Summary
 
@@ -26,6 +36,8 @@ the only thing that advances work. Pause/resume works for one run or globally.
   (`src/agent.rs:861`, `src/main.rs:811`, `spawn_local`).
 - Schema is created with `CREATE TABLE IF NOT EXISTS` plus ad-hoc rebuilds
   (`src/store.rs:265-470`, `memory_rebuilt` at `:526`). No version table.
+  *(Superseded by Slice 1 above: versioned, checksummed migrations now
+  exist in `src/migrate.rs`; the line above is the pre-T00 context.)*
 - `ember-ingress` is a separate binary with its own DB (`src/ingress.rs`),
   never read by the agent.
 - Job ledger already proves the pattern: persist intent → act → mark delivered
@@ -142,9 +154,10 @@ check (`flock` on `<data-dir>/ember.lock`), structured logs to
 
 ## Implementation plan
 
-1. **Migrations framework.** `src/migrate.rs`; migration 0001 = existing DDL;
+1. **Migrations framework — ✅ DONE (T00 Q4).** `src/migrate.rs`; migration
+   0001 = existing DDL (plus 0002 rebuild and 0003 legacy columns);
    tests: fresh DB, existing P0–P4 DB, re-run idempotence, checksum mismatch
-   refuses to start.
+   refuses to start. Do not rebuild this; extend it (see Status above).
 2. **Event store.** `src/events.rs`: enqueue (dedup), claim batch (one
    transaction, `UPDATE … RETURNING`), complete, retry with backoff,
    dead-letter, reclaim expired leases.
