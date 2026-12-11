@@ -27,6 +27,12 @@
 //!                                              dead is never claimed again)
 //! fail_event:         claimed    -> failed     attempts+=1, last_error set,
 //!                                              lease cleared (terminal, no retry)
+//! release_claimed_event:
+//!                     claimed    -> pending    lease cleared, attempts and
+//!                                              available_at unchanged (the
+//!                                              dispatcher's pause skip: a
+//!                                              paused run's event goes back
+//!                                              exactly as it was)
 //! reclaim_expired_leases:
 //!                     claimed    -> pending    when lease_until <= now,
 //!                                              lease cleared, attempts unchanged
@@ -363,6 +369,21 @@ impl Db {
         Ok(row)
     }
 
+    /// `claimed -> pending` with the lease cleared and attempts /
+    /// `available_at` unchanged: hands a claimed event back untouched
+    /// (the dispatcher uses this for its pause skip, so a paused
+    /// run's events stay `pending`). Returns true iff the event was
+    /// `claimed`.
+    pub fn release_claimed_event(&self, event_id: i64) -> Result<bool, SqliteStoreError> {
+        let conn = self.lock()?;
+        let n = conn.execute(
+            "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
+             WHERE id=?1 AND status='claimed'",
+            params![event_id],
+        )?;
+        Ok(n == 1)
+    }
+
     /// Upsert a `daemon_state` key.
     pub fn set_daemon_state(&self, key: &str, value: &str) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
@@ -373,4 +394,43 @@ impl Db {
         )?;
         Ok(())
     }
+
+    // ---- pause flags (daemon_state) ----
+    //
+    // `global_paused` is the card's daemon_state key. Run-level pause
+    // has no `runs` table until T03 (whose `runs.status='paused'` the
+    // slice-5 control commands will own), so slice 3 records it as
+    // `run_paused:<run_id>` keys in the same table; the dispatcher
+    // only reads these helpers, so swapping the backing store when
+    // T03 lands does not change dispatcher behaviour.
+
+    /// True when the `global_paused` daemon_state key is set ("1"/"true").
+    pub fn is_global_paused(&self) -> Result<bool, SqliteStoreError> {
+        Ok(daemon_state_truthy(
+            self.get_daemon_state("global_paused")?.as_deref(),
+        ))
+    }
+
+    pub fn set_global_paused(&self, paused: bool) -> Result<(), SqliteStoreError> {
+        self.set_daemon_state("global_paused", if paused { "1" } else { "0" })
+    }
+
+    /// True when `run_paused:<run_id>` is set ("1"/"true").
+    pub fn is_run_paused(&self, run_id: &str) -> Result<bool, SqliteStoreError> {
+        Ok(daemon_state_truthy(
+            self.get_daemon_state(&format!("run_paused:{run_id}"))?
+                .as_deref(),
+        ))
+    }
+
+    pub fn set_run_paused(&self, run_id: &str, paused: bool) -> Result<(), SqliteStoreError> {
+        self.set_daemon_state(
+            &format!("run_paused:{run_id}"),
+            if paused { "1" } else { "0" },
+        )
+    }
+}
+
+fn daemon_state_truthy(value: Option<&str>) -> bool {
+    matches!(value, Some("1") | Some("true"))
 }
