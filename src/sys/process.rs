@@ -92,37 +92,54 @@ pub fn detach(cmd: &mut Command) {
     }
 }
 
-/// Like [`detach`], plus `fchdir` to `cwd_fd` in the same
+/// Like [`detach`], plus `fchdir` to `cwd` in the same
 /// `pre_exec` (single callback): the child starts inside the
-/// already-open directory `cwd_fd` refers to, so no path-based
+/// already-open directory `cwd` refers to, so no path-based
 /// `current_dir` can be raced by a symlink swap in between
 /// (T00b follow-up: shell-tool cwd confinement via a `cap-std`
-/// handle opened by the caller). `cwd_fd` is a raw fd number
-/// copied into the closure; the caller keeps the owning handle
-/// alive until `spawn` returns.
+/// handle opened by the caller).
+///
+/// Ownership invariant (D2): this function takes a private
+/// duplicate of `cwd` (`try_clone`, which dups with
+/// `O_CLOEXEC`) and moves the owned fd into the `pre_exec`
+/// closure. The `Command` therefore owns the fd for exactly
+/// its own lifetime: the caller may drop `cwd` (or any other
+/// handle) before `spawn()` without the fd number being
+/// reused under the child. The duplicate is CLOEXEC, so it
+/// is closed in the child at `exec` and is never inherited
+/// by the shell's own children; in the parent it is closed
+/// when the `Command` is dropped.
 #[cfg(unix)]
-pub fn detach_at_dir(cmd: &mut Command, cwd_fd: i32) {
+pub fn detach_at_dir(cmd: &mut Command, cwd: &cap_std::fs::Dir) -> std::io::Result<()> {
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
+    let fd: OwnedFd = cwd.try_clone()?.into_std_file().into();
     // SAFETY: same `pre_exec` contract as `detach`. `setsid` and
-    // `fchdir` are async-signal-safe; `cwd_fd` is a plain i32
-    // copied by value, valid in the child because the parent
-    // keeps the fd open until spawn completes and fork inherits
-    // it (CLOEXEC only takes effect at the subsequent exec).
+    // `fchdir` are async-signal-safe. `fd` is an `OwnedFd` moved
+    // into the closure and owned by `cmd`, so the raw fd number
+    // read inside the closure is valid for the Command's whole
+    // lifetime regardless of what the caller does with `cwd`;
+    // it cannot be closed/reused under the child between here
+    // and `spawn()`. CLOEXEC (from the dup in `try_clone`)
+    // closes it in the child at `exec`, after `fchdir`.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            if libc::fchdir(cwd_fd) == -1 {
+            if libc::fchdir(fd.as_raw_fd()) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-pub fn detach_at_dir(_cmd: &mut Command, _cwd_fd: i32) {}
+pub fn detach_at_dir(_cmd: &mut Command, _cwd: &cap_std::fs::Dir) -> std::io::Result<()> {
+    Ok(())
+}
 
 #[cfg(not(unix))]
 pub fn probe_pid(_pid: i32) -> bool {
@@ -299,14 +316,12 @@ mod tests {
 
     #[test]
     fn detach_at_dir_chdirs_into_open_dir() {
-        use std::os::fd::AsFd;
-        use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().expect("td");
         let handle = cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority())
             .expect("open dir");
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c").arg("pwd").stdin(std::process::Stdio::null());
-        detach_at_dir(&mut cmd, handle.as_fd().as_raw_fd());
+        detach_at_dir(&mut cmd, &handle).expect("detach_at_dir");
         let out = cmd.output().expect("spawn sh");
         assert!(out.status.success(), "status: {:?}", out.status);
         let expected = std::fs::canonicalize(dir.path()).expect("canonical td");
@@ -314,5 +329,83 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim(),
             expected.display().to_string()
         );
+    }
+
+    /// D2 regression: the Command owns a private duplicate, so
+    /// dropping the caller's directory handle (and reusing its
+    /// fd number for unrelated files) before spawn cannot make
+    /// the child `fchdir` into the wrong directory.
+    #[test]
+    fn detach_at_dir_survives_handle_drop() {
+        let dir = tempfile::tempdir().expect("td");
+        let handle = cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority())
+            .expect("open dir");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("pwd").stdin(std::process::Stdio::null());
+        detach_at_dir(&mut cmd, &handle).expect("detach_at_dir");
+        drop(handle);
+        // Occupy low fd numbers (the dropped handle's number
+        // first) with unrelated files kept alive across spawn.
+        let mut keep_alive = Vec::new();
+        for _ in 0..20 {
+            keep_alive.push(std::fs::File::open("/dev/null").expect("open /dev/null"));
+        }
+        assert_eq!(keep_alive.len(), 20);
+        let out = cmd.output().expect("spawn sh");
+        assert!(out.status.success(), "status: {:?}", out.status);
+        let expected = std::fs::canonicalize(dir.path()).expect("canonical td");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected.display().to_string(),
+            "child must fchdir into the temp dir even after the caller handle was dropped"
+        );
+        assert_eq!(keep_alive.len(), 20);
+    }
+
+    /// D2 (Linux): the duplicated fd is CLOEXEC, so it must not
+    /// be inherited by the shell's own children.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detach_at_dir_dup_fd_not_inherited_by_child() {
+        use std::collections::HashSet;
+        fn parent_fds() -> HashSet<String> {
+            std::fs::read_dir("/proc/self/fd")
+                .expect("read /proc/self/fd")
+                .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+                .collect()
+        }
+        let dir = tempfile::tempdir().expect("td");
+        let handle = cap_std::fs::Dir::open_ambient_dir(dir.path(), cap_std::ambient_authority())
+            .expect("open dir");
+        // Occupy low fd numbers so the duplicate gets a number
+        // well above the child's own low fd allocations (0,1,2,…).
+        let mut keep_alive = Vec::new();
+        for _ in 0..20 {
+            keep_alive.push(std::fs::File::open("/dev/null").expect("open /dev/null"));
+        }
+        let before = parent_fds();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("ls /proc/self/fd")
+            .stdin(std::process::Stdio::null());
+        detach_at_dir(&mut cmd, &handle).expect("detach_at_dir");
+        let after = parent_fds();
+        let new_fds: Vec<&String> = after.difference(&before).collect();
+        assert!(
+            !new_fds.is_empty(),
+            "the private duplicate fd should appear in the parent after detach_at_dir"
+        );
+        let out = cmd.output().expect("spawn sh");
+        assert!(out.status.success(), "status: {:?}", out.status);
+        let child_fds: HashSet<&str> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .collect();
+        for fd in &new_fds {
+            assert!(
+                !child_fds.contains(fd.as_str()),
+                "duplicated fd {fd} leaked into the shell's children: {child_fds:?}"
+            );
+        }
+        assert_eq!(keep_alive.len(), 20);
     }
 }

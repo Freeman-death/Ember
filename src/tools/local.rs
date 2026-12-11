@@ -115,8 +115,12 @@ fn spawn_shell_child(
         // display path (documented residual; no fd-based chdir).
         #[cfg(unix)]
         {
-            use std::os::fd::{AsFd, AsRawFd};
-            crate::sys::process::detach_at_dir(&mut cmd, cwd_dir.as_fd().as_raw_fd());
+            // `detach_at_dir` dups `cwd_dir` into an fd owned by
+            // `cmd` (D2), so confinement does not depend on this
+            // handle staying alive until spawn. A dup failure
+            // must NOT fall through to spawning unconfined in
+            // the inherited cwd, so it returns immediately.
+            crate::sys::process::detach_at_dir(&mut cmd, cwd_dir)?;
         }
         #[cfg(not(unix))]
         {
