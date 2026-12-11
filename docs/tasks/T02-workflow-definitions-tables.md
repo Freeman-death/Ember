@@ -1,0 +1,148 @@
+# T02 — Workflow definitions as database tables
+
+- **Milestone:** M1 Core · **Depends on:** T01 · **Blocks:** T03, T04, T16
+- **Size:** M
+
+## Summary
+
+Replace hardcoded stage templates with workflow *graphs* stored in SQLite:
+nodes, edges and versioned definitions. Any workflow (coding, marketing,
+security, ops) is data. The future editor (T16) and the runner (T03) read and
+write the same tables.
+
+## Context (today)
+
+- `src/workflow.rs:64` `stage_template(kind)` hardcodes `app` and `service`
+  as linear lists; `TEMPLATE_VERSION = 1`.
+- `workflow_runs` / `workflow_stages` assume linear stages
+  (`current_stage TEXT`).
+
+## Scope
+
+Definition schema, versioning, validation, import/export (YAML/JSON), CLI,
+seed definitions for the two old templates.
+
+## Out of scope
+
+Execution (T03), node behaviours (T03/T04), editor UI (T16).
+
+## Design decisions
+
+- **D1 — Graph, not list.** Nodes + directed edges with *ports*. A node's
+  result picks an outgoing port (`ok`, `fail`, or custom like `approved`,
+  `rejected`). Edges connect `(from_node, port) → to_node`.
+- **D2 — Immutable published versions.** A definition has drafts and
+  published versions. Runs pin `(def_id, version)`. Editing a published
+  workflow creates a new draft version. *Rationale:* a running workflow never
+  changes under you; T16 can edit safely.
+- **D3 — Node config is JSON validated by kind.** Columns stay generic;
+  each node kind has a Rust struct with `serde` + validation. Unknown kinds are
+  rejected at publish time, not at run time.
+- **D4 — Cycles allowed only with a guard.** Rework loops (QA fail → engineer)
+  are real cycles. Every edge that closes a cycle must have
+  `max_traversals` (default from `EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS`, 3) and
+  an `on_exhausted` target (default: an `escalate` end). Validation enforces
+  this.
+- **D5 — Data passing by reference.** Nodes publish outputs as JSON
+  (`node_runs.output_json`, T03). Node configs reference them with a minimal
+  template syntax `{{nodes.<key>.output.<path>}}`, `{{run.input.<path>}}`.
+  No scripting language. *Rationale:* predictable, renderable in the editor.
+- **D6 — Files are the interchange format.** `ember workflow import x.yaml` /
+  `export` so definitions can live in git and be reviewed; DB stays the
+  source of truth at run time.
+
+## Technical requirements
+
+### Schema (migration 0003)
+
+```sql
+CREATE TABLE workflow_defs (
+  def_id      TEXT PRIMARY KEY,      -- slug, e.g. "feature-dev"
+  name        TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL
+);
+CREATE TABLE workflow_def_versions (
+  def_id      TEXT NOT NULL,
+  version     INTEGER NOT NULL,
+  status      TEXT NOT NULL,          -- draft|published|archived
+  input_schema_json TEXT,             -- JSON Schema for run inputs
+  settings_json TEXT NOT NULL DEFAULT '{}', -- default mode, notify policy, budgets
+  created_at  INTEGER NOT NULL,
+  published_at INTEGER,
+  checksum    TEXT,                   -- hash of canonical graph, set on publish
+  PRIMARY KEY (def_id, version)
+);
+CREATE TABLE workflow_nodes (
+  def_id TEXT NOT NULL, version INTEGER NOT NULL,
+  node_key TEXT NOT NULL,             -- stable id, e.g. "architect"
+  kind TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  break_before INTEGER NOT NULL DEFAULT 0,  -- step-mode breakpoint (T03)
+  pos_x REAL, pos_y REAL,             -- editor layout (T16)
+  PRIMARY KEY (def_id, version, node_key)
+);
+CREATE TABLE workflow_edges (
+  def_id TEXT NOT NULL, version INTEGER NOT NULL,
+  edge_id TEXT NOT NULL,
+  from_node TEXT NOT NULL, from_port TEXT NOT NULL DEFAULT 'ok',
+  to_node TEXT NOT NULL,
+  max_traversals INTEGER,             -- required on cycle-closing edges
+  on_exhausted TEXT,                  -- node_key to go to when exhausted
+  PRIMARY KEY (def_id, version, edge_id)
+);
+```
+
+### Node kinds (v1)
+
+| kind | purpose | ports |
+|---|---|---|
+| `start` | entry; validates run input | `ok` |
+| `agent` | run a workflow agent with a role (T05) | `ok`, `fail`, custom |
+| `command` | run a shell/native tool command, record evidence (T04) | `ok`, `fail` |
+| `gate` | wait for human approval / confirmation (channels T12) | `approved`, `rejected` |
+| `condition` | branch on an expression over outputs (`==`, `!=`, `in`, `exists`) | named |
+| `split` | fan out to N branches in parallel | each edge |
+| `foreach` | fan out over a list in outputs (e.g. tasks from a plan) | `item`, `done` |
+| `join` | wait for `all` / `any` / `n` inbound branches | `ok`, `fail` |
+| `notify` | send a message through channels (T12) | `ok` |
+| `end` | terminal: `succeeded`, `failed` or `escalated` | — |
+
+### Validation rules
+
+Exactly one `start`; every node reachable; at least one `end`; every port
+used by a node kind has an edge or a declared default; `join` inbound count ≥
+2; cycles only via guarded edges (D4); template references resolve to nodes
+upstream; role names exist (T05) at publish time.
+
+### CLI
+
+`ember workflow defs list|show|import|export|validate|publish|archive`.
+
+## Implementation plan
+
+1. Migration + `src/workflow/def.rs` model types, kind enum, config structs.
+2. Canonical serialization + checksum (sorted keys) for publish.
+3. Validator (graph algorithms: reachability, Tarjan SCC for cycle detection).
+4. YAML/JSON import/export (`serde_yaml`).
+5. Seed: convert `app` and `service` to definitions (`feature-dev` is a new
+   richer seed: start → architect → gate(plan confirm) → foreach(tasks) →
+   engineer → qa → join → review → gate(release) → end).
+6. CLI + docs (`docs/WORKFLOWS.md` with the YAML format).
+7. Mark `stage_template()` deprecated; T04 removes it.
+
+## Acceptance tests
+
+- Import → export round-trip is byte-stable.
+- Publishing an invalid graph (unreachable node, unguarded cycle, missing
+  role) fails with a precise message naming the node/edge.
+- Editing a published version creates version N+1 draft; v N is unchanged.
+- Seed `app` definition validates and matches the old stage order.
+
+## Risks / open questions
+
+- Template syntax must stay tiny; resist adding expressions until a real
+  workflow needs them.
+- `foreach` over a model-produced list needs a schema for that list (T05:
+  structured outputs).

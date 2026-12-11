@@ -1,0 +1,178 @@
+# T01 — Daemon, schema migrations and durable event queue
+
+- **Milestone:** M1 Core · **Depends on:** — · **Blocks:** T02, T03, T08, T12, T15
+- **Size:** L
+
+> **Status note (T00 Q4):** the migrations slice (Q4) already delivered
+> in T00 — numbered, checksummed migrations in `src/migrate.rs`
+> (`schema_migrations(version, applied_at, checksum)`), applied
+> transactionally on open. The rest of this card (daemon process,
+> durable event queue/dispatcher, control socket, pause/resume) is
+> **not started**.
+
+## Summary
+
+Run Ember as a long-lived background process (`ember daemon`) that owns the
+database, the Infinity agent system and a durable event queue. Every
+"something happened" (node finished, test failed, user pressed continue,
+webhook arrived) becomes an event row; a dispatcher processes events and is
+the only thing that advances work. Pause/resume works for one run or globally.
+
+## Context (today)
+
+- Ember only runs while a terminal session is open (`src/main.rs` TUI/REPL or
+  `--once`). `--resume` reconciles jobs and exits.
+- Infinity's system is `!Send` and runs on a tokio `LocalSet`
+  (`src/agent.rs:861`, `src/main.rs:811`, `spawn_local`).
+- Schema is created with `CREATE TABLE IF NOT EXISTS` plus ad-hoc rebuilds
+  (`src/store.rs:265-470`, `memory_rebuilt` at `:526`). No version table.
+- `ember-ingress` is a separate binary with its own DB (`src/ingress.rs`),
+  never read by the agent.
+- Job ledger already proves the pattern: persist intent → act → mark delivered
+  with a dedup id (`src/tools/job.rs`, `tests/p0_restart.rs`).
+
+## Scope
+
+- Versioned schema migrations.
+- `events` table + dispatcher with leases, retries, dead-lettering.
+- `ember daemon` process: single instance, control socket, graceful shutdown.
+- Run-level and global pause/resume (data model + control commands).
+- Thin client: TUI/CLI talk to the daemon over the control socket when it runs.
+- Ingress folded into the daemon as an optional HTTP listener writing events.
+
+## Out of scope
+
+Workflow semantics (T02/T03), channels (T12), multi-host clustering.
+
+## Design decisions
+
+- **D1 — One process owns the DB writes.** The daemon is the single writer
+  for queue state; clients send commands over a Unix domain socket
+  (`<data-dir>/ember.sock`, mode 0600). SQLite WAL stays; this avoids
+  cross-process lease races. *Rationale:* simple, no locking games.
+- **D2 — Two runtimes inside the daemon.** A multi-threaded tokio runtime
+  for I/O (socket, HTTP, outbound adapters) and one dedicated OS thread with a
+  current-thread runtime + `LocalSet` that owns the Infinity system. They talk
+  through `mpsc` channels. *Rationale:* Infinity is `!Send`; isolating it keeps
+  everything else free to use normal `Send` code.
+- **D3 — At-least-once events, idempotent handlers.** Each event has a
+  `dedup_key UNIQUE`; handlers must be safe to repeat (check "already done"
+  first). *Rationale:* exactly-once is impossible across crashes; the job
+  ledger already uses this pattern successfully.
+- **D4 — Leases, not locks.** Dispatcher claims an event by setting
+  `claimed_at` + `lease_until`. Expired leases are reclaimed at startup and on
+  a timer. Max attempts → `dead` + operator notification.
+- **D5 — Pause is a filter, not a kill.** `runs.status = 'paused'` makes the
+  dispatcher skip that run's events. Two strengths: `pause` (soft: let the
+  in-flight agent finish its current tool call, then interrupt via
+  `Session::request_interrupt` and persist) and `pause --now` (hard: interrupt
+  immediately; the node is retried from its last persisted message on resume).
+- **D6 — Migrations are numbered SQL files embedded with `include_str!`,**
+  applied in a transaction, recorded in `schema_migrations(version, applied_at,
+  checksum)`. Migration 0001 = current schema verbatim (no-op on existing DBs).
+- **D7 — Ingress becomes a module of the daemon** (feature flag
+  `http-ingress`). The `ember-ingress` binary stays for one release as a
+  wrapper; callback ledger rows move into the main DB as events.
+
+## Technical requirements
+
+### Schema (migration 0002)
+
+```sql
+CREATE TABLE events (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id        TEXT,                 -- NULL for global/system events
+  kind          TEXT NOT NULL,        -- e.g. node.completed, user.command, webhook.github
+  payload_json  TEXT NOT NULL,
+  dedup_key     TEXT NOT NULL UNIQUE,
+  status        TEXT NOT NULL,        -- pending|claimed|done|failed|dead
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  max_attempts  INTEGER NOT NULL DEFAULT 5,
+  available_at  INTEGER NOT NULL,     -- for backoff / scheduled events
+  lease_until   INTEGER,
+  last_error    TEXT,
+  created_at    INTEGER NOT NULL,
+  done_at       INTEGER
+);
+CREATE INDEX idx_events_ready ON events(status, available_at);
+CREATE INDEX idx_events_run ON events(run_id, status);
+
+CREATE TABLE daemon_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+-- keys: global_paused, instance_pid, instance_started_at
+```
+
+`runs` table itself is defined in T03; T01 ships the `run_id` column only.
+
+### Interfaces
+
+```rust
+pub trait EventHandler: Send + Sync {
+    fn kinds(&self) -> &[&'static str];
+    async fn handle(&self, ev: &Event, ctx: &DaemonCtx) -> Result<HandlerOutcome>;
+}
+pub enum HandlerOutcome { Done, Retry { after_secs: u64, reason: String }, Fail(String) }
+pub fn enqueue(db: &Db, ev: NewEvent) -> Result<EnqueueResult>; // New | Duplicate
+```
+
+### Control socket protocol
+
+JSON lines, request/response with `id`:
+`status`, `runs.list`, `run.pause {run_id, now}`, `run.resume`, `global.pause`,
+`global.resume`, `events.tail {run_id?}`, `shutdown`. Authentication = socket
+file permissions (owner only).
+
+### CLI
+
+`ember daemon [--foreground] [--http 127.0.0.1:8787]`, `ember status`,
+`ember pause [run|--all] [--now]`, `ember resume [run|--all]`,
+`ember events [--run ID] [--follow]`. TUI auto-attaches when the socket exists,
+falls back to in-process mode otherwise.
+
+### Config
+
+`EMBER_DAEMON_SOCKET`, `EMBER_DISPATCH_CONCURRENCY` (default 4),
+`EMBER_EVENT_LEASE_SECS` (default 300), `EMBER_EVENT_MAX_ATTEMPTS` (5),
+backoff `min(2^attempt * 5s, 10min)`.
+
+### Ops
+
+systemd user unit + Docker entrypoint (`deploy/`), PID file / single-instance
+check (`flock` on `<data-dir>/ember.lock`), structured logs to
+`<data-dir>/logs/daemon.log` with rotation.
+
+## Implementation plan
+
+1. **Migrations framework.** `src/migrate.rs`; migration 0001 = existing DDL;
+   tests: fresh DB, existing P0–P4 DB, re-run idempotence, checksum mismatch
+   refuses to start.
+2. **Event store.** `src/events.rs`: enqueue (dedup), claim batch (one
+   transaction, `UPDATE … RETURNING`), complete, retry with backoff,
+   dead-letter, reclaim expired leases.
+3. **Dispatcher loop.** Bounded concurrency; skips events whose run is paused
+   or when `global_paused`; handler registry by `kind`.
+4. **Daemon process.** Runtime split (D2), lock file, signal handling
+   (SIGTERM → stop claiming, wait for in-flight up to 30 s, persist, exit).
+5. **Control socket + CLI commands.**
+6. **TUI client mode.** Move session driving behind the socket; TUI renders
+   the same `UiEvent`s streamed from the daemon.
+7. **Ingress merge.** Route handlers enqueue `webhook.*` events; keep the
+   idempotency semantics (dedup key = old idempotency key).
+8. **Docs + deploy units.**
+
+## Acceptance tests
+
+- Enqueue same `dedup_key` twice → one row.
+- Kill -9 the daemon while an event is claimed → on restart the lease expires,
+  the event is reprocessed once, handler idempotence prevents double effect.
+- Paused run: events stay `pending`; resume → processed in `id` order.
+- Global pause blocks all runs; `status` reports it.
+- Handler returning `Retry` 5 times → `dead`, `last_error` set.
+- Two `ember daemon` instances → second exits with a clear error.
+- Existing test suites (`p0`–`p4`) still pass against migrated DBs.
+
+## Risks / open questions
+
+- Moving the TUI to client mode touches a lot of `main.rs`; do it after the
+  daemon works headless, keep in-process mode as fallback.
+- Hard pause mid tool-call can leave a side effect done but unrecorded; tools
+  must stay idempotent or approval-gated (already true for write/shell).

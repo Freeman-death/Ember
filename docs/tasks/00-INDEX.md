@@ -2,15 +2,34 @@
 
 The T-card roadmap (T00 quality hardening, then T01–T17 feature
 work) is tracked here. This index is the entry point referenced by
-the frozen P5–P7 design docs.
+the frozen P5–P7 design docs. Work happens on the `development`
+branch.
 
 ## Status
 
 | Card | Scope | Status |
 |---|---|---|
-| T00 | Quality hardening (no behaviour changes): baseline, lint/tooling, dedup primitives, migrations, large-file splits, env allowlist, `unsafe` audit, axum ingress, error sweep, tests/coverage, scope+docs | In progress on branch `t00-quality-hardening`; scorecard in [docs/QUALITY.md](../QUALITY.md) |
-| T04 | Port P2 gates/evidence to the workflow runner | Placeholder card ([T04](T04-port-p2-gates-evidence.md)); not started — carries the per-node `env_allow` requirement from T00b A3 |
-| T01–T17 | Feature work (daemon, workflow runner, tools, …) | Not started in this repo state; cards to be added here as they are picked up |
+| [T00](T00-quality-hardening.md) | Quality hardening (no behaviour changes beyond documented exceptions): baseline, lint/tooling, dedup primitives, migrations, large-file splits, env allowlist, `unsafe` audit, axum ingress, error sweep, tests/coverage, scope+docs | **Done** — landed on `development` via PR #16; scorecard in [docs/QUALITY.md](../QUALITY.md) |
+| [T00b](T00b-quality-follow-ups.md) | Quality follow-ups B1–B6 + A2–A4: Q5 splits, ingress hardening, cap-std confinement, typed errors, lints/coverage, migrations guardrail | **Done** — landed on `development` via PR #16 |
+| [T00c](T00c-residual-closure.md) | Post-B5 residual closure: >80-line helper extractions, workflow errors split, shell-cwd cap-std confinement, `SessionError` | **Done** — landed on `development` via PR #16 |
+| [T00d](T00d-closeout.md) | PR #16 closeout D0–D5: DROP history decision, TUI screenshot suite, `detach_at_dir` fd ownership, housekeeping, PR #15 closure, canonical-history landing | **Done** — landed on `development` via PR #16 (D5-DROP) |
+| [T01](T01-daemon-event-queue.md) | Daemon, schema migrations and durable event queue | Not started — migrations slice (Q4) already delivered in T00; daemon/event queue not started |
+| [T02](T02-workflow-definitions-tables.md) | Workflow definitions as database tables | Not started |
+| [T03](T03-workflow-runner.md) | Workflow runner (auto + step mode) | Not started |
+| [T04](T04-port-p2-gates-evidence.md) | Port P2 gates, evidence and rework into workflow nodes | Not started — carries the per-node `env_allow` requirement from T00b A3 |
+| [T05](T05-agent-roles-workflow-agents.md) | Agent roles table and workflow agents | Not started |
+| [T06](T06-in-thread-subagents.md) | In-thread subagents: cheap model + scoped writes | Not started |
+| [T07](T07-git-worktree-isolation.md) | Git worktree isolation per workflow agent | Not started |
+| [T08](T08-native-devops-tools.md) | Native DevOps tools (SSH, logs, Docker) | Not started |
+| [T09](T09-doc-search-tool.md) | Doc search tool | Not started |
+| [T10](T10-skill-search.md) | Skill search instead of the full skill catalogue | Not started |
+| [T11](T11-github-tools-webhooks.md) | GitHub tools and webhooks | Not started |
+| [T12](T12-channel-layer.md) | Channel layer (outbox, inbound commands, identities) | Not started |
+| [T13](T13-telegram-adapter.md) | Telegram two-way adapter | Not started |
+| [T14](T14-evolve-mode-settings.md) | Evolve mode: per-agent settings and `/evolve` control | Not started |
+| [T15](T15-evolve-engine.md) | Evolve engine: reflection, versioned changes, rollback | Not started |
+| [T16](T16-visual-workflow-editor.md) | Visual workflow editor (n8n-style) | Not started |
+| [T17](T17-cleanup-hermes-security-freeze.md) | Cleanup: Hermes decoupling and security-mode freeze | Not started |
 
 ## Frozen areas
 

@@ -1,28 +1,92 @@
-# T04 — Port P2 gates/evidence
+# T04 — Port P2 gates, evidence and rework into workflow nodes
 
-Status: **not started** (card placeholder; scope recorded here for T00b A3
-so the workflow-runner work does not lose the requirement). Nothing in this
-card is implemented by T00.
+- **Milestone:** M1 Core · **Depends on:** T02, T03 · **Blocks:** —
+- **Size:** M
+- **Status:** not started. (This repo copy merges the vault card
+  below with the T00b A3 placeholder requirement recorded here
+  previously: workflow command nodes take a per-workflow
+  `env_allow` list — see Technical requirements.)
 
-## Goal
+## Summary
 
-Port the P2 gate/evidence model (test evidence, independent review,
-revision-bound approval, bounded rework, staging-only promotion) from the
-in-repo workflow engine into the general workflow runner.
+Keep the best part of P2 — revision-bound evidence, independent review,
+approvals that go stale when code changes, bounded rework — but express it as
+reusable node behaviours inside generic graphs, then delete the hardcoded
+`app`/`service` templates.
+
+## Context (today)
+
+`src/workflow.rs`: `snapshot_artifact`, `run_test_evidence`,
+`record_review_evidence`, `gates_pass`, `approve`, `promote_to_staging`,
+`authorize_external_action`; tables `workflow_evidence`,
+`workflow_approvals`, `workflow_rework`, `staging_deployments`,
+`workflow_external_actions`. Tests: `tests/p2_workflows.rs` (10 tests).
+
+## Scope
+
+Map each P2 concept to node features; migrate data; keep the tests' intent.
+
+## Design decisions
+
+- **D1 — Artifacts become a run-level concept.** Any node can declare
+  `snapshot: { source: "{{nodes.engineer.output.worktree}}" }`; the snapshot
+  (SHA-256 manifest, immutable copy) is recorded as the run's *current
+  revision*. For git-based work (T07) the revision is the commit SHA plus a
+  tree hash; directory snapshots stay for non-git artifacts (designs, docs).
+- **D2 — Evidence is produced by `command` nodes and agent completions.**
+  A `command` node with `evidence: test` records command, exit code, log path,
+  log hash bound to the current revision. An agent node with role kind
+  `reviewer` records review evidence via its structured completion
+  (`complete_node`, T05).
+- **D3 — Gates read evidence.** A `gate` node config may require
+  `requires: [test_pass, review_pass]` for the current revision; missing or
+  failed evidence makes the gate route `rejected` automatically (no human
+  prompt). Approvals bind the revision hash exactly as P2.
+- **D4 — Independence rule generalised.** Review evidence must come from a
+  different *role* than the role that produced the revision
+  (`node_runs.role` of the last snapshot). Configurable per gate.
+- **D5 — Rework cap = guarded edge** (T02 D4). The P2 env var becomes the
+  default `max_traversals`.
+- **D6 — External actions stay records-first.** `send/publish/dns/deploy`
+  nodes need their own approval gate; real effects come from tools (T08/T11)
+  that check for a matching approval row before acting.
 
 ## Technical requirements
 
-* A run's artifacts stay immutable per revision: evidence and approvals
-  bind the exact revision hash, and a changed tree invalidates them.
-* Test/review evidence is accepted only in the stages P2 defines, and no
-  evidence is accepted after a terminal state.
-* Every test command is bounded: timeouts kill the whole process group and
-  record failed evidence rather than blocking the run.
-* Workflow command nodes take a per-workflow `env_allow` list, merged with
-  the global `EMBER_SHELL_ENV_ALLOW` allowlist, and the union is what the
-  command inherits (see `SECURITY.md`, "Child-process environment
-  allowlist").
+- New columns: `workflow_evidence.node_key`, `.attempt`, `.role`;
+  `workflow_approvals.node_key`. Reuse tables, add `run_id` FK to `runs`.
+- Workflow command nodes take a per-workflow `env_allow` list,
+  merged with the global `EMBER_SHELL_ENV_ALLOW` allowlist, and
+  the union is what the command inherits (T00b A3 requirement,
+  carried from the previous repo placeholder card; see
+  `SECURITY.md`, "Child-process environment allowlist").
+- `command` executor: `sh -c` in the node's workspace (worktree), timeout,
+  output to `<data-dir>/runs/<run>/<node>/<attempt>.log`, log hash, port
+  `ok` iff exit 0. Output for the next node: `{exit_code, log_path,
+  tail: last 50 lines}` — never the full log (token budget).
+- Legacy migration: existing `workflow_runs` → `runs` (status mapped),
+  stages → `node_runs`; definitions `legacy-app` v1 / `legacy-service` v1
+  seeded by T02.
+- `ember workflow <old cmds>` keep working for one release as thin wrappers
+  that enqueue `user.command` events; print a deprecation notice.
 
-## Definition of done
+## Implementation plan
 
-Unspecified until the card is picked up; T01–T17 sequencing applies.
+1. Extract snapshot/evidence/approval functions into `src/workflow/evidence.rs`
+   keyed by `(run_id, node_key, attempt)`.
+2. Implement `command` executor + evidence option.
+3. Implement gate `requires` + revision-bound approval.
+4. Data migration + legacy wrappers.
+5. Rewrite `tests/p2_workflows.rs` against the `legacy-app` definition
+   (same 10 behaviours) and remove `stage_template()`.
+
+## Acceptance tests
+
+All 10 P2 behaviours pass via the graph runner: stale approval after
+re-snapshot; failed test blocks gate; self-review rejected; rework cap
+escalates; promotion copies only the approved revision and verifies by hash.
+
+## Risks / open questions
+
+Git revision vs directory snapshot: decide per node with
+`snapshot.kind = git|dir`; default `git` when the workspace is a repo.

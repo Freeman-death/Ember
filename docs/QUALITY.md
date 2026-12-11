@@ -6,6 +6,83 @@ at `ff571e3` (branch point for T00); each Q-item PR/batch appends an
 measured, not estimated: coverage / cargo-deny / cargo-audit say
 "not measured" when the tool is not installed.
 
+## T00 complete — summary (T00/T00b/T00c/T00d, measured 2026-12-11 on `development`)
+
+| Dimension | Measured result |
+|---|---|
+| Tests | 259 tests listed (default features) / 342 (`--features security`, same for `--all-features`) on this darwin host — the Linux-only D2 fd test adds one more on Linux. `EMBER_CI_MODE=native ./scripts/ci.sh --full` PASS: fmt + clippy `-D warnings` + default tests + `cargo deny check` + `cargo audit` + `--features security` tests + TUI screenshots (re-run at D5 on the final head) |
+| Security | `cargo deny` PASS, `cargo audit` PASS (exit 0, 5 allowed warnings — see Summary below); 0 `unwrap`/`expect`/`panic!` outside tests; `unsafe` only in `src/sys/process.rs` (each block `// SAFETY:` + tested) plus one string literal; child env is allowlist-only and fail-closed (README "Child-process environment") |
+| Error handling | Typed per-module errors throughout; `SessionError` typed enum replaces `Box<dyn Error>` in the agent session/children APIs. `Box<dyn Error>` remains only at upstream-trait-forced boundaries (6 `Tool::execute` impls, `ModelProvider` impls, `ThreadConfigSource::resolve`), converted once at those boundaries |
+| Maintainability | Files >800 lines (raw `wc -l`): only frozen `security.rs` (1694) + `security_service.rs` (1283) and test-only `tools/local_tests.rs` (809). Functions >80 lines (brace scan re-measured 2026-12-11): exactly 4, all frozen-feature (below). `clippy::needless_pass_by_value` denied with 0 allowed exceptions |
+| Scope | T00/T00b/T00c: no behaviour changes beyond the documented exceptions (Q6 env allowlist — including the +44 B shell-tool description visible in the S4 screenshot diff below — axum ingress internals, numbered-migrations framework, A4 workflow-test timeout). T00d D2 is confinement hardening with no intended behaviour change (shell spawn now fails closed if the cwd fd duplicate fails, instead of ever spawning unconfined) |
+
+TUI screenshot suite: PASS — 20/24 identical, 4 expected diffs (listed), tmux 3.8a, 2026-12-11
+
+Screenshot comparison (D1): goldens were regenerated at the
+pre-T00 commit `c1fe52b` (tree-identical to `ff571e3`,
+`7e98f334…`) with `P4_SHOTS_DIR` pointed at a scratch directory,
+and compared byte-for-byte (PNG SHA-256 + plain-text twins)
+against the `ci.sh --full` captures on `development`
+(Python 3.14.6, Pillow 12.3.0, tmux 3.8a). Expected diffs, and
+only these:
+
+- `s4-context-{80x24,120x40,200x50}` — Tool definitions
+  5,717 B → 5,761 B (+44 B = T00 Q6 shell-tool description
+  109 → 153 chars), with the resulting percentage/headroom
+  knock-on figures only; layout and all other rows identical.
+- `s3-approval-120x40` — bottom-line thinking timer
+  `0:00.5` → `0:00.6` only; live-capture tick nondeterminism
+  (a second capture of the same tree matched the golden there,
+  21/24, and two current-tree captures differ only at this spot).
+
+No screenshot regressions were found, so no regression fix/test
+commit was needed. `shots/` is gitignored and the harness has no
+golden-update mechanism (its contract is non-blank PNGs +
+on-screen markers, `--verify`), so no golden images were
+committed or updated. `scripts/ci.sh --full` now fails hard
+when tmux is missing (naming the tool and how to install it);
+only `EMBER_ALLOW_SKIP_TUI=1` skips, printing a warning banner.
+
+### Remaining exceptions
+
+- **Frozen security files** — `src/security.rs` (1694 lines) and
+  `src/security_service.rs` (1283) are the only production files
+  >800 lines, and all 4 remaining functions >80 lines are in the
+  frozen `security` feature: `security.rs validate_parsed_manifest`
+  (~157, cohesive manifest validation), `security_catalog.rs
+  validate_entry` (~113) and `parse_catalog_bytes` (~92, catalog
+  parsing), `bin/ember-security-service main` (~84, binary entrypoint
+  wiring). Reason for every one: untouched by design while the
+  P5–P7 security mode is frozen behind `--features security`.
+- **TTY coverage gaps** — merged subprocess-profile coverage
+  measured at B5 (see below) remains near-zero on TTY/live paths:
+  `cli/tui_host.rs` 0.83%, `cli/snapshots.rs` 0%, `picker.rs` 0%,
+  `cli/models.rs` 0% (needs a live provider), `cli/repl.rs` 34.06%
+  (piped run only). The D1 tmux screenshots exercise the TUI
+  visually but do not count as llvm-cov coverage.
+- **Non-unix shell cwd fallback** — without unix fd-based
+  `fchdir`, the shell tool falls back to the resolved display
+  path (`current_dir`); documented residual, unchanged by T00d.
+- **Linux-only fd test** — `detach_at_dir_dup_fd_not_inherited_by_child`
+  is `#[cfg(target_os = "linux")]` and did not run on the darwin
+  host used for this closeout; it must run in a Linux gate.
+
+### Deferred items (one line each, mapped to their T-card)
+
+- Frozen `security.rs`/`security_service.rs` splits and the
+  `read_request` hand parser go with unfreezing/deleting the
+  security feature → T17 cleanup (Hermes decoupling, security freeze).
+- workflow test-command cwd is path-based (`workflow/mod.rs:279`, Ember-owned snapshot dir) → T04 command nodes.
+- TTY/live-provider/binary coverage harness (`cli/tui_host.rs`,
+  `cli/snapshots.rs`, `picker.rs`, `cli/models.rs`, `cli/repl.rs`,
+  ingress serve path) → T01 daemon/TUI-client rewire.
+- Non-unix (fd-less) shell-cwd confinement → T08 native DevOps tools.
+- `Box<dyn Error>` at upstream trait boundaries (`Tool::execute`,
+  `ModelProvider`, `ThreadConfigSource::resolve`) → T03 workflow
+  runner / T05 agent roles, when those execution seams are rebuilt.
+- Ingress folded into the daemon as an optional HTTP listener
+  (with its serve-path coverage) → T01 daemon event queue.
+
 ## Summary
 
 | Metric | Before (ff571e3) | After (T00b B5) |
@@ -17,7 +94,7 @@ measured, not estimated: coverage / cargo-deny / cargo-audit say
 | cargo clippy -D warnings | PASS | PASS (`cargo clippy --all-targets --locked` and `--all-features`, both `-D warnings` clean); selective pedantic deny now includes `clippy::needless_pass_by_value` (enabled in lib/main/bin crates, 0 sites allowed exceptions — see B5 block) |
 | cargo deny / audit | not measured (not installed) | PASS / PASS (`cargo deny check` exit 0; `cargo audit` exit 0 with 5 allowed warnings) |
 | coverage | not measured (cargo-llvm-cov not installed) | overall 75.97% lines merged (12,641 lines; default features). ingress 86.18% → **95.74%**, tools/local 86.39% → **95.50%** (85% targets met at `d1dedcb` already; B5 fault-injection tests widened the margin; T00 was 83.0%/83.0%). Binary crate measured by merged subprocess profiles: main.rs 91.30%, cli/ aggregate 39.88% (9 files; tui_host/models/snapshots ≈0% — TTY/live-provider paths, see B5 block), main+cli 41.84%, bin/ember-ingress 37.89% |
-| Tests listed | 260 | 258 default features / 341 with `--all-features` (256/339 at B5; +2 post-B5: shell-cwd swap race, `detach_at_dir` chdir) |
+| Tests listed | 260 | 259 default features / 342 with `--all-features` on darwin (256/339 at B5; +2 post-B5: shell-cwd swap race, `detach_at_dir` chdir; +1 T00d D2 `detach_at_dir_survives_handle_drop` on unix hosts, plus 1 Linux-only fd-inheritance test on Linux) |
 
 ## Before — ff571e3 baseline (`scripts/quality.sh` output)
 
@@ -164,8 +241,11 @@ Fuzz (T00 Q10): `cargo +nightly fuzz run` 301s each — skill_frontmatter
 2,735,427 runs, workflow_manifest 3,210,684 runs, **no crashes**
 (no artifacts). Gate evidence: `EMBER_CI_MODE=native ./scripts/ci.sh --full`
 exit 0 (native PASS, cargo deny PASS, cargo audit PASS,
-`cargo test --features security` PASS, TUI screenshot suite SKIPPED —
-tmux not installed locally). `p0_restart` looped 20/20 pass.
+`cargo test --features security` PASS, TUI screenshot suite:
+PASS — 20/24 identical, 4 expected diffs (listed), tmux 3.8a, 2026-12-11 —
+the T00-era note here recorded that tmux was unavailable locally;
+that gap was closed by T00d D1, see "T00 complete" at the top).
+`p0_restart` looped 20/20 pass.
 One `p1_subagents` failure was observed only while fuzz+builds saturated
 the CPU concurrently; clean re-runs pass (documented flake-under-load).
 

@@ -21,8 +21,9 @@ Hermes-style `/model` picker.
 > behaviour" below for what has actually been exercised end to
 > end, and "Known limitations" for what has not.
 >
-> Current work: **T00 quality hardening** (no behaviour changes)
-> on branch `t00-quality-hardening` — scorecard in
+> Current work happens on branch **`development`**. **T00/T00b
+> quality hardening is complete** on `development` (landing on
+> `main` via PR #16) — scorecard in
 > [docs/QUALITY.md](docs/QUALITY.md), architecture in
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), threat model in
 > [SECURITY.md](SECURITY.md). The T-card roadmap index is
