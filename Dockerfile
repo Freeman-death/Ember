@@ -70,3 +70,23 @@ FROM debian:bookworm-slim AS runtime
 COPY --from=build /app/target/release/ember /usr/local/bin/ember
 
 ENTRYPOINT ["/usr/local/bin/ember"]
+
+
+FROM debian:bookworm-slim AS daemon
+
+# T01 slice 4: `ember daemon` (durable event queue) as a foreground PID 1.
+# One container per data dir — the flock on <data-dir>/ember.lock refuses
+# a second instance. `STOPSIGNAL SIGTERM` reaches the drain handler through
+# the entrypoint's `exec`, so in-flight work finishes (<=30 s) before exit.
+RUN groupadd --system --gid 10001 ember \
+    && useradd --system --uid 10001 --gid ember --home-dir /data ember \
+    && mkdir -p /data/logs \
+    && chown -R ember:ember /data
+
+COPY --from=build /app/target/release/ember /usr/local/bin/ember
+COPY deploy/docker-entrypoint.sh /usr/local/bin/ember-entrypoint
+
+ENV EMBER_DATA_DIR=/data
+USER ember
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/ember-entrypoint"]

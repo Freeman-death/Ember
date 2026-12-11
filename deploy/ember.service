@@ -1,0 +1,33 @@
+[Unit]
+Description=Ember daemon — durable event queue (T01)
+Documentation=https://github.com/Freeman-death/Ember/blob/development/docs/DAEMON.md
+After=default.target
+
+[Service]
+Type=simple
+# Foreground loop: systemd owns backgrounding (card step 6). `exec`-style
+# direct start means SIGTERM reaches the daemon itself, which drains
+# in-flight work (EMBER_DAEMON_DRAIN_SECS, default 30 s) and then exits 0.
+ExecStart=/usr/local/bin/ember daemon --foreground
+WorkingDirectory=%h
+Environment=EMBER_DATA_DIR=%h/.ember
+# A 30 s drain plus engine teardown must fit inside TimeoutStopSec, or
+# systemd escalates to SIGKILL and the claim is only recoverable via its
+# lease (which is still safe — just slower).
+KillSignal=SIGTERM
+TimeoutStopSec=40
+Restart=on-failure
+RestartSec=5
+
+# One daemon per data dir: the flock on <data-dir>/ember.lock enforces it.
+# A second start exits non-zero with "another ember daemon is already
+# running for this data dir (...)"; that is a defect to fix, so do not
+# restart-loop on it.
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

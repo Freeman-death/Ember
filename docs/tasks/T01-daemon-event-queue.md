@@ -48,7 +48,29 @@
 > keys until T03's `runs.status` lands behind the same store
 > helpers. Covered by the `dispatcher` unit tests.
 > Slices 4–7 (daemon process, control socket/CLI, TUI client mode,
-> ingress merge) are **not started**.
+> ingress merge). Slice 4 is done (below); 5–7 are **not started**.
+> **Slice 4 (daemon process) DONE.** `ember daemon` runs the existing
+> dispatcher in the foreground: `src/daemon/mod.rs` (lock → log → db →
+> engine → tick loop, SIGTERM/SIGINT drain), `src/daemon/lock.rs`
+> (flock on `<data-dir>/ember.lock` held for the process lifetime,
+> `daemon_state.instance_pid`/`instance_started_at` informational),
+> `src/daemon/runtime.rs` (D2 split: multi-thread I/O runtime + one
+> dedicated OS thread with a current-thread runtime + `LocalSet` that
+> constructs and uses the Infinity `Session`; `mpsc` only),
+> `src/daemon/logging.rs` (JSON lines, bounded rotation, never payloads)
+> and `src/cli/daemon_cmd.rs` (thin CLI; no double-fork — service
+> managers own backgrounding). The flock wrapper lives in
+> `src/sys/process.rs` (the only `unsafe` home). Drain is
+> `EMBER_DAEMON_DRAIN_SECS` (30 s): an in-flight tick is abandoned at the
+> deadline and its claims keep their leases, so the next start's
+> `startup.reclaim` recovers them (at-least-once + idempotent handlers).
+> Ops: `deploy/ember.service`, `deploy/docker-entrypoint.sh`, Dockerfile
+> `daemon` stage, `docs/DAEMON.md`. Covered by the `daemon::` unit tests
+> and `tests/t01_daemon.rs` (real subprocesses: flock refusal, SIGKILL
+> reclaim + single effect, SIGTERM drain, drain-timeout recoverability,
+> startup reclaim ordering, log rotation without secrets). No handler
+> kinds yet (slices 5–7/T02/T03); no control socket, listener or `runs`
+> table.
 
 ## Summary
 
