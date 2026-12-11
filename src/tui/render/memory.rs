@@ -2,11 +2,36 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
-use crate::tui::app::App;
+use crate::tui::app::{App, MemoryItem};
 
 use super::palette::Palette;
 use super::put_line;
 use super::wrap::wrap_plain;
+
+fn memory_row_line(item: &MemoryItem, is_selected: bool, pal: Palette) -> Line<'static> {
+    let preview: String = item
+        .value
+        .chars()
+        .take(48)
+        .collect::<String>()
+        .replace('\n', " ");
+    let text = format!("{}  {}  {}", item.key, preview, item.age_label);
+    if is_selected {
+        Line::from(vec![
+            Span::styled("› ".to_string(), pal.reversed()),
+            Span::styled(text, pal.reversed()),
+        ])
+    } else {
+        Line::from(Span::styled(format!("  {text}"), pal.muted()))
+    }
+}
+
+fn memory_expanded_lines(item: &MemoryItem, width: usize, pal: Palette) -> Vec<Line<'static>> {
+    wrap_plain(&item.value, width)
+        .into_iter()
+        .map(|l| Line::from(Span::styled(format!("  {l}"), pal.muted())))
+        .collect()
+}
 
 pub(super) fn render_memory(
     buf: &mut Buffer,
@@ -46,46 +71,20 @@ pub(super) fn render_memory(
         if row >= body_h {
             break;
         }
-        let preview: String = item
-            .value
-            .chars()
-            .take(48)
-            .collect::<String>()
-            .replace('\n', " ");
-        let text = format!("{}  {}  {}", item.key, preview, item.age_label);
-        if idx == selected {
-            put_line(
-                buf,
-                area.x,
-                area.y + 2 + row as u16,
-                area.width,
-                Line::from(vec![
-                    Span::styled("› ".to_string(), pal.reversed()),
-                    Span::styled(text, pal.reversed()),
-                ]),
-            );
-        } else {
-            put_line(
-                buf,
-                area.x,
-                area.y + 2 + row as u16,
-                area.width,
-                Line::from(Span::styled(format!("  {text}"), pal.muted())),
-            );
-        }
+        put_line(
+            buf,
+            area.x,
+            area.y + 2 + row as u16,
+            area.width,
+            memory_row_line(item, idx == selected, pal),
+        );
         row += 1;
         if idx == selected && expanded {
-            for l in wrap_plain(&item.value, area.width as usize) {
+            for line in memory_expanded_lines(item, area.width as usize, pal) {
                 if row >= body_h {
                     break;
                 }
-                put_line(
-                    buf,
-                    area.x,
-                    area.y + 2 + row as u16,
-                    area.width,
-                    Line::from(Span::styled(format!("  {l}"), pal.muted())),
-                );
+                put_line(buf, area.x, area.y + 2 + row as u16, area.width, line);
                 row += 1;
             }
         }

@@ -9,31 +9,10 @@ use super::prompt::fmt_num;
 use super::put_line;
 use super::wrap::wrap_plain;
 
-pub(super) fn render_context(
-    buf: &mut Buffer,
-    area: Rect,
-    pal: Palette,
-    app: &App,
-    snapshot: &ContextSnapshot,
-    scroll: u16,
-) {
-    if area.height == 0 {
-        return;
-    }
-    let wide = area.width >= 100;
+/// Segmented proportional bar (last segment absorbs drift).
+fn context_bar_line(snapshot: &ContextSnapshot, area_width: u16, pal: Palette) -> Line<'static> {
     let total = snapshot.total_bytes();
-    let mut content: Vec<Line<'static>> = Vec::new();
-    content.push(Line::from(Span::styled(
-        "/context".to_string(),
-        pal.white_bold(),
-    )));
-    content.push(Line::from(Span::styled(
-        "esc to return — transcript and scroll preserved".to_string(),
-        pal.muted(),
-    )));
-    content.push(Line::raw(""));
-    // Segmented proportional bar (last segment absorbs drift).
-    let bar_w = (area.width as usize).saturating_sub(4);
+    let bar_w = (area_width as usize).saturating_sub(4);
     let glyphs = ['█', '▓', '▒', '░', '█', '▓'];
     let mut spans = vec![Span::styled("  ".to_string(), pal.white())];
     if total > 0 && bar_w > 0 {
@@ -56,8 +35,15 @@ pub(super) fn render_context(
             spans.push(Span::styled(glyph.to_string().repeat(w), style));
         }
     }
-    content.push(Line::from(spans));
-    content.push(Line::raw(""));
+    Line::from(spans)
+}
+
+fn context_segment_lines(
+    snapshot: &ContextSnapshot,
+    total: usize,
+    pal: Palette,
+) -> Vec<Line<'static>> {
+    let mut content: Vec<Line<'static>> = Vec::new();
     for seg in &snapshot.segments {
         let pct = if total > 0 {
             seg.bytes as f64 * 100.0 / total as f64
@@ -84,7 +70,15 @@ pub(super) fn render_context(
         );
         content.push(Line::from(Span::styled(row, pal.muted())));
     }
-    content.push(Line::raw(""));
+    content
+}
+
+fn context_headroom_lines(
+    app: &App,
+    total: usize,
+    width: usize,
+    pal: Palette,
+) -> Vec<Line<'static>> {
     let approx_total = ContextSnapshot::approx_tokens(total);
     let headroom = match app.context_limit {
         Some(limit) if limit > 0 => {
@@ -102,14 +96,44 @@ pub(super) fn render_context(
     // at 80 cols. At wide widths both fit on one line (golden shape);
     // below that, word-wrap to the overlay width so every word renders
     // and the footnote is always present (§3 labeling is not optional).
+    let mut content: Vec<Line<'static>> = Vec::new();
     let headroom_line = format!("{:<35}{}", "Headroom", headroom);
-    for l in wrap_plain(&headroom_line, area.width as usize) {
+    for l in wrap_plain(&headroom_line, width) {
         content.push(Line::from(Span::styled(l, pal.muted())));
     }
     let foot_note = " bytes exact · ≈tokens estimated at 4 chars/token; provider-reported usage is exact in /usage";
-    for l in wrap_plain(foot_note, area.width as usize) {
+    for l in wrap_plain(foot_note, width) {
         content.push(Line::from(Span::styled(l, pal.muted())));
     }
+    content
+}
+
+pub(super) fn render_context(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: Palette,
+    app: &App,
+    snapshot: &ContextSnapshot,
+    scroll: u16,
+) {
+    if area.height == 0 {
+        return;
+    }
+    let wide = area.width >= 100;
+    let total = snapshot.total_bytes();
+    let mut content: Vec<Line<'static>> = vec![
+        Line::from(Span::styled("/context".to_string(), pal.white_bold())),
+        Line::from(Span::styled(
+            "esc to return — transcript and scroll preserved".to_string(),
+            pal.muted(),
+        )),
+        Line::raw(""),
+        context_bar_line(snapshot, area.width, pal),
+        Line::raw(""),
+    ];
+    content.extend(context_segment_lines(snapshot, total, pal));
+    content.push(Line::raw(""));
+    content.extend(context_headroom_lines(app, total, area.width as usize, pal));
     let foot = if wide {
         "esc close · alt+c · /usage for exact provider numbers"
     } else {

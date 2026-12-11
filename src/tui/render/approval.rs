@@ -2,7 +2,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
-use crate::tui::app::App;
+use crate::tui::app::{App, ApprovalView};
 
 use super::palette::Palette;
 use super::put_line;
@@ -76,22 +76,7 @@ fn approval_diff_lines(view: &crate::tui::app::ApprovalView) -> Vec<String> {
     out
 }
 
-/// Approval dialog (S3 shape): bordered box in the transcript area,
-/// full args wrapped, `y` inverted, esc-deny fail-closed line.
-pub(super) fn render_approval(
-    buf: &mut Buffer,
-    area: Rect,
-    pal: Palette,
-    app: &App,
-    transcript_h: u16,
-) {
-    let Some(view) = &app.approval else { return };
-    if area.width < 16 || transcript_h < 4 {
-        return;
-    }
-    let outer_w = (area.width as usize).saturating_sub(8).max(8);
-    let x = area.x + 4;
-    let inner_w = outer_w.saturating_sub(4).max(1);
+fn approval_rows(view: &ApprovalView, pal: Palette, inner_w: usize) -> Vec<Line<'static>> {
     let hint = approval_first_token(&view.summary);
     let mut rows: Vec<Line<'static>> = Vec::new();
     let line1 = if hint.is_empty() {
@@ -128,31 +113,59 @@ pub(super) fn render_approval(
         Span::styled("y".to_string(), pal.reversed()),
         Span::styled(" approve      n deny   esc deny".to_string(), pal.muted()),
     ]));
-    let content_h = rows.len() as u16;
-    let dlg_h = content_h + 2;
-    let top = area.y + transcript_h.saturating_sub(dlg_h + 1);
-    // F3: diff underlay immediately above the dialog (write/edit only),
-    // drawn into the transcript rows the dialog does not cover.
+    rows
+}
+
+/// F3: diff underlay immediately above the dialog (write/edit only),
+/// drawn into the transcript rows the dialog does not cover.
+fn draw_approval_diff(buf: &mut Buffer, area: Rect, pal: Palette, view: &ApprovalView, top: u16) {
     let diff_lines = approval_diff_lines(view);
-    if !diff_lines.is_empty() && top > area.y {
-        let mut flat: Vec<String> = Vec::new();
-        for l in &diff_lines {
-            flat.extend(wrap_plain(l, area.width as usize));
-        }
-        let avail = (top - area.y) as usize;
-        let shown = flat.len().min(avail);
-        let start = flat.len() - shown;
-        let first_y = top - shown as u16;
-        for (i, l) in flat.into_iter().skip(start).enumerate() {
-            put_line(
-                buf,
-                area.x,
-                first_y + i as u16,
-                area.width,
-                Line::from(Span::styled(l, pal.muted())),
-            );
-        }
+    if diff_lines.is_empty() || top <= area.y {
+        return;
     }
+    let mut flat: Vec<String> = Vec::new();
+    for l in &diff_lines {
+        flat.extend(wrap_plain(l, area.width as usize));
+    }
+    let avail = (top - area.y) as usize;
+    let shown = flat.len().min(avail);
+    let start = flat.len() - shown;
+    let first_y = top - shown as u16;
+    for (i, l) in flat.into_iter().skip(start).enumerate() {
+        put_line(
+            buf,
+            area.x,
+            first_y + i as u16,
+            area.width,
+            Line::from(Span::styled(l, pal.muted())),
+        );
+    }
+}
+
+struct ApprovalBoxLayout {
+    outer_w: usize,
+    x: u16,
+    inner_w: usize,
+    top: u16,
+    dlg_h: u16,
+    transcript_h: u16,
+}
+
+fn draw_approval_box(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: Palette,
+    rows: Vec<Line<'static>>,
+    layout: ApprovalBoxLayout,
+) {
+    let ApprovalBoxLayout {
+        outer_w,
+        x,
+        inner_w,
+        top,
+        dlg_h,
+        transcript_h,
+    } = layout;
     let border = pal.dialog_border();
     let top_line = format!("┌{}┐", "─".repeat(outer_w.saturating_sub(2)));
     put_line(
@@ -186,4 +199,40 @@ pub(super) fn render_approval(
             Line::from(Span::styled(bottom_line, border)),
         );
     }
+}
+
+/// Approval dialog (S3 shape): bordered box in the transcript area,
+/// full args wrapped, `y` inverted, esc-deny fail-closed line.
+pub(super) fn render_approval(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: Palette,
+    app: &App,
+    transcript_h: u16,
+) {
+    let Some(view) = &app.approval else { return };
+    if area.width < 16 || transcript_h < 4 {
+        return;
+    }
+    let outer_w = (area.width as usize).saturating_sub(8).max(8);
+    let x = area.x + 4;
+    let inner_w = outer_w.saturating_sub(4).max(1);
+    let rows = approval_rows(view, pal, inner_w);
+    let dlg_h = rows.len() as u16 + 2;
+    let top = area.y + transcript_h.saturating_sub(dlg_h + 1);
+    draw_approval_diff(buf, area, pal, view, top);
+    draw_approval_box(
+        buf,
+        area,
+        pal,
+        rows,
+        ApprovalBoxLayout {
+            outer_w,
+            x,
+            inner_w,
+            top,
+            dlg_h,
+            transcript_h,
+        },
+    );
 }

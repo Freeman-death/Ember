@@ -59,54 +59,39 @@ fn put_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: Line<'static>) {
     buf.set_line(x, y, &line, width);
 }
 
-/// Render the whole frame. Pure: same `(&App, Rect)` ⇒ same buffer.
-pub fn render(app: &App, area: Rect) -> Buffer {
-    let mut buf = Buffer::empty(area);
-    if area.width == 0 || area.height == 0 {
-        return buf;
-    }
-    let pal = Palette {
-        no_color: app.no_color,
+fn render_active_overlay(buf: &mut Buffer, app: &App, area: Rect, pal: Palette) -> bool {
+    let Some(overlay) = &app.overlay else {
+        return false;
     };
-
-    if let Some(overlay) = &app.overlay {
-        match overlay {
-            Overlay::Help { scroll } => render_help(&mut buf, area, pal, *scroll),
-            Overlay::Model(picker) => render_model(&mut buf, area, pal, picker),
-            Overlay::Context { scroll } => {
-                if let Some(snap) = &app.context_snapshot {
-                    render_context(&mut buf, area, pal, app, snap, *scroll);
-                }
+    match overlay {
+        Overlay::Help { scroll } => render_help(buf, area, pal, *scroll),
+        Overlay::Model(picker) => render_model(buf, area, pal, picker),
+        Overlay::Context { scroll } => {
+            if let Some(snap) = &app.context_snapshot {
+                render_context(buf, area, pal, app, snap, *scroll);
             }
-            Overlay::Usage { scroll } => render_usage(&mut buf, area, pal, app, *scroll),
-            Overlay::Sessions { selected } => render_sessions(&mut buf, area, pal, app, *selected),
-            Overlay::Memory { selected, expanded } => {
-                render_memory(&mut buf, area, pal, app, *selected, *expanded);
-            }
-            Overlay::Lines {
-                title,
-                lines,
-                scroll,
-            } => render_lines_overlay(&mut buf, area, pal, title, lines, *scroll),
         }
-        return buf;
+        Overlay::Usage { scroll } => render_usage(buf, area, pal, app, *scroll),
+        Overlay::Sessions { selected } => render_sessions(buf, area, pal, app, *selected),
+        Overlay::Memory { selected, expanded } => {
+            render_memory(buf, area, pal, app, *selected, *expanded);
+        }
+        Overlay::Lines {
+            title,
+            lines,
+            scroll,
+        } => render_lines_overlay(buf, area, pal, title, lines, *scroll),
     }
+    true
+}
 
-    let input_rows = input_line_count(app, area.width) as u16;
-    // Prompt block is always the last input_rows+3 rows; hairlines
-    // never move (more input ⇒ transcript shrinks, block grows up).
-    let block_h = input_rows + 3;
-    // Slash-command menu (§5): rows directly above the prompt block,
-    // shrinking the transcript area (transcript itself preserved).
-    let menu_rows: Vec<&str> = if app.menu_active() {
-        app.menu_matches()
-    } else {
-        Vec::new()
-    };
-    let menu_h = (menu_rows.len().min(8)) as u16;
-    let transcript_h = area.height.saturating_sub(block_h + menu_h);
-    let block_top = area.y + transcript_h + menu_h;
-
+fn render_transcript_pane(
+    buf: &mut Buffer,
+    app: &App,
+    area: Rect,
+    pal: Palette,
+    transcript_h: u16,
+) {
     let display = transcript_display_lines(app, pal, area.width as usize);
     let visible_nonblank = display
         .iter()
@@ -116,7 +101,7 @@ pub fn render(app: &App, area: Rect) -> Buffer {
         for (i, row) in LOGO_ROWS.iter().enumerate() {
             if (i as u16) < transcript_h {
                 put_line(
-                    &mut buf,
+                    buf,
                     area.x,
                     area.y + i as u16,
                     area.width,
@@ -130,50 +115,67 @@ pub fn render(app: &App, area: Rect) -> Buffer {
         let end = display.len().saturating_sub(scroll);
         let start = end.saturating_sub(avail);
         for (i, line) in display.into_iter().skip(start).take(avail).enumerate() {
-            put_line(&mut buf, area.x, area.y + i as u16, area.width, line);
+            put_line(buf, area.x, area.y + i as u16, area.width, line);
         }
     }
+}
 
-    // Command menu rows (above the prompt block).
-    if menu_h > 0 {
-        let shown = menu_rows.iter().take(menu_h as usize).collect::<Vec<_>>();
-        for (i, cmd) in shown.iter().enumerate() {
-            let y = area.y + transcript_h + i as u16;
-            let cmd_name: &str = cmd;
-            let (desc, shortcut) = super::app::COMMANDS
-                .iter()
-                .find(|(n, _, _)| *n == cmd_name)
-                .map(|(_, d, s)| (*d, *s))
-                .unwrap_or(("", ""));
-            let tail = if shortcut.is_empty() {
-                format!("  {desc}")
-            } else {
-                format!("  {desc}   {shortcut}")
-            };
-            let line = if i == app.menu_selected {
-                Line::from(vec![
-                    Span::styled(format!("› {cmd}"), pal.reversed()),
-                    Span::styled(tail, pal.muted()),
-                ])
-            } else {
-                Line::from(vec![
-                    Span::styled(format!("  {cmd}"), pal.white()),
-                    Span::styled(tail, pal.muted()),
-                ])
-            };
-            put_line(&mut buf, area.x, y, area.width, line);
-        }
+fn command_menu_line(cmd: &str, is_selected: bool, pal: Palette) -> Line<'static> {
+    let (desc, shortcut) = super::app::COMMANDS
+        .iter()
+        .find(|(n, _, _)| *n == cmd)
+        .map(|(_, d, s)| (*d, *s))
+        .unwrap_or(("", ""));
+    let tail = if shortcut.is_empty() {
+        format!("  {desc}")
+    } else {
+        format!("  {desc}   {shortcut}")
+    };
+    if is_selected {
+        Line::from(vec![
+            Span::styled(format!("› {cmd}"), pal.reversed()),
+            Span::styled(tail, pal.muted()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(format!("  {cmd}"), pal.white()),
+            Span::styled(tail, pal.muted()),
+        ])
     }
+}
 
-    // Approval dialog (modal over the transcript, under the prompt).
-    if app.approval.is_some() {
-        render_approval(&mut buf, area, pal, app, transcript_h);
+/// Command menu rows (above the prompt block).
+fn render_command_menu(
+    buf: &mut Buffer,
+    app: &App,
+    area: Rect,
+    pal: Palette,
+    menu_rows: &[&str],
+    transcript_h: u16,
+) {
+    let menu_h = (menu_rows.len().min(8)) as u16;
+    if menu_h == 0 {
+        return;
     }
+    for (i, cmd) in menu_rows.iter().take(menu_h as usize).enumerate() {
+        let y = area.y + transcript_h + i as u16;
+        let line = command_menu_line(cmd, i == app.menu_selected, pal);
+        put_line(buf, area.x, y, area.width, line);
+    }
+}
 
+fn render_prompt_block(
+    buf: &mut Buffer,
+    app: &App,
+    area: Rect,
+    pal: Palette,
+    block_top: u16,
+    input_rows: u16,
+) {
     // Prompt block: hairline, input lines, hairline, bottom line.
     let hair = "─".repeat(area.width as usize);
     put_line(
-        &mut buf,
+        buf,
         area.x,
         block_top,
         area.width,
@@ -210,21 +212,56 @@ pub fn render(app: &App, area: Rect) -> Buffer {
             Span::styled(prefix.to_string(), pal.white()),
             Span::styled(text.to_string(), pal.white()),
         ]);
-        put_line(&mut buf, area.x, block_top + 1 + r as u16, area.width, line);
+        put_line(buf, area.x, block_top + 1 + r as u16, area.width, line);
     }
     put_line(
-        &mut buf,
+        buf,
         area.x,
         block_top + 1 + input_rows,
         area.width,
         Line::from(Span::styled(hair, pal.hairline())),
     );
     put_line(
-        &mut buf,
+        buf,
         area.x,
         area.y + area.height - 1,
         area.width,
         bottom_line(app, pal),
     );
+}
+
+/// Render the whole frame. Pure: same `(&App, Rect)` ⇒ same buffer.
+pub fn render(app: &App, area: Rect) -> Buffer {
+    let mut buf = Buffer::empty(area);
+    if area.width == 0 || area.height == 0 {
+        return buf;
+    }
+    let pal = Palette {
+        no_color: app.no_color,
+    };
+    if render_active_overlay(&mut buf, app, area, pal) {
+        return buf;
+    }
+    let input_rows = input_line_count(app, area.width) as u16;
+    // Prompt block is always the last input_rows+3 rows; hairlines
+    // never move (more input ⇒ transcript shrinks, block grows up).
+    let block_h = input_rows + 3;
+    // Slash-command menu (§5): rows directly above the prompt block,
+    // shrinking the transcript area (transcript itself preserved).
+    let menu_rows: Vec<&str> = if app.menu_active() {
+        app.menu_matches()
+    } else {
+        Vec::new()
+    };
+    let menu_h = (menu_rows.len().min(8)) as u16;
+    let transcript_h = area.height.saturating_sub(block_h + menu_h);
+    let block_top = area.y + transcript_h + menu_h;
+    render_transcript_pane(&mut buf, app, area, pal, transcript_h);
+    render_command_menu(&mut buf, app, area, pal, &menu_rows, transcript_h);
+    // Approval dialog (modal over the transcript, under the prompt).
+    if app.approval.is_some() {
+        render_approval(&mut buf, area, pal, app, transcript_h);
+    }
+    render_prompt_block(&mut buf, app, area, pal, block_top, input_rows);
     buf
 }
