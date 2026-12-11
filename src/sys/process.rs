@@ -397,9 +397,8 @@ mod tests {
         );
         let out = cmd.output().expect("spawn sh");
         assert!(out.status.success(), "status: {:?}", out.status);
-        let child_fds: HashSet<&str> = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .collect();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let child_fds: HashSet<&str> = stdout.split_whitespace().collect();
         for fd in &new_fds {
             assert!(
                 !child_fds.contains(fd.as_str()),
