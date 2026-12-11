@@ -10,7 +10,7 @@ measured, not estimated: coverage / cargo-deny / cargo-audit say
 
 | Metric | Before (ff571e3) | After (T00b B5) |
 |---|---|---|
-| Files > 800 lines (src/) | 12 | 3 production files (lines before the first `#[cfg(test)]`): `security.rs` 1459 + `security_service.rs` 1283 (both frozen-feature) and `workflow/mod.rs` 888 (non-frozen residual — see B5 block); raw `wc -l` also lists test-heavy `ingress.rs` 1548 / `tools/local.rs` 921 (tests included) |
+| Files > 800 lines (src/) | 12 | 2 production files (lines before the first `#[cfg(test)]`): `security.rs` 1459 + `security_service.rs` 1283 (both frozen-feature exceptions); `workflow/mod.rs` 888 at B5 measurement split to 761 + `workflow/errors.rs` 137 (pure move, post-B5 follow-up); raw `wc -l` also lists test-heavy `ingress.rs` 1548 / `tools/local.rs` 921 (tests included) |
 | Functions > 80 lines (brace scan, advisory) | see before block | 12 remain: 4 frozen-feature + 8 non-frozen, each listed with a one-line reason in the B5 block (`scripts/quality.sh` brace scan) |
 | unwrap/expect/panic! outside tests | 25 | 0 (deny lints in lib/main/bin crates) |
 | unsafe sites | see before block (9 real + 2 string/comment mentions) | only `src/sys/process.rs` (4 blocks, each `// SAFETY:` + tested) + 1 string literal |
@@ -430,6 +430,11 @@ three >800; the first two are frozen-feature files, `workflow/mod.rs`
 is a non-frozen residual (contra earlier assumptions; B1 splits did
 not include it).
 
+Post-B5 follow-up (`53bb6b3`, pure move): the `WorkflowError` enum,
+`io_with`, and `From` impls moved verbatim to `workflow/errors.rs`
+(137 lines), leaving `workflow/mod.rs` at 761 lines — so the only
+production files >800 are now the two frozen-feature exceptions.
+
 Functions >80 (`scripts/quality.sh` brace scan): 12 total.
 
 * Frozen-feature: `security.rs:789 validate_parsed_manifest ~157`,
@@ -455,9 +460,10 @@ Functions >80 (`scripts/quality.sh` brace scan): 12 total.
 
 ### Deferred (current, superseding the T00 list above)
 
-* `src/workflow/mod.rs` (888 production lines) still exceeds 800;
-  frozen `security.rs`/`security_service.rs` splits go with
-  unfreezing/deleting the security feature.
+* Frozen `security.rs`/`security_service.rs` splits go with
+  unfreezing/deleting the security feature. (The `workflow/mod.rs`
+  888-line residual measured by B5 was closed post-B5 by the
+  `workflow/errors.rs` pure-move split, `53bb6b3`.)
 * Shell-tool `cwd` still goes through `resolve_inside` +
   process `current_dir` in `do_shell` (`tools/local.rs`) — B3 scope
   excluded the shell (a child process cwd cannot be a `cap-std`
