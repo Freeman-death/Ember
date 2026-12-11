@@ -169,7 +169,7 @@ pub(crate) async fn run_tui_client(socket_path: &Path) -> i32 {
                     let _ = bridge_ui_tx.send(e);
                 }
                 ember::daemon::client::SessionEvent::Snapshot(snap) => {
-                    apply_snapshot(&bridge_app, &snap)
+                    apply_snapshot(&bridge_app, &snap);
                 }
                 ember::daemon::client::SessionEvent::Approval(req) => {
                     bridge_approval(bridge_slot.clone(), bridge_handle.clone(), req);
