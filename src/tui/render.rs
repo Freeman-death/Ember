@@ -52,11 +52,11 @@ pub const LOGO_ROWS: [&str; 6] = [
     "|______||_|  |_|\\____/ |_|  \\_\\____/",
 ];
 
-fn put_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: Line<'static>) {
+fn put_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: &Line<'static>) {
     if width == 0 {
         return;
     }
-    buf.set_line(x, y, &line, width);
+    buf.set_line(x, y, line, width);
 }
 
 fn render_active_overlay(buf: &mut Buffer, app: &App, area: Rect, pal: Palette) -> bool {
@@ -105,7 +105,7 @@ fn render_transcript_pane(
                     area.x,
                     area.y + i as u16,
                     area.width,
-                    Line::from(Span::styled((*row).to_string(), pal.white_bold())),
+                    &Line::from(Span::styled((*row).to_string(), pal.white_bold())),
                 );
             }
         }
@@ -115,7 +115,7 @@ fn render_transcript_pane(
         let end = display.len().saturating_sub(scroll);
         let start = end.saturating_sub(avail);
         for (i, line) in display.into_iter().skip(start).take(avail).enumerate() {
-            put_line(buf, area.x, area.y + i as u16, area.width, line);
+            put_line(buf, area.x, area.y + i as u16, area.width, &line);
         }
     }
 }
@@ -160,7 +160,7 @@ fn render_command_menu(
     for (i, cmd) in menu_rows.iter().take(menu_h as usize).enumerate() {
         let y = area.y + transcript_h + i as u16;
         let line = command_menu_line(cmd, i == app.menu_selected, pal);
-        put_line(buf, area.x, y, area.width, line);
+        put_line(buf, area.x, y, area.width, &line);
     }
 }
 
@@ -179,7 +179,7 @@ fn render_prompt_block(
         area.x,
         block_top,
         area.width,
-        Line::from(Span::styled(hair.clone(), pal.hairline())),
+        &Line::from(Span::styled(hair.clone(), pal.hairline())),
     );
     let inner = (area.width as usize).saturating_sub(2).max(1);
     let wrapped = wrap_plain(&app.input, inner);
@@ -212,21 +212,21 @@ fn render_prompt_block(
             Span::styled(prefix.to_string(), pal.white()),
             Span::styled(text.to_string(), pal.white()),
         ]);
-        put_line(buf, area.x, block_top + 1 + r as u16, area.width, line);
+        put_line(buf, area.x, block_top + 1 + r as u16, area.width, &line);
     }
     put_line(
         buf,
         area.x,
         block_top + 1 + input_rows,
         area.width,
-        Line::from(Span::styled(hair, pal.hairline())),
+        &Line::from(Span::styled(hair, pal.hairline())),
     );
     put_line(
         buf,
         area.x,
         area.y + area.height - 1,
         area.width,
-        bottom_line(app, pal),
+        &bottom_line(app, pal),
     );
 }
 

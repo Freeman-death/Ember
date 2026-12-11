@@ -306,10 +306,10 @@ fn spawn_trigger_chunks(ctx: &RouteContext) -> Option<ChunkVec> {
     ))
 }
 
-fn continuation_chunks(result_text: String) -> ChunkVec {
+fn continuation_chunks(result_text: &str) -> ChunkVec {
     text_chunks(format!(
         "Scripted continuation after tool result: {}",
-        truncate(&result_text, 300)
+        truncate(result_text, 300)
     ))
 }
 
@@ -360,7 +360,7 @@ fn text_reply_chunks(ctx: &RouteContext) -> ChunkVec {
 /// continuation first, then the last-user keyword triggers.
 fn generic_chunks(ctx: &RouteContext) -> ChunkVec {
     if let Some(result_text) = last_tool_result_text(&ctx.history) {
-        return continuation_chunks(result_text);
+        return continuation_chunks(&result_text);
     }
     let user = ctx.last_user.to_lowercase();
     if user.contains("edit file ") {

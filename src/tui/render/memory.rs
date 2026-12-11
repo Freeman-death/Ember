@@ -49,7 +49,7 @@ pub(super) fn render_memory(
         area.x,
         area.y,
         area.width,
-        Line::from(Span::styled("/memory".to_string(), pal.white_bold())),
+        &Line::from(Span::styled("/memory".to_string(), pal.white_bold())),
     );
     if app.memory_items.is_empty() && area.height > 2 {
         put_line(
@@ -57,7 +57,7 @@ pub(super) fn render_memory(
             area.x,
             area.y + 2,
             area.width,
-            Line::from(Span::styled("(no memory rows)".to_string(), pal.muted())),
+            &Line::from(Span::styled("(no memory rows)".to_string(), pal.muted())),
         );
     }
     let body_h = area.height.saturating_sub(3) as usize;
@@ -76,7 +76,7 @@ pub(super) fn render_memory(
             area.x,
             area.y + 2 + row as u16,
             area.width,
-            memory_row_line(item, idx == selected, pal),
+            &memory_row_line(item, idx == selected, pal),
         );
         row += 1;
         if idx == selected && expanded {
@@ -84,7 +84,7 @@ pub(super) fn render_memory(
                 if row >= body_h {
                     break;
                 }
-                put_line(buf, area.x, area.y + 2 + row as u16, area.width, line);
+                put_line(buf, area.x, area.y + 2 + row as u16, area.width, &line);
                 row += 1;
             }
         }
@@ -94,7 +94,7 @@ pub(super) fn render_memory(
         area.x,
         area.y + area.height - 1,
         area.width,
-        Line::from(Span::styled(
+        &Line::from(Span::styled(
             "enter expand · p purge · esc close".to_string(),
             pal.muted(),
         )),

@@ -252,14 +252,14 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
-    fn json(status: u16, body: Value) -> Self {
+    fn json(status: u16, body: &Value) -> Self {
         Self {
             status,
             body: body.to_string(),
         }
     }
     fn error(status: u16, message: &str) -> Self {
-        Self::json(status, json!({ "error": message }))
+        Self::json(status, &json!({ "error": message }))
     }
 }
 
@@ -286,7 +286,7 @@ pub fn handle(store: &CallbackStore, config: &IngressConfig, req: &HttpRequest) 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/healthz") => HttpResponse::json(
             200,
-            json!({
+            &json!({
                 "status": "ok",
                 "revision": config.revision,
                 "tenant": config.tenant,
@@ -295,7 +295,7 @@ pub fn handle(store: &CallbackStore, config: &IngressConfig, req: &HttpRequest) 
         ("POST", "/v1/callbacks") => handle_callback(store, config, req, "callback"),
         ("GET", "/v1/callbacks") => match (store.count(), store.keys()) {
             (Ok(count), Ok(keys)) => {
-                HttpResponse::json(200, json!({ "count": count, "keys": keys }))
+                HttpResponse::json(200, &json!({ "count": count, "keys": keys }))
             }
             _ => HttpResponse::error(500, "ledger unavailable"),
         },
@@ -323,11 +323,11 @@ fn handle_callback(
     match store.record(&key, &config.tenant, source, &req.body) {
         Ok(RecordOutcome::New) => HttpResponse::json(
             202,
-            json!({ "status": "accepted", "idempotency_key": key, "effects": 1 }),
+            &json!({ "status": "accepted", "idempotency_key": key, "effects": 1 }),
         ),
         Ok(RecordOutcome::Duplicate) => HttpResponse::json(
             200,
-            json!({ "status": "duplicate", "idempotency_key": key, "effects": 1 }),
+            &json!({ "status": "duplicate", "idempotency_key": key, "effects": 1 }),
         ),
         Err(_) => HttpResponse::error(409, "idempotency key conflict"),
     }
@@ -359,11 +359,11 @@ fn handle_telegram(
     match store.record(&key, &config.tenant, "telegram", &req.body) {
         Ok(RecordOutcome::New) => HttpResponse::json(
             202,
-            json!({ "status": "accepted", "idempotency_key": key, "effects": 1 }),
+            &json!({ "status": "accepted", "idempotency_key": key, "effects": 1 }),
         ),
         Ok(RecordOutcome::Duplicate) => HttpResponse::json(
             200,
-            json!({ "status": "duplicate", "idempotency_key": key, "effects": 1 }),
+            &json!({ "status": "duplicate", "idempotency_key": key, "effects": 1 }),
         ),
         Err(_) => HttpResponse::error(409, "idempotency key conflict"),
     }

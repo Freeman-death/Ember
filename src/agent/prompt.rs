@@ -156,9 +156,9 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
         let (prompt, _sections) = assemble_prompt(&self.db, thread_id.as_str(), is_worker);
         if is_worker {
             let tools = tools::worker_tools(
-                self.workspace.clone(),
-                self.approver.clone(),
-                self.db.clone(),
+                &self.workspace,
+                &self.approver,
+                &self.db,
                 self.child_max_tool_calls,
             );
             Ok(ThreadConfig {
@@ -168,9 +168,9 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
             })
         } else {
             let tools = tools::all_tools(
-                self.workspace.clone(),
-                self.approver.clone(),
-                self.db.clone(),
+                &self.workspace,
+                &self.approver,
+                &self.db,
                 self.data_dir.clone(),
                 self.child_max_tool_calls,
                 self.stop_sender.clone(),

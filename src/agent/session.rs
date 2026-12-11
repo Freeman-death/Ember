@@ -64,7 +64,7 @@ pub struct TurnStats {
 
 impl TurnStats {
     /// Fold a continuation turn's stats into this accumulator.
-    pub fn merge(&mut self, other: TurnStats) {
+    pub fn merge(&mut self, other: &TurnStats) {
         self.text.push_str(&other.text);
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
@@ -620,7 +620,7 @@ impl Session {
                 // immediately; a genuine timeout means nothing is queued.
                 match tokio::time::timeout(Duration::from_secs(2), self.drive_turn()).await {
                     Ok(Ok(stats)) => {
-                        merged.merge(stats);
+                        merged.merge(&stats);
                         seen.extend(fresh);
                         continue;
                     }
@@ -633,7 +633,7 @@ impl Session {
             }
             match tokio::time::timeout(Duration::from_secs(2), self.drive_turn()).await {
                 Ok(Ok(stats)) => {
-                    merged.merge(stats);
+                    merged.merge(&stats);
                     seen.extend(children_now);
                 }
                 Ok(Err(e)) => return Err(e),

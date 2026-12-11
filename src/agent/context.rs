@@ -34,9 +34,9 @@ fn measure_tool_schema_bytes(session: &Session, is_worker: bool) -> usize {
     ));
     if is_worker {
         tools::worker_tools(
-            workspace,
-            placeholder,
-            session.db.clone(),
+            &workspace,
+            &placeholder,
+            &session.db,
             session.config.budget.child_max_tool_calls,
         )
         .iter()
@@ -44,9 +44,9 @@ fn measure_tool_schema_bytes(session: &Session, is_worker: bool) -> usize {
         .sum()
     } else {
         tools::all_tools(
-            workspace,
-            placeholder,
-            session.db.clone(),
+            &workspace,
+            &placeholder,
+            &session.db,
             session.config.data_dir.clone(),
             session.config.budget.child_max_tool_calls,
             session.stop_sender.clone(),

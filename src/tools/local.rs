@@ -860,9 +860,9 @@ sync_impl!(ShellTool, "shell",
     do_shell, true);
 
 pub fn local_tools(
-    workspace: Arc<Workspace>,
-    approver: Arc<dyn Approver>,
-    db: Db,
+    workspace: &Arc<Workspace>,
+    approver: &Arc<dyn Approver>,
+    db: &Db,
     child_max_tool_calls: u64,
 ) -> Vec<Box<dyn Tool<ChannelSender>>> {
     let mk = || LocalTools {
@@ -886,9 +886,9 @@ pub fn local_tools(
 /// still backstops these tools (budget counting and scope errors) for
 /// threads resolved against a cached full tool list.
 pub fn worker_tools(
-    workspace: Arc<Workspace>,
-    approver: Arc<dyn Approver>,
-    db: Db,
+    workspace: &Arc<Workspace>,
+    approver: &Arc<dyn Approver>,
+    db: &Db,
     child_max_tool_calls: u64,
 ) -> Vec<Box<dyn Tool<ChannelSender>>> {
     let mk = || LocalTools {

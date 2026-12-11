@@ -130,7 +130,7 @@ fn step_cli_flag(args: &[String], i: usize, cli: &mut Cli, want_once: &mut bool)
     FlagStep::ConsumedOne
 }
 
-fn finalize_cli(mut cli: Cli, want_once: bool, prompt_words: Vec<String>) -> Result<Cli, String> {
+fn finalize_cli(mut cli: Cli, want_once: bool, prompt_words: &[String]) -> Result<Cli, String> {
     if (cli.update_check || cli.update_force) && !cli.update {
         return Err("--check/--force are only valid with the `update` subcommand".into());
     }
@@ -186,7 +186,7 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Cli, String> {
             }
         }
     }
-    finalize_cli(cli, want_once, prompt_words)
+    finalize_cli(cli, want_once, &prompt_words)
 }
 
 pub(crate) fn workflow_flag(args: &[String], name: &str) -> Option<String> {

@@ -22,7 +22,7 @@ pub(super) fn render_sessions(
         area.x,
         area.y,
         area.width,
-        Line::from(Span::styled("/sessions".to_string(), pal.white_bold())),
+        &Line::from(Span::styled("/sessions".to_string(), pal.white_bold())),
     );
     let body_h = area.height.saturating_sub(3) as usize;
     let start = if app.sessions.len() > body_h && body_h > 0 {
@@ -50,7 +50,7 @@ pub(super) fn render_sessions(
             area.x,
             area.y + 2 + (row - start) as u16,
             area.width,
-            line,
+            &line,
         );
     }
     put_line(
@@ -58,7 +58,7 @@ pub(super) fn render_sessions(
         area.x,
         area.y + area.height - 1,
         area.width,
-        Line::from(Span::styled(
+        &Line::from(Span::styled(
             "enter save for restart · esc close (in-process switch not supported)".to_string(),
             pal.muted(),
         )),

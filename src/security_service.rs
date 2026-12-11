@@ -939,7 +939,7 @@ impl JobStore {
     }
 }
 
-fn json_response(status: u16, body: Value) -> HttpResponse {
+fn json_response(status: u16, body: &Value) -> HttpResponse {
     HttpResponse {
         status,
         body: body.to_string(),
@@ -947,7 +947,7 @@ fn json_response(status: u16, body: Value) -> HttpResponse {
 }
 
 fn error_response(status: u16, message: &str) -> HttpResponse {
-    json_response(status, json!({ "error": message }))
+    json_response(status, &json!({ "error": message }))
 }
 
 fn job_json(job: &Job) -> Value {
@@ -1058,7 +1058,7 @@ pub fn handle_service(store: &JobStore, config: &ServiceConfig, req: &HttpReques
     if req.method == "GET" && req.path == "/healthz" {
         return json_response(
             200,
-            json!({
+            &json!({
                 "status": "ok",
                 "service": "ember-security-service",
                 "milestone": "m1-skeleton",
@@ -1103,7 +1103,7 @@ fn store_error(e: &ServiceError) -> HttpResponse {
         ServiceError::Conflict => error_response(409, "idempotency key conflict"),
         ServiceError::QueueFull => json_response(
             429,
-            json!({
+            &json!({
                 "error": "backpressure: queue full",
                 "error_class": "queue-overload",
             }),
@@ -1111,7 +1111,7 @@ fn store_error(e: &ServiceError) -> HttpResponse {
         ServiceError::NotFound => error_response(404, "job not found"),
         ServiceError::InvalidTransition(m) => json_response(
             409,
-            json!({ "error": "invalid job state transition", "detail": m }),
+            &json!({ "error": "invalid job state transition", "detail": m }),
         ),
         ServiceError::MissingResultRef => {
             error_response(400, "completion requires a result reference")
@@ -1150,7 +1150,7 @@ fn handle_submit(store: &JobStore, config: &ServiceConfig, req: &HttpRequest) ->
             body["recorded_not_completed"] = json!(true);
             body["message"] = json!("recorded, not completed");
             body["duplicate"] = json!(false);
-            json_response(202, body)
+            json_response(202, &body)
         }
         Ok(outcome) => {
             let mut body = job_json(&outcome.job);
@@ -1159,7 +1159,7 @@ fn handle_submit(store: &JobStore, config: &ServiceConfig, req: &HttpRequest) ->
                 body["recorded_not_completed"] = json!(true);
                 body["message"] = json!("recorded, not completed");
             }
-            json_response(200, body)
+            json_response(200, &body)
         }
         Err(e) => store_error(&e),
     }
@@ -1180,7 +1180,7 @@ fn handle_list(store: &JobStore, config: &ServiceConfig, req: &HttpRequest) -> H
     match store.list(&config.tenant, state, 1000) {
         Ok(jobs) => {
             let items: Vec<Value> = jobs.iter().map(job_json).collect();
-            json_response(200, json!({ "jobs": items, "count": items.len() }))
+            json_response(200, &json!({ "jobs": items, "count": items.len() }))
         }
         Err(e) => store_error(&e),
     }
@@ -1188,7 +1188,7 @@ fn handle_list(store: &JobStore, config: &ServiceConfig, req: &HttpRequest) -> H
 
 fn handle_status(store: &JobStore, config: &ServiceConfig, job_id: &str) -> HttpResponse {
     match store.get(&config.tenant, job_id) {
-        Ok(Some(job)) => json_response(200, job_json(&job)),
+        Ok(Some(job)) => json_response(200, &job_json(&job)),
         Ok(None) => error_response(404, "job not found"),
         Err(e) => store_error(&e),
     }
@@ -1198,7 +1198,7 @@ fn handle_result(store: &JobStore, config: &ServiceConfig, job_id: &str) -> Http
     match store.get(&config.tenant, job_id) {
         Ok(Some(job)) if job.is_completed() => json_response(
             200,
-            json!({
+            &json!({
                 "job_id": job.job_id,
                 "state": "completed",
                 "completed": true,
@@ -1207,7 +1207,7 @@ fn handle_result(store: &JobStore, config: &ServiceConfig, job_id: &str) -> Http
         ),
         Ok(Some(job)) => json_response(
             409,
-            json!({
+            &json!({
                 "job_id": job.job_id,
                 "state": job.state.as_str(),
                 "completed": false,
@@ -1223,7 +1223,7 @@ fn handle_result(store: &JobStore, config: &ServiceConfig, job_id: &str) -> Http
 
 fn handle_cancel(store: &JobStore, config: &ServiceConfig, job_id: &str) -> HttpResponse {
     match store.cancel(&config.tenant, job_id, now_secs()) {
-        Ok(job) => json_response(200, job_json(&job)),
+        Ok(job) => json_response(200, &job_json(&job)),
         Err(e) => store_error(&e),
     }
 }
@@ -1231,17 +1231,17 @@ fn handle_cancel(store: &JobStore, config: &ServiceConfig, job_id: &str) -> Http
 /// Accept loop: one thread per connection (P3 pattern). `stop` lets tests
 /// shut the fixture down cleanly; the real binary never sets it.
 pub fn serve_security(
-    listener: TcpListener,
-    store: Arc<JobStore>,
-    config: Arc<ServiceConfig>,
-    stop: Arc<AtomicBool>,
+    listener: &TcpListener,
+    store: &Arc<JobStore>,
+    config: &Arc<ServiceConfig>,
+    stop: &Arc<AtomicBool>,
 ) {
     listener.set_nonblocking(true).ok();
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let store = Arc::clone(&store);
-                let config = Arc::clone(&config);
+                let store = Arc::clone(store);
+                let config = Arc::clone(config);
                 std::thread::spawn(move || {
                     // Accepted sockets may inherit O_NONBLOCK from the
                     // listener on BSD/macOS; the reader expects blocking.

@@ -63,13 +63,13 @@ pub(super) fn render_usage(buf: &mut Buffer, area: Rect, pal: Palette, app: &App
     let body_h = (area.height.saturating_sub(1)) as usize;
     let start = (scroll as usize).min(content.len());
     for (i, line) in content.into_iter().skip(start).take(body_h).enumerate() {
-        put_line(buf, area.x, area.y + i as u16, area.width, line);
+        put_line(buf, area.x, area.y + i as u16, area.width, &line);
     }
     put_line(
         buf,
         area.x,
         area.y + area.height - 1,
         area.width,
-        Line::from(Span::styled("esc close".to_string(), pal.muted())),
+        &Line::from(Span::styled("esc close".to_string(), pal.muted())),
     );
 }

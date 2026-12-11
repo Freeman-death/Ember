@@ -30,12 +30,12 @@
     unsafe_op_in_unsafe_fn
 )]
 // T00 Q2 selective pedantic lints (whole pedantic group not enabled).
-// `needless_pass_by_value` is deferred to Q5/Q8: current sites are
-// mostly pub `serve`/tool-constructor signatures those items rewrite.
+// T00b B5: `needless_pass_by_value` enabled (see src/lib.rs).
 #![deny(
     clippy::redundant_clone,
     clippy::inefficient_to_string,
-    clippy::semicolon_if_nothing_returned
+    clippy::semicolon_if_nothing_returned,
+    clippy::needless_pass_by_value
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -176,11 +176,9 @@ fn main() -> ExitCode {
         config.revision,
         db_path.display()
     );
-    serve_security(
-        listener,
-        Arc::new(store),
-        Arc::new(config),
-        Arc::new(AtomicBool::new(false)),
-    );
+    let store = Arc::new(store);
+    let config = Arc::new(config);
+    let stop = Arc::new(AtomicBool::new(false));
+    serve_security(&listener, &store, &config, &stop);
     ExitCode::SUCCESS
 }

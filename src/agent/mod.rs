@@ -149,7 +149,7 @@ mod tests {
             total_tokens: 3,
             rounds: 1,
         };
-        merged.merge(TurnStats {
+        merged.merge(&TurnStats {
             text: "b".into(),
             input_tokens: 10,
             output_tokens: 20,

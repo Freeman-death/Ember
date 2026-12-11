@@ -341,7 +341,7 @@ fn prompt_text(tool: &str, summary: &str) -> String {
 }
 
 fn prompt_on_tty(tool: &str, summary: &str) -> Decision {
-    prompt_on_tty_with_text(prompt_text(tool, summary))
+    prompt_on_tty_with_text(&prompt_text(tool, summary))
 }
 
 /// Bound prompt (P1 T7): shows thread + call ids and the bound hash over
@@ -366,10 +366,10 @@ fn prompt_text_bound(tool: &str, summary: &str, thread_id: &str, tool_call_id: &
 }
 
 fn prompt_on_tty_bound(tool: &str, summary: &str, thread_id: &str, tool_call_id: &str) -> Decision {
-    prompt_on_tty_with_text(prompt_text_bound(tool, summary, thread_id, tool_call_id))
+    prompt_on_tty_with_text(&prompt_text_bound(tool, summary, thread_id, tool_call_id))
 }
 
-fn prompt_on_tty_with_text(text: String) -> Decision {
+fn prompt_on_tty_with_text(text: &str) -> Decision {
     let tty_read = match std::fs::OpenOptions::new().read(true).open("/dev/tty") {
         Ok(f) => f,
         Err(_) => return Decision::Deny, // fail closed without a terminal

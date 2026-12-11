@@ -10,12 +10,13 @@
     unsafe_op_in_unsafe_fn
 )]
 // T00 Q2 selective pedantic lints (whole pedantic group not enabled).
-// `needless_pass_by_value` is deferred to Q5/Q8: current sites are
-// mostly pub `serve`/tool-constructor signatures those items rewrite.
+// T00b B5: `needless_pass_by_value` enabled — sites borrow (or the
+// small param-bundle types are `Copy`); no module-wide exceptions.
 #![deny(
     clippy::redundant_clone,
     clippy::inefficient_to_string,
-    clippy::semicolon_if_nothing_returned
+    clippy::semicolon_if_nothing_returned,
+    clippy::needless_pass_by_value
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 

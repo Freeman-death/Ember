@@ -21,7 +21,7 @@ pub(super) fn render_lines_overlay(
         area.x,
         area.y,
         area.width,
-        Line::from(Span::styled(title.to_string(), pal.white_bold())),
+        &Line::from(Span::styled(title.to_string(), pal.white_bold())),
     );
     let body_h = (area.height.saturating_sub(2)) as usize;
     let start = (scroll as usize).min(lines.len());
@@ -31,7 +31,7 @@ pub(super) fn render_lines_overlay(
             area.x,
             area.y + 2 + i as u16,
             area.width,
-            Line::from(Span::styled(l.clone(), pal.muted())),
+            &Line::from(Span::styled(l.clone(), pal.muted())),
         );
     }
     put_line(
@@ -39,6 +39,6 @@ pub(super) fn render_lines_overlay(
         area.x,
         area.y + area.height - 1,
         area.width,
-        Line::from(Span::styled("esc close".to_string(), pal.muted())),
+        &Line::from(Span::styled("esc close".to_string(), pal.muted())),
     );
 }

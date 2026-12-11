@@ -645,7 +645,7 @@ fn p7_real_loopback_tcp_submit_and_status_round_trip() {
         let stop = Arc::clone(&stop);
         let store = Arc::new(store(dir.path()));
         let cfg = Arc::new(config());
-        move || serve_security(listener, store, cfg, stop)
+        move || serve_security(&listener, &store, &cfg, &stop)
     });
 
     let raw = |request: &str| -> String {

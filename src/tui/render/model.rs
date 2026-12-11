@@ -47,14 +47,14 @@ pub(super) fn render_model(buf: &mut Buffer, area: Rect, pal: Palette, picker: &
     if area.height == 0 {
         return;
     }
-    put_line(buf, area.x, area.y, area.width, model_header_line(pal));
+    put_line(buf, area.x, area.y, area.width, &model_header_line(pal));
     if area.height > 1 {
         put_line(
             buf,
             area.x,
             area.y + 1,
             area.width,
-            model_query_line(picker, pal),
+            &model_query_line(picker, pal),
         );
     }
     let body_h = area.height.saturating_sub(3) as usize; // header, filter, foot
@@ -72,7 +72,7 @@ pub(super) fn render_model(buf: &mut Buffer, area: Rect, pal: Palette, picker: &
             area.x,
             area.y + 2 + (row - start) as u16,
             area.width,
-            line,
+            &line,
         );
     }
     let foot = if area.width >= 100 {
@@ -85,6 +85,6 @@ pub(super) fn render_model(buf: &mut Buffer, area: Rect, pal: Palette, picker: &
         area.x,
         area.y + area.height - 1,
         area.width,
-        Line::from(Span::styled(foot.to_string(), pal.muted())),
+        &Line::from(Span::styled(foot.to_string(), pal.muted())),
     );
 }

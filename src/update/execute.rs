@@ -23,7 +23,9 @@ pub struct UpdateOutcome {
 }
 
 /// Inputs for [`execute_update_with_downloader`] besides the injected
-/// downloader/smoke closures.
+/// downloader/smoke closures. All fields are borrows/`bool`, so the
+/// bundle is `Copy` and passed by value without cloning anything.
+#[derive(Debug, Clone, Copy)]
 pub struct ExecuteParams<'a> {
     pub current_version: &'a str,
     pub os: &'a str,

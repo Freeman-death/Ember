@@ -137,11 +137,13 @@ fn draw_approval_diff(buf: &mut Buffer, area: Rect, pal: Palette, view: &Approva
             area.x,
             first_y + i as u16,
             area.width,
-            Line::from(Span::styled(l, pal.muted())),
+            &Line::from(Span::styled(l, pal.muted())),
         );
     }
 }
 
+/// All-`Copy` scalar geometry for [`draw_approval_box`], passed by value.
+#[derive(Clone, Copy)]
 struct ApprovalBoxLayout {
     outer_w: usize,
     x: u16,
@@ -173,7 +175,7 @@ fn draw_approval_box(
         x,
         top,
         outer_w as u16,
-        Line::from(Span::styled(top_line, border)),
+        &Line::from(Span::styled(top_line, border)),
     );
     for (i, row) in rows.into_iter().enumerate() {
         let y = top + 1 + i as u16;
@@ -186,7 +188,7 @@ fn draw_approval_box(
         let pad = inner_w.saturating_sub(content_w) + 1;
         spans.push(Span::styled(" ".repeat(pad), border));
         spans.push(Span::styled("│".to_string(), border));
-        put_line(buf, x, y, outer_w as u16, Line::from(spans));
+        put_line(buf, x, y, outer_w as u16, &Line::from(spans));
     }
     let bottom_line = format!("└{}┘", "─".repeat(outer_w.saturating_sub(2)));
     let by = top + dlg_h - 1;
@@ -196,7 +198,7 @@ fn draw_approval_box(
             x,
             by,
             outer_w as u16,
-            Line::from(Span::styled(bottom_line, border)),
+            &Line::from(Span::styled(bottom_line, border)),
         );
     }
 }

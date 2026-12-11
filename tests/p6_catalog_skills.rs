@@ -52,7 +52,7 @@ fn entry(
     })
 }
 
-fn catalog_bytes(entries: Vec<serde_json::Value>) -> Vec<u8> {
+fn catalog_bytes(entries: &[serde_json::Value]) -> Vec<u8> {
     serde_json::json!({
         "schema_version": 1,
         "catalog_version": "2026.01-fixture",
@@ -69,7 +69,7 @@ fn parse_err(bytes: &[u8]) -> CatalogError {
 fn mutated_entry(mutate: impl Fn(&mut serde_json::Value)) -> Vec<u8> {
     let mut e = entry(&sha256_hex(ART_V1), "1.0.0", "approved", None);
     mutate(&mut e);
-    catalog_bytes(vec![e])
+    catalog_bytes(&[e])
 }
 
 // --- Catalog parse / refusal matrix ---------------------------------------
@@ -78,7 +78,7 @@ fn mutated_entry(mutate: impl Fn(&mut serde_json::Value)) -> Vec<u8> {
 fn catalog_valid_fixture_parses_and_exposes_entry() {
     let d1 = sha256_hex(ART_V1);
     let d2 = sha256_hex(ART_V2);
-    let bytes = catalog_bytes(vec![
+    let bytes = catalog_bytes(&[
         entry(&d1, "1.0.0", "superseded", None),
         entry(&d2, "1.1.0", "approved", Some(&d1)),
     ]);
@@ -95,7 +95,7 @@ fn catalog_valid_fixture_parses_and_exposes_entry() {
 
 #[test]
 fn catalog_empty_entries_valid_for_import_only() {
-    let cat = parse_catalog_bytes(&catalog_bytes(vec![])).expect("empty catalog parses");
+    let cat = parse_catalog_bytes(&catalog_bytes(&[])).expect("empty catalog parses");
     assert!(cat.entries().is_empty());
     assert!(cat.current_entry("fixture-analyzer").is_none());
 }
@@ -103,7 +103,7 @@ fn catalog_empty_entries_valid_for_import_only() {
 #[test]
 fn catalog_unknown_fields_refused_at_every_level() {
     // Top level.
-    let mut v: serde_json::Value = serde_json::from_slice(&catalog_bytes(vec![])).unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(&catalog_bytes(&[])).unwrap();
     v["surprise"] = serde_json::json!(true);
     assert_eq!(
         parse_err(v.to_string().as_bytes()).code(),
@@ -144,7 +144,7 @@ fn catalog_missing_field_and_unsupported_schema_refused() {
         .code(),
         "CATALOG_MISSING_FIELD"
     );
-    let mut v: serde_json::Value = serde_json::from_slice(&catalog_bytes(vec![])).unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(&catalog_bytes(&[])).unwrap();
     v["schema_version"] = serde_json::json!(2);
     assert_eq!(
         parse_err(v.to_string().as_bytes()).code(),
@@ -219,13 +219,13 @@ fn catalog_unknown_permission_and_bad_limits_refused() {
 fn catalog_duplicate_pins_and_ambiguous_current_refused() {
     let d1 = sha256_hex(ART_V1);
     // Duplicate tool_id+version.
-    let bytes = catalog_bytes(vec![
+    let bytes = catalog_bytes(&[
         entry(&d1, "1.0.0", "approved", None),
         entry(&sha256_hex(ART_V2), "1.0.0", "superseded", None),
     ]);
     assert_eq!(parse_err(&bytes).code(), "CATALOG_ENTRY_INVALID");
     // Two approved entries for one tool_id: current pin ambiguous.
-    let bytes = catalog_bytes(vec![
+    let bytes = catalog_bytes(&[
         entry(&d1, "1.0.0", "approved", None),
         entry(&sha256_hex(ART_V2), "1.1.0", "approved", None),
     ]);
@@ -245,13 +245,13 @@ fn catalog_broken_rollback_references_refused() {
     let d1 = sha256_hex(ART_V1);
     let d2 = sha256_hex(ART_V2);
     // Dangling rollback_to.
-    let bytes = catalog_bytes(vec![entry(&d2, "1.1.0", "approved", Some(&d1))]);
+    let bytes = catalog_bytes(&[entry(&d2, "1.1.0", "approved", Some(&d1))]);
     assert_eq!(parse_err(&bytes).code(), "CATALOG_ENTRY_INVALID");
     // Self-rollback.
-    let bytes = catalog_bytes(vec![entry(&d1, "1.0.0", "approved", Some(&d1))]);
+    let bytes = catalog_bytes(&[entry(&d1, "1.0.0", "approved", Some(&d1))]);
     assert_eq!(parse_err(&bytes).code(), "CATALOG_ENTRY_INVALID");
     // Rollback cycle A <-> B.
-    let bytes = catalog_bytes(vec![
+    let bytes = catalog_bytes(&[
         entry(&d1, "1.0.0", "superseded", Some(&d2)),
         entry(&d2, "1.1.0", "approved", Some(&d1)),
     ]);
@@ -266,12 +266,12 @@ fn catalog_transitive_dangling_rollback_refused_both_orders() {
     // A -> B -> missing: A is the later version, B's target does not exist.
     // A-first ordering previously panicked in the chain walk
     // (`no entry found for key`); both orders must refuse gracefully.
-    let a_first = catalog_bytes(vec![
+    let a_first = catalog_bytes(&[
         entry(&d2, "2.0.0", "superseded", Some(&d1)),
         entry(&d1, "1.0.0", "superseded", Some(&missing)),
     ]);
     assert_eq!(parse_err(&a_first).code(), "CATALOG_ENTRY_INVALID");
-    let b_first = catalog_bytes(vec![
+    let b_first = catalog_bytes(&[
         entry(&d1, "1.0.0", "superseded", Some(&missing)),
         entry(&d2, "2.0.0", "superseded", Some(&d1)),
     ]);
@@ -282,7 +282,7 @@ fn catalog_transitive_dangling_rollback_refused_both_orders() {
 fn catalog_duplicate_digest_pin_refused() {
     // Same tool_id+digest under two versions: two pins, one artifact.
     let d1 = sha256_hex(ART_V1);
-    let bytes = catalog_bytes(vec![
+    let bytes = catalog_bytes(&[
         entry(&d1, "1.0.0", "superseded", None),
         entry(&d1, "1.1.0", "approved", None),
     ]);
@@ -309,7 +309,7 @@ fn catalog_omitted_rollback_to_parses_as_none() {
 // --- Pin verification ------------------------------------------------------
 
 fn two_pin_catalog() -> ember::security_catalog::ValidatedCatalog {
-    parse_catalog_bytes(&catalog_bytes(vec![
+    parse_catalog_bytes(&catalog_bytes(&[
         entry(&sha256_hex(ART_V1), "1.0.0", "superseded", None),
         entry(
             &sha256_hex(ART_V2),
@@ -384,7 +384,7 @@ fn pin_out_of_date_warning_on_superseded_digest() {
 
 #[test]
 fn pin_revoked_and_unknown_tool_refused() {
-    let cat = parse_catalog_bytes(&catalog_bytes(vec![
+    let cat = parse_catalog_bytes(&catalog_bytes(&[
         entry(&sha256_hex(ART_V1), "1.0.0", "revoked", None),
         entry(
             &sha256_hex(ART_V2),
@@ -429,7 +429,7 @@ fn pin_revoked_and_unknown_tool_refused() {
 fn pin_rollback_repin_restores_prior_behavior() {
     // After a reviewed repin (rollback to the v1.0.0 pin), the old digest
     // verifies again and the newer digest is merely out of date.
-    let cat = parse_catalog_bytes(&catalog_bytes(vec![
+    let cat = parse_catalog_bytes(&catalog_bytes(&[
         entry(&sha256_hex(ART_V1), "1.0.0", "approved", None),
         entry(
             &sha256_hex(ART_V2),

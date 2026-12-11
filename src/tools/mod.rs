@@ -53,19 +53,14 @@ pub(crate) async fn send_tool_result(
 }
 
 pub fn all_tools(
-    workspace: Arc<local::Workspace>,
-    approver: Arc<dyn Approver>,
-    db: Db,
+    workspace: &Arc<local::Workspace>,
+    approver: &Arc<dyn Approver>,
+    db: &Db,
     data_dir: std::path::PathBuf,
     child_max_tool_calls: u64,
     stop_sender: subagent::StopChildSender,
 ) -> Vec<Box<dyn Tool<ChannelSender>>> {
-    let mut tools = local::local_tools(
-        workspace,
-        approver.clone(),
-        db.clone(),
-        child_max_tool_calls,
-    );
+    let mut tools = local::local_tools(workspace, approver, db, child_max_tool_calls);
     tools.push(Box::new(job::DelayedJobTool {
         db: db.clone(),
         approver: approver.clone(),
@@ -82,7 +77,7 @@ pub fn all_tools(
         data_dir,
         cfg: crate::config::WorkflowConfig::from_env(),
     };
-    tools.push(Box::new(skill::LoadSkillTool { db }) as Box<dyn Tool<ChannelSender>>);
+    tools.push(Box::new(skill::LoadSkillTool { db: db.clone() }) as Box<dyn Tool<ChannelSender>>);
     tools.push(Box::new(workflow::WorkflowCreateTool {
         shell: shell.clone(),
     }) as Box<dyn Tool<ChannelSender>>);
