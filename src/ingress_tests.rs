@@ -1,6 +1,7 @@
 use super::*;
 use std::io::Write;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn pair() -> (std::net::TcpStream, std::net::TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

@@ -20,9 +20,7 @@
 //! * Startup refuses to run without a token of at least 16 characters.
 
 use std::io::Read;
-use std::net::TcpListener;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
