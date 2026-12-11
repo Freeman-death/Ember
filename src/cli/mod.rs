@@ -91,10 +91,12 @@ pub(crate) async fn run_async(cli: Cli) -> i32 {
     let config = match build_config(&cli) {
         Ok(c) => c,
         Err(e) => {
+            // Sanitized boundary (T00b B4): the raw separation error
+            // embeds configured absolute paths; print only the static
+            // code/next guidance (cf. workflow_cmd.rs).
             #[cfg(feature = "security")]
             eprintln!(
-                "personal: {} code={} next: {}",
-                e,
+                "personal: mode separation violated code={} next: {}",
                 e.code(),
                 e.next_action()
             );
