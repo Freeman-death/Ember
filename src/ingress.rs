@@ -442,6 +442,100 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// mid-request (slowloris-style trickle) is cut off after this long.
 /// Matches the old hand-written parser's 10s read timeout.
 pub const REQUEST_TIMEOUT_SECS: u64 = 10;
+/// Default HTTP/1 header-read timeout for [`serve`] (T00b B2): a client
+/// that never finishes sending request headers (slowloris) is cut off
+/// after this long. Configurable via `EMBER_INGRESS_HEADER_TIMEOUT_SECS`.
+pub const DEFAULT_HEADER_TIMEOUT_SECS: u64 = REQUEST_TIMEOUT_SECS;
+/// Default concurrent-connection cap for [`serve`] (T00b B2).
+/// Configurable via `EMBER_INGRESS_MAX_CONNECTIONS`.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+
+/// Minimum interval between "connection cap reached" log lines.
+const REJECTION_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Resource limits applied by [`serve_with_limits`].
+///
+/// * `request_timeout` — tower `TimeoutLayer` budget once headers are
+///   parsed (the pre-B2 behaviour, still enforced).
+/// * `header_timeout` — hyper HTTP/1 header-read timeout: the whole
+///   header block must arrive within this long or the connection is
+///   closed. `Duration::ZERO` is treated as
+///   [`DEFAULT_HEADER_TIMEOUT_SECS`].
+/// * `max_connections` — cap on concurrently served connections;
+///   excess connections are closed immediately. `0` is treated as `1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServeLimits {
+    pub request_timeout: Duration,
+    pub header_timeout: Duration,
+    pub max_connections: usize,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(REQUEST_TIMEOUT_SECS),
+            header_timeout: Duration::from_secs(DEFAULT_HEADER_TIMEOUT_SECS),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+        }
+    }
+}
+
+/// Parse a positive integer env value. `None`, empty, non-numeric,
+/// zero, negative, and overflowing values are all rejected so callers
+/// fall back to a safe default instead of bricking the server.
+fn parse_positive_u64(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().filter(|v| *v > 0)
+}
+
+fn parse_positive_duration(value: Option<&str>) -> Option<Duration> {
+    parse_positive_u64(value).map(Duration::from_secs)
+}
+
+fn parse_positive_count(value: Option<&str>) -> Option<usize> {
+    parse_positive_u64(value)
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|v| *v > 0)
+}
+
+/// `EMBER_INGRESS_HEADER_TIMEOUT_SECS` if set to a positive integer,
+/// else `fallback`. An invalid value is logged and also falls back.
+fn header_timeout_from_env(fallback: Duration) -> Duration {
+    match std::env::var("EMBER_INGRESS_HEADER_TIMEOUT_SECS") {
+        Ok(v) => match parse_positive_duration(Some(&v)) {
+            Some(d) => d,
+            None => {
+                eprintln!(
+                    "ember-ingress: ignoring invalid EMBER_INGRESS_HEADER_TIMEOUT_SECS={v:?}; using {fallback:?}"
+                );
+                fallback
+            }
+        },
+        Err(_) => fallback,
+    }
+}
+
+/// `EMBER_INGRESS_MAX_CONNECTIONS` if set to a positive integer,
+/// else the default. An invalid value is logged and falls back.
+fn max_connections_from_env() -> usize {
+    match std::env::var("EMBER_INGRESS_MAX_CONNECTIONS") {
+        Ok(v) => match parse_positive_count(Some(&v)) {
+            Some(n) => n,
+            None => {
+                eprintln!(
+                    "ember-ingress: ignoring invalid EMBER_INGRESS_MAX_CONNECTIONS={v:?}; using {DEFAULT_MAX_CONNECTIONS}"
+                );
+                DEFAULT_MAX_CONNECTIONS
+            }
+        },
+        Err(_) => DEFAULT_MAX_CONNECTIONS,
+    }
+}
+
+/// Whether a connection-cap rejection may be logged at `now` given the
+/// time of the previous rejection log (at most once per minute).
+fn rejection_log_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= REJECTION_LOG_INTERVAL)
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -508,23 +602,33 @@ async fn axum_handler(
 /// flip to shut the server down (graceful shutdown). Internally a
 /// current-thread tokio runtime drives axum on this thread, so
 /// callers keep spawning it on a plain std thread.
+///
+/// T00b B2 hardening, applied on top of the axum router: a hyper
+/// HTTP/1 header-read timeout ([`DEFAULT_HEADER_TIMEOUT_SECS`]s,
+/// `EMBER_INGRESS_HEADER_TIMEOUT_SECS`) so slow-header clients are
+/// cut off before headers are even parsed, and a concurrent-connection
+/// cap ([`DEFAULT_MAX_CONNECTIONS`], `EMBER_INGRESS_MAX_CONNECTIONS`)
+/// enforced with a semaphore in the accept loop.
 pub fn serve(
     listener: TcpListener,
     store: Arc<CallbackStore>,
     config: Arc<IngressConfig>,
     stop: Arc<AtomicBool>,
 ) {
-    serve_with_request_timeout(
-        listener,
-        store,
-        config,
-        stop,
-        Duration::from_secs(REQUEST_TIMEOUT_SECS),
-    );
+    let limits = ServeLimits {
+        header_timeout: header_timeout_from_env(Duration::from_secs(DEFAULT_HEADER_TIMEOUT_SECS)),
+        max_connections: max_connections_from_env(),
+        ..ServeLimits::default()
+    };
+    serve_with_limits(listener, store, config, stop, limits);
 }
 
 /// [`serve`] with an explicit per-request timeout (slow-client
 /// cut-off). Tests use a short timeout for the slowloris case.
+///
+/// The header-read timeout falls back to `timeout` unless
+/// `EMBER_INGRESS_HEADER_TIMEOUT_SECS` is set; the connection cap
+/// comes from `EMBER_INGRESS_MAX_CONNECTIONS` or its default.
 pub fn serve_with_request_timeout(
     listener: TcpListener,
     store: Arc<CallbackStore>,
@@ -532,8 +636,38 @@ pub fn serve_with_request_timeout(
     stop: Arc<AtomicBool>,
     timeout: Duration,
 ) {
+    let limits = ServeLimits {
+        request_timeout: timeout,
+        header_timeout: header_timeout_from_env(timeout),
+        max_connections: max_connections_from_env(),
+    };
+    serve_with_limits(listener, store, config, stop, limits);
+}
+
+/// [`serve`] with explicit [`ServeLimits`]. The accept loop is owned
+/// here (instead of `axum::serve`) so each connection can be served
+/// through a `hyper_util::server::conn::auto::Builder` carrying the
+/// header-read timeout, and gated by a semaphore connection cap.
+/// Graceful shutdown mirrors `axum::serve`: flipping `stop` stops
+/// accepting, asks in-flight connections to shut down gracefully,
+/// and returns once they have finished.
+pub fn serve_with_limits(
+    listener: TcpListener,
+    store: Arc<CallbackStore>,
+    config: Arc<IngressConfig>,
+    stop: Arc<AtomicBool>,
+    limits: ServeLimits,
+) {
     use axum::extract::DefaultBodyLimit;
+    use tower::ServiceExt as _;
     use tower_http::timeout::TimeoutLayer;
+
+    let header_timeout = if limits.header_timeout.is_zero() {
+        Duration::from_secs(DEFAULT_HEADER_TIMEOUT_SECS)
+    } else {
+        limits.header_timeout
+    };
+    let max_connections = limits.max_connections.max(1);
 
     let _ = listener.set_nonblocking(true);
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -551,7 +685,7 @@ pub fn serve_with_request_timeout(
         .layer(DefaultBodyLimit::max(MAX_BODY_LEN))
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
-            timeout,
+            limits.request_timeout,
         ))
         .with_state(AppState { store, config });
     runtime.block_on(async move {
@@ -562,17 +696,99 @@ pub fn serve_with_request_timeout(
                 return;
             }
         };
-        let shutdown = async move {
-            while !stop.load(Ordering::SeqCst) {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections));
+        // Shutdown signal: the watcher task drops its receiver when
+        // `stop` flips, which closes every `signal_tx.closed()` future
+        // (accept loop and per-connection tasks), as in axum::serve.
+        let (signal_tx, signal_rx) = tokio::sync::watch::channel(());
+        let stop_watcher = Arc::clone(&stop);
+        tokio::spawn(async move {
+            while !stop_watcher.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        };
-        if let Err(e) = axum::serve(tokio_listener, app)
-            .with_graceful_shutdown(shutdown)
-            .await
-        {
-            eprintln!("ember-ingress: server error: {e}");
+            drop(signal_rx);
+        });
+        // Completion signal: each connection task holds a clone of
+        // `close_rx`; the accept loop waits on `close_tx.closed()`
+        // once it stops accepting.
+        let (close_tx, close_rx) = tokio::sync::watch::channel(());
+        let mut last_rejection_log: Option<std::time::Instant> = None;
+
+        loop {
+            let accepted = tokio::select! {
+                conn = tokio_listener.accept() => conn,
+                _ = signal_tx.closed() => break,
+            };
+            let (socket, _remote_addr) = match accepted {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("ember-ingress: accept error: {e}");
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = signal_tx.closed() => break,
+                    }
+                    continue;
+                }
+            };
+            // Connection cap: excess connections are closed at once,
+            // logged at most once per minute. The permit is held by
+            // the connection task for the connection's lifetime.
+            let permit = match semaphore.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    let now = std::time::Instant::now();
+                    if rejection_log_due(last_rejection_log, now) {
+                        eprintln!(
+                            "ember-ingress: connection cap {max_connections} reached; closing excess connection"
+                        );
+                        last_rejection_log = Some(now);
+                    }
+                    drop(socket);
+                    continue;
+                }
+            };
+            let hyper_service = hyper_util::service::TowerToHyperService::new(
+                app.clone().map_request(
+                    |req: axum::http::Request<hyper::body::Incoming>| {
+                        req.map(axum::body::Body::new)
+                    },
+                ),
+            );
+            let signal_tx_conn = signal_tx.clone();
+            let close_rx_conn = close_rx.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let mut builder =
+                    hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    );
+                builder
+                    .http1()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(header_timeout);
+                let builder = builder.http1_only();
+                let io = hyper_util::rt::TokioIo::new(socket);
+                let mut conn =
+                    std::pin::pin!(builder.serve_connection_with_upgrades(io, hyper_service));
+                tokio::select! {
+                    result = conn.as_mut() => {
+                        // Connection errors (incl. header timeouts) are
+                        // client faults; axum::serve likewise only
+                        // traces them. Nothing to do but move on.
+                        let _ = result;
+                    }
+                    _ = signal_tx_conn.closed() => {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                    }
+                }
+                drop(close_rx_conn);
+            });
         }
+
+        drop(close_rx);
+        drop(tokio_listener);
+        close_tx.closed().await;
     });
 }
 
@@ -644,5 +860,210 @@ mod tests {
         let (client, mut server) = pair();
         drop(client);
         assert!(read_request(&mut server).is_none());
+    }
+
+    // ---- T00b B2: header timeout + connection cap ----
+
+    #[test]
+    fn env_parsers_reject_invalid_zero_and_overflow() {
+        assert_eq!(
+            parse_positive_duration(Some("2")),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            parse_positive_duration(Some(" 3 ")),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(parse_positive_count(Some("256")), Some(256));
+        for bad in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("-1"),
+            Some("abc"),
+            Some("1.5"),
+        ] {
+            assert_eq!(parse_positive_duration(bad), None, "{bad:?}");
+            assert_eq!(parse_positive_count(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_positive_u64(Some("18446744073709551616")),
+            None,
+            "overflow must be rejected, not wrapped"
+        );
+    }
+
+    #[test]
+    fn rejection_log_is_throttled_to_once_per_minute() {
+        let t0 = std::time::Instant::now();
+        assert!(rejection_log_due(None, t0));
+        assert!(!rejection_log_due(Some(t0), t0));
+        assert!(!rejection_log_due(Some(t0), t0 + Duration::from_secs(59)));
+        assert!(rejection_log_due(Some(t0), t0 + Duration::from_secs(60)));
+        assert!(rejection_log_due(Some(t0), t0 + Duration::from_secs(3600)));
+    }
+
+    const TEST_TOKEN: &str = "test-ingress-token-0123456789";
+
+    fn spawn_limits_server(
+        limits: ServeLimits,
+    ) -> (
+        tempfile::TempDir,
+        String,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ingress.db");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let store = Arc::new(CallbackStore::open(&db).expect("store"));
+        let cfg = Arc::new(IngressConfig::new(TEST_TOKEN, "staging"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            serve_with_limits(listener, store, cfg, stop_thread, limits);
+        });
+        (dir, addr, stop, thread)
+    }
+
+    fn stop_server(stop: &Arc<AtomicBool>, thread: std::thread::JoinHandle<()>) {
+        stop.store(true, Ordering::SeqCst);
+        thread.join().expect("server thread");
+    }
+
+    /// One complete authenticated `GET /healthz` over a fresh connection.
+    /// Returns whatever the server sent ("" when it closed us out).
+    fn valid_healthz(addr: &str) -> String {
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let req = format!(
+            "GET /healthz HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {TEST_TOKEN}\r\nx-ember-tenant: staging\r\nconnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(req.as_bytes());
+        let mut resp = String::new();
+        let _ = stream.read_to_string(&mut resp);
+        resp
+    }
+
+    /// Poll `stream` until the peer closes it (EOF or a non-WouldBlock
+    /// error such as reset) or `within` elapses. Non-blocking polls:
+    /// `set_read_timeout` on an already-reset socket fails with EINVAL
+    /// on macOS, which is exactly the state of a cap-rejected stream.
+    fn disconnected_within(stream: &mut std::net::TcpStream, within: Duration) -> bool {
+        let _ = stream.set_nonblocking(true);
+        let deadline = std::time::Instant::now() + within;
+        let mut buf = [0u8; 64];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+
+    /// True when a single non-blocking read on `stream` would block,
+    /// i.e. the peer is still holding the connection open.
+    fn still_open(stream: &mut std::net::TcpStream) -> bool {
+        let _ = stream.set_nonblocking(true);
+        let mut buf = [0u8; 64];
+        match stream.read(&mut buf) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+        }
+    }
+
+    #[test]
+    fn slow_header_client_disconnected_within_timeout() {
+        let header_timeout = Duration::from_secs(1);
+        let (_dir, addr, stop, thread) = spawn_limits_server(ServeLimits {
+            header_timeout,
+            ..ServeLimits::default()
+        });
+        let mut stream = std::net::TcpStream::connect(&addr).expect("connect");
+        let start = std::time::Instant::now();
+        // Half a request: request line only, headers never completed.
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\n")
+            .expect("write partial");
+        let disconnected = disconnected_within(&mut stream, Duration::from_secs(3));
+        let elapsed = start.elapsed();
+        assert!(
+            disconnected,
+            "slow-header client was not cut off (elapsed {elapsed:?})"
+        );
+        assert!(
+            elapsed < header_timeout + Duration::from_secs(1),
+            "slow-header client disconnected too late: {elapsed:?} (timeout {header_timeout:?})"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "slow-header client disconnected suspiciously early: {elapsed:?}"
+        );
+        drop(stream);
+        // The server is unharmed and the slot is reusable.
+        let resp = valid_healthz(&addr);
+        assert!(resp.starts_with("HTTP/1.1 200"), "after slowloris: {resp}");
+        stop_server(&stop, thread);
+    }
+
+    #[test]
+    fn connection_cap_rejects_excess_and_recovers_after_header_timeout() {
+        let header_timeout = Duration::from_secs(2);
+        let max_connections = 2usize;
+        let (_dir, addr, stop, thread) = spawn_limits_server(ServeLimits {
+            header_timeout,
+            max_connections,
+            ..ServeLimits::default()
+        });
+        // Open max+10 idle connections, each with a partial request
+        // line so the admitted ones occupy header-read slots.
+        let mut streams: Vec<std::net::TcpStream> = Vec::new();
+        for _ in 0..(max_connections + 10) {
+            let mut s = std::net::TcpStream::connect(&addr).expect("connect");
+            let _ = s.write_all(b"GET /healthz HTTP/1.1\r\n");
+            streams.push(s);
+        }
+        // Let the accept loop drain the backlog. Well before the 2s
+        // header timeout can fire, the admitted connection must still
+        // be open while an excess one is already closed by the cap —
+        // that ordering is what distinguishes cap rejection from a
+        // plain header timeout.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            still_open(&mut streams[0]),
+            "admitted idle connection was closed early"
+        );
+        assert!(
+            disconnected_within(&mut streams[max_connections + 1], Duration::from_secs(2)),
+            "excess connection beyond the cap was not closed immediately"
+        );
+        // Once the admitted idle connections hit the header timeout,
+        // their slots free up and a fresh valid request is served.
+        let deadline = std::time::Instant::now() + header_timeout + Duration::from_secs(4);
+        let mut served = false;
+        while std::time::Instant::now() < deadline {
+            if valid_healthz(&addr).starts_with("HTTP/1.1 200") {
+                served = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            served,
+            "fresh valid request never served after idle connections timed out"
+        );
+        drop(streams);
+        stop_server(&stop, thread);
     }
 }

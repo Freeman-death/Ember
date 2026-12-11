@@ -12,6 +12,8 @@
 //!   EMBER_TELEGRAM_WEBHOOK_SECRET   optional; enables /v1/telegram/webhook
 //!   EMBER_INGRESS_DB                default <EMBER_DATA_DIR>/ingress.db
 //!   EMBER_INGRESS_ADDR              default 0.0.0.0:8080
+//!   EMBER_INGRESS_HEADER_TIMEOUT_SECS  default 10 (slow-header cut-off)
+//!   EMBER_INGRESS_MAX_CONNECTIONS   default 256 (concurrent connection cap)
 //!   EMBER_REVISION                  reported by /healthz (deploy readback)
 
 #![deny(
