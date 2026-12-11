@@ -188,48 +188,7 @@ pub fn worker_gate_error(
 }
 
 #[cfg(unix)]
-use crate::sys::process::{kill_group, process_group_alive, GroupSignal};
-
-/// Terminate the shell child's whole process group: SIGTERM, poll up to
-/// ~2s for the group to disappear, then SIGKILL if anything remains.
-/// The pid may not have been published yet (spawn race) — poll briefly
-/// for it; a poisoned lock is recovered rather than panicking.
-#[cfg(unix)]
-fn terminate_process_group(pid_shared: &Arc<Mutex<Option<i32>>>) {
-    let read_pid = |pid_shared: &Arc<Mutex<Option<i32>>>| -> Option<i32> {
-        match pid_shared.lock() {
-            Ok(slot) => *slot,
-            Err(poisoned) => *poisoned.into_inner(),
-        }
-    };
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    let mut pid = read_pid(pid_shared);
-    while pid.is_none() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-        pid = read_pid(pid_shared);
-    }
-    let Some(pid) = pid else {
-        return;
-    };
-    if pid <= 1 {
-        return;
-    }
-    if !process_group_alive(pid) {
-        // Already exited (e.g. it finished just as the timeout fired).
-        return;
-    }
-    let _ = kill_group(pid, GroupSignal::Term);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if !process_group_alive(pid) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if process_group_alive(pid) {
-        let _ = kill_group(pid, GroupSignal::Kill);
-    }
-}
+use crate::sys::process::terminate_process_group;
 
 pub struct LocalTools {
     pub workspace: Arc<Workspace>,
