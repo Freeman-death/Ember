@@ -93,6 +93,203 @@ fn tool_result_ok(summary: &str) -> bool {
     !(lower.contains("denied") || lower.contains("error"))
 }
 
+async fn attach_or_launch_root(
+    system: &super::EmberSystem,
+    config: &AppConfig,
+) -> Result<ThreadHandle, Box<dyn std::error::Error + Send + Sync>> {
+    // Attach-or-launch the root: per-thread tools/prompt/model resolve
+    // through the config source above on every thread load, so a thread
+    // resumed after restart resolves the same (scoped) configuration.
+    let settings = config.current_settings();
+    if let Some(saved_id) = settings.thread_id {
+        let tid = ThreadId::from(saved_id);
+        if let Some(h) = system.thread_handle(&tid).await? {
+            return Ok(h);
+        }
+    }
+    let h = system.thread_builder().launch().await;
+    let tid = h.thread_id().as_str().to_string();
+    config.update_settings(|s| s.thread_id = Some(tid));
+    Ok(h)
+}
+
+#[allow(clippy::await_holding_lock)]
+fn spawn_stop_child_control_task(
+    system_slot: SystemSlot,
+    mut stop_rx: tokio::sync::mpsc::UnboundedReceiver<tools::subagent::StopChildRequest>,
+) {
+    // Stop-child control task (T00 Q7): owns interrupt delivery
+    // on the !Send system for the process lifetime. The slot
+    // guard is held across the interrupt awaits on purpose (sole
+    // owner of the system; other slot users use try_lock)
+    // — the same discipline the former in-tool spawn_local had.
+    tokio::task::spawn_local(async move {
+        while let Some(req) = stop_rx.recv().await {
+            let present = {
+                let guard = match system_slot.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                match guard.as_ref() {
+                    Some(system) => {
+                        let tid = ThreadId::from(req.thread_id.clone());
+                        if let Ok(Some(handle)) = system.thread_handle(&tid).await {
+                            let _ = handle
+                                .send_user_text("interrupt: stop requested by parent")
+                                .await;
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            };
+            let _ = req.reply.send(present);
+        }
+    });
+}
+
+#[derive(Default)]
+struct TurnDriveState {
+    stats: TurnStats,
+    pending_tool_calls: usize,
+    pending_tool_names: VecDeque<String>,
+    round_started_at: Option<Instant>,
+    first_content_at: Option<Instant>,
+}
+
+fn finish_turn_round(
+    state: &mut TurnDriveState,
+    usage: Option<Usage>,
+    budget: &crate::config::BudgetConfig,
+    ui_sink: &mut dyn UiSink,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    state.stats.rounds += 1;
+    if let Some(u) = usage {
+        state.stats.input_tokens = state.stats.input_tokens.saturating_add(u.input_tokens);
+        state.stats.output_tokens = state.stats.output_tokens.saturating_add(u.output_tokens);
+        state.stats.total_tokens = state.stats.total_tokens.saturating_add(u.total_tokens);
+    }
+    check_budget(state.stats.rounds, state.stats.total_tokens, budget)?;
+    // Round metrics for the sink (P4 §4). Emitted after
+    // the budget check, matching the legacy order in
+    // which a budget failure printed nothing for the
+    // round. `PlainSink` renders nothing for this.
+    let finished_at = Instant::now();
+    let (ttft, stream) = match (state.round_started_at, state.first_content_at) {
+        (Some(started_at), Some(first_at)) => (
+            first_at.duration_since(started_at),
+            finished_at.duration_since(first_at),
+        ),
+        _ => (Duration::ZERO, Duration::ZERO),
+    };
+    ui_sink.emit(UiEvent::RoundFinished {
+        usage: usage.map(UsageExtra::from),
+        ttft,
+        stream,
+    });
+    if state.pending_tool_calls == 0 {
+        ui_sink.emit(UiEvent::TurnFinished);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn handle_turn_event(
+    event: AgentEvent,
+    state: &mut TurnDriveState,
+    budget: &crate::config::BudgetConfig,
+    ui_sink: &mut dyn UiSink,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    match event {
+        AgentEvent::CompletionStarted => {
+            // A result echo for any previously pending call is
+            // emitted before CompletionStarted, so a new step
+            // starts with nothing pending.
+            state.pending_tool_calls = 0;
+            state.pending_tool_names.clear();
+            state.round_started_at = Some(Instant::now());
+            state.first_content_at = None;
+        }
+        AgentEvent::TextChunk { text } => {
+            state.first_content_at.get_or_insert_with(Instant::now);
+            state.stats.text.push_str(&text);
+            ui_sink.emit(UiEvent::TextDelta(text));
+        }
+        AgentEvent::ToolCall { name, args, .. } => {
+            state.first_content_at.get_or_insert_with(Instant::now);
+            if name != "close_thread" {
+                state.pending_tool_calls += 1;
+                state.pending_tool_names.push_back(name.clone());
+            }
+            let summary = truncate(&args.to_string(), 400);
+            ui_sink.emit(UiEvent::ToolCall { name, summary });
+        }
+        AgentEvent::ToolResult { segments } => {
+            state.pending_tool_calls = state.pending_tool_calls.saturating_sub(1);
+            let name = state.pending_tool_names.pop_front().unwrap_or_default();
+            let summary = truncate(&format!("{segments:?}"), 400);
+            let ok = tool_result_ok(&summary);
+            ui_sink.emit(UiEvent::ToolResult { name, summary, ok });
+        }
+        AgentEvent::CompletionFinished { usage } => {
+            return finish_turn_round(state, usage, budget, ui_sink);
+        }
+        AgentEvent::Info { text } => ui_sink.emit(UiEvent::Notice(truncate(&text, 400))),
+        AgentEvent::SubscriptionEvent { name, text } => ui_sink.emit(UiEvent::SubscriptionNotice {
+            name,
+            text: truncate(&text, 400),
+        }),
+        AgentEvent::UserChoiceRequired { choice } => ui_sink.emit(UiEvent::UserChoiceRequired {
+            prompt: choice.prompt,
+        }),
+        AgentEvent::OAuthRequired { auth_url } => {
+            ui_sink.emit(UiEvent::OAuthRequired { url: auth_url });
+        }
+        AgentEvent::ThinkingChunk { text } => ui_sink.emit(UiEvent::ThinkingDelta(text)),
+        AgentEvent::CompactionApplied => ui_sink.emit(UiEvent::CompactionApplied),
+        AgentEvent::ThinkingStarted
+        | AgentEvent::ThinkingEnded
+        | AgentEvent::UserInput { .. }
+        | AgentEvent::UserChoiceDismissed { .. } => {}
+    }
+    Ok(false)
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn finalize_session_startup(
+    system_slot: &SystemSlot,
+    db: &Db,
+    config: &AppConfig,
+    root_id: &str,
+    stop_rx: tokio::sync::mpsc::UnboundedReceiver<tools::subagent::StopChildRequest>,
+) {
+    // Restart reconciliation (P1 T6): children left open by a previous
+    // process are stopped with a synthesized parent report, and
+    // closed children whose report was lost in the crash get it
+    // redelivered — exactly once across repeated restarts. The slot
+    // guard is held across the awaits on purpose (sole owner of the
+    // !Clone system; supervisor not spawned yet, so no contention).
+    if let Ok(guard) = system_slot.lock() {
+        if let Some(system) = guard.as_ref() {
+            if let Err(e) = reconcile_children_on_startup(system, db, root_id).await {
+                eprintln!("[restart] child reconciliation failed: {e}");
+            }
+        }
+    }
+    // Budget supervisor for the process lifetime. `spawn_local` (not
+    // `spawn`): `LaunchingSystem` is !Send (Rc registry), and the
+    // router itself is already a local task, so Session::start
+    // already requires a LocalSet context.
+    let slot = system_slot.clone();
+    let db_clone = db.clone();
+    let budget = config.budget.clone();
+    let root_clone = root_id.to_string();
+    tokio::task::spawn_local(async move {
+        supervisor_loop(slot, db_clone, root_clone, budget).await;
+    });
+    spawn_stop_child_control_task(system_slot.clone(), stop_rx);
+}
+
 impl Session {
     // SystemSlot is an Arc of Mutex over the !Send/!Sync LaunchingSystem:
     // intended — the slot never leaves the local runtime thread.
@@ -128,7 +325,7 @@ impl Session {
         // they hold only the send half of this control channel
         // (T00 Q7), whose receiver runs in a LocalSet task.
         let system_slot: SystemSlot = Arc::new(Mutex::new(None));
-        let (stop_tx, mut stop_rx) =
+        let (stop_tx, stop_rx) =
             tokio::sync::mpsc::unbounded_channel::<tools::subagent::StopChildRequest>();
         let thread_config_source = EmberThreadConfigSource {
             db: db.clone(),
@@ -150,24 +347,7 @@ impl Session {
         .thread_config(thread_config_source)
         .start();
 
-        // Attach-or-launch the root: per-thread tools/prompt/model resolve
-        // through the config source above on every thread load, so a thread
-        // resumed after restart resolves the same (scoped) configuration.
-        let settings = config.current_settings();
-        let mut handle: Option<ThreadHandle> = None;
-        if let Some(saved_id) = settings.thread_id.clone() {
-            let tid = ThreadId::from(saved_id);
-            handle = system.thread_handle(&tid).await?;
-        }
-        let handle = match handle {
-            Some(h) => h,
-            None => {
-                let h = system.thread_builder().launch().await;
-                let tid = h.thread_id().as_str().to_string();
-                config.update_settings(|s| s.thread_id = Some(tid));
-                h
-            }
-        };
+        let handle = attach_or_launch_root(&system, &config).await?;
         let root_id = handle.thread_id().as_str().to_string();
         if let Ok(mut guard) = system_slot.lock() {
             *guard = Some(system);
@@ -177,65 +357,7 @@ impl Session {
                 scripted.set_root_id(&root_id);
             }
         }
-        // Restart reconciliation (P1 T6): children left open by a previous
-        // process are stopped with a synthesized parent report, and
-        // closed children whose report was lost in the crash get it
-        // redelivered — exactly once across repeated restarts. The slot
-        // guard is held across the awaits on purpose (sole owner of the
-        // !Clone system; supervisor not spawned yet, so no contention).
-        {
-            if let Ok(guard) = system_slot.lock() {
-                if let Some(system) = guard.as_ref() {
-                    if let Err(e) = reconcile_children_on_startup(system, &db, &root_id).await {
-                        eprintln!("[restart] child reconciliation failed: {e}");
-                    }
-                }
-            }
-        }
-        // Budget supervisor for the process lifetime. `spawn_local` (not
-        // `spawn`): `LaunchingSystem` is !Send (Rc registry), and the
-        // router itself is already a local task, so Session::start
-        // already requires a LocalSet context.
-        {
-            let slot = system_slot.clone();
-            let db_clone = db.clone();
-            let budget = config.budget.clone();
-            let root_clone = root_id.clone();
-            tokio::task::spawn_local(async move {
-                supervisor_loop(slot, db_clone, root_clone, budget).await;
-            });
-        }
-        // Stop-child control task (T00 Q7): owns interrupt delivery
-        // on the !Send system for the process lifetime. The slot
-        // guard is held across the interrupt awaits on purpose (sole
-        // owner of the system; other slot users use try_lock)
-        // — the same discipline the former in-tool spawn_local had.
-        {
-            let slot = system_slot.clone();
-            tokio::task::spawn_local(async move {
-                while let Some(req) = stop_rx.recv().await {
-                    let present = {
-                        let guard = match slot.lock() {
-                            Ok(guard) => guard,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        match guard.as_ref() {
-                            Some(system) => {
-                                let tid = ThreadId::from(req.thread_id.clone());
-                                if let Ok(Some(handle)) = system.thread_handle(&tid).await {
-                                    let _ = handle
-                                        .send_user_text("interrupt: stop requested by parent")
-                                        .await;
-                                }
-                                true
-                            }
-                            None => false,
-                        }
-                    };
-                    let _ = req.reply.send(present);
-                }
-            });
-        }
+        finalize_session_startup(&system_slot, &db, &config, &root_id, stop_rx).await;
         Ok(Session {
             system_slot,
             stop_sender: stop_tx,
@@ -394,18 +516,7 @@ impl Session {
     pub async fn drive_turn(
         &mut self,
     ) -> Result<TurnStats, Box<dyn std::error::Error + Send + Sync>> {
-        let mut stats = TurnStats::default();
-        let mut pending_tool_calls: usize = 0;
-        // Names of still-pending tool calls (oldest first), mirroring
-        // `pending_tool_calls` so a `ToolResult` event can name its call.
-        // `close_thread` is excluded exactly like the counter: it never
-        // produces a result.
-        let mut pending_tool_names: VecDeque<String> = VecDeque::new();
-        // Round timing for `UiEvent::RoundFinished` (P4 §4): round start
-        // at `CompletionStarted`, first content at the first text/tool
-        // event of the round.
-        let mut round_started_at: Option<Instant> = None;
-        let mut first_content_at: Option<Instant> = None;
+        let mut state = TurnDriveState::default();
         let deadline_secs = self.config.budget.turn_timeout_secs;
         let started = now_unix();
         self.interrupted_turn.store(false, Ordering::SeqCst);
@@ -430,107 +541,16 @@ impl Session {
                 Some(e) => e,
                 None => return Err("agent system closed the thread event stream".into()),
             };
-            match event {
-                AgentEvent::CompletionStarted => {
-                    // A result echo for any previously pending call is
-                    // emitted before CompletionStarted, so a new step
-                    // starts with nothing pending.
-                    pending_tool_calls = 0;
-                    pending_tool_names.clear();
-                    round_started_at = Some(Instant::now());
-                    first_content_at = None;
-                }
-                AgentEvent::TextChunk { text } => {
-                    if first_content_at.is_none() {
-                        first_content_at = Some(Instant::now());
-                    }
-                    stats.text.push_str(&text);
-                    self.ui_sink.emit(UiEvent::TextDelta(text));
-                }
-                AgentEvent::ToolCall { name, args, .. } => {
-                    if first_content_at.is_none() {
-                        first_content_at = Some(Instant::now());
-                    }
-                    if name != "close_thread" {
-                        pending_tool_calls += 1;
-                        pending_tool_names.push_back(name.clone());
-                    }
-                    let summary = truncate(&args.to_string(), 400);
-                    self.ui_sink.emit(UiEvent::ToolCall { name, summary });
-                }
-                AgentEvent::ToolResult { segments } => {
-                    pending_tool_calls = pending_tool_calls.saturating_sub(1);
-                    let name = pending_tool_names.pop_front().unwrap_or_default();
-                    let summary = truncate(&format!("{segments:?}"), 400);
-                    let ok = tool_result_ok(&summary);
-                    self.ui_sink.emit(UiEvent::ToolResult { name, summary, ok });
-                }
-                AgentEvent::CompletionFinished { usage } => {
-                    stats.rounds += 1;
-                    if let Some(u) = usage {
-                        stats.input_tokens = stats.input_tokens.saturating_add(u.input_tokens);
-                        stats.output_tokens = stats.output_tokens.saturating_add(u.output_tokens);
-                        stats.total_tokens = stats.total_tokens.saturating_add(u.total_tokens);
-                    }
-                    if let Err(e) =
-                        check_budget(stats.rounds, stats.total_tokens, &self.config.budget)
-                    {
-                        return Err(e.into());
-                    }
-                    // Round metrics for the sink (P4 §4). Emitted after
-                    // the budget check, matching the legacy order in
-                    // which a budget failure printed nothing for the
-                    // round. `PlainSink` renders nothing for this.
-                    let finished_at = Instant::now();
-                    let (ttft, stream) = match (round_started_at, first_content_at) {
-                        (Some(started_at), Some(first_at)) => (
-                            first_at.duration_since(started_at),
-                            finished_at.duration_since(first_at),
-                        ),
-                        _ => (Duration::ZERO, Duration::ZERO),
-                    };
-                    self.ui_sink.emit(UiEvent::RoundFinished {
-                        usage: usage.map(UsageExtra::from),
-                        ttft,
-                        stream,
-                    });
-                    if pending_tool_calls == 0 {
-                        self.ui_sink.emit(UiEvent::TurnFinished);
-                        break;
-                    }
-                    // Async tool still in flight: this step yielded at the
-                    // tool call. Keep pulling events; the tool result echo
-                    // starts the next step.
-                }
-                AgentEvent::Info { text } => {
-                    let text = truncate(&text, 400);
-                    self.ui_sink.emit(UiEvent::Notice(text));
-                }
-                AgentEvent::SubscriptionEvent { name, text } => {
-                    let text = truncate(&text, 400);
-                    self.ui_sink
-                        .emit(UiEvent::SubscriptionNotice { name, text });
-                }
-                AgentEvent::UserChoiceRequired { choice } => {
-                    self.ui_sink.emit(UiEvent::UserChoiceRequired {
-                        prompt: choice.prompt,
-                    });
-                }
-                AgentEvent::OAuthRequired { auth_url } => {
-                    self.ui_sink.emit(UiEvent::OAuthRequired { url: auth_url });
-                }
-                AgentEvent::ThinkingStarted | AgentEvent::ThinkingEnded => {}
-                AgentEvent::ThinkingChunk { text } => {
-                    self.ui_sink.emit(UiEvent::ThinkingDelta(text));
-                }
-                AgentEvent::UserInput { .. } => {}
-                AgentEvent::CompactionApplied => {
-                    self.ui_sink.emit(UiEvent::CompactionApplied);
-                }
-                AgentEvent::UserChoiceDismissed { .. } => {}
+            if handle_turn_event(
+                event,
+                &mut state,
+                &self.config.budget,
+                self.ui_sink.as_mut(),
+            )? {
+                break;
             }
         }
-        Ok(stats)
+        Ok(state.stats)
     }
 
     /// Drive the root turn, then drain late child reports: while open

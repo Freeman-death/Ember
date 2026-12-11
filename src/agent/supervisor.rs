@@ -18,6 +18,147 @@ struct ChildTrack {
     spawned_at: i64,
 }
 
+// Slot guard is held across `thread_handle().await` on the single-threaded LocalSet (same invariant as `supervisor_loop`).
+#[allow(clippy::await_holding_lock)]
+async fn ensure_child_tracker(
+    system_slot: &SystemSlot,
+    trackers: &mut HashMap<String, ChildTrack>,
+    child_id: &str,
+    scope: Option<&crate::store::ThreadScope>,
+    spawned_at: i64,
+) -> Option<()> {
+    if trackers.contains_key(child_id) {
+        return Some(());
+    }
+    let attached = match system_slot.try_lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(system) => {
+                system
+                    .thread_handle(&ThreadId::from(child_id.to_string()))
+                    .await
+            }
+            None => return None,
+        },
+        Err(TryLockError::WouldBlock) => return Some(()),
+        Err(TryLockError::Poisoned(_)) => return None,
+    };
+    let Ok(Some(handle)) = attached else {
+        return Some(());
+    };
+    let seed_rounds = scope.map(|s| s.rounds).unwrap_or(0);
+    let seed_tokens = scope.map(|s| s.total_tokens).unwrap_or(0);
+    trackers.insert(
+        child_id.to_string(),
+        ChildTrack {
+            handle,
+            rounds: seed_rounds,
+            total_tokens: seed_tokens,
+            spawned_at,
+        },
+    );
+    Some(())
+}
+
+async fn drain_child_events(track: &mut ChildTrack) -> bool {
+    // Drain available events (short-timeout recv is cancel-safe:
+    // `ThreadHandle::recv` is a tokio mpsc recv, see
+    // `drive_until_quiet`). Count only CompletionFinished.
+    // The drain is BOUNDED per tick: a fast-looping child produces
+    // events continuously, and an unbounded drain would chase them
+    // forever without ever reaching the budget check below.
+    let mut channel_closed = false;
+    let mut drained: u32 = 0;
+    loop {
+        if drained >= 128 {
+            break;
+        }
+        drained += 1;
+        match tokio::time::timeout(Duration::from_millis(1), track.handle.recv()).await {
+            Ok(Some(AgentEvent::CompletionFinished { usage })) => {
+                track.rounds = track.rounds.saturating_add(1);
+                if let Some(u) = usage {
+                    track.total_tokens = track.total_tokens.saturating_add(u.total_tokens);
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                channel_closed = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    channel_closed
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn check_one_child(
+    system_slot: &SystemSlot,
+    db: &Db,
+    root_id: &str,
+    budget: &BudgetConfig,
+    trackers: &mut HashMap<String, ChildTrack>,
+    child_id: &str,
+) -> bool {
+    let scope = db.thread_scope(child_id).ok().flatten();
+    let spawned_at = scope
+        .as_ref()
+        .map(|s| s.spawned_at)
+        .filter(|t| *t > 0)
+        .unwrap_or_else(|| {
+            trackers
+                .get(child_id)
+                .map(|t| t.spawned_at)
+                .unwrap_or_else(now_unix)
+        });
+    let tool_calls = scope.as_ref().map(|s| s.tool_calls).unwrap_or(0);
+    let db_rounds = scope.as_ref().map(|s| s.rounds).unwrap_or(0);
+    let db_tokens = scope.as_ref().map(|s| s.total_tokens).unwrap_or(0);
+    let parent_id = scope
+        .as_ref()
+        .and_then(|s| s.parent_thread_id.clone())
+        .or_else(|| db.thread_parent(child_id).ok().flatten())
+        .unwrap_or_else(|| root_id.to_string());
+    if ensure_child_tracker(system_slot, trackers, child_id, scope.as_ref(), spawned_at)
+        .await
+        .is_none()
+    {
+        return false;
+    }
+    let channel_closed = if let Some(track) = trackers.get_mut(child_id) {
+        drain_child_events(track).await
+    } else {
+        false
+    };
+    // Rounds and tokens are counted authoritatively by
+    // CountingProvider at invoke time and persisted into
+    // thread_scopes; event-tracked counts are only fallbacks.
+    let (tracked_rounds, tracked_tokens) = trackers
+        .get(child_id)
+        .map(|track| (track.rounds, track.total_tokens))
+        .unwrap_or((0, 0));
+    let rounds = db_rounds.max(tracked_rounds);
+    let total_tokens = db_tokens.max(tracked_tokens);
+    let elapsed_secs = now_unix().saturating_sub(spawned_at);
+    if let Some(reason) =
+        child_budget_exceeded(rounds, total_tokens, tool_calls, elapsed_secs, budget)
+    {
+        match system_slot.try_lock() {
+            Ok(guard) => {
+                if let Some(system) = guard.as_ref() {
+                    let _ = stop_child_on_system(system, db, &parent_id, child_id, &reason).await;
+                }
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(_)) => return false,
+        }
+        trackers.remove(child_id);
+    } else if channel_closed {
+        trackers.remove(child_id);
+    }
+    true
+}
+
 /// Budget supervisor: runs for the process lifetime (spawned as a local
 /// task at the end of `Session::start`; exits when the system slot is
 /// emptied by `shutdown`). Every 50ms it attaches to each open child of
@@ -63,121 +204,22 @@ pub(super) async fn supervisor_loop(
             Err(TryLockError::WouldBlock) => continue,
             Err(TryLockError::Poisoned(_)) => return,
         }
-        let open = match db.open_children_of_root(&root_id) {
-            Ok(ids) => ids,
-            Err(_) => continue,
+        let Ok(open) = db.open_children_of_root(&root_id) else {
+            continue;
         };
         trackers.retain(|id, _| open.contains(id));
         for child_id in &open {
-            let scope = db.thread_scope(child_id).ok().flatten();
-            let spawned_at = scope
-                .as_ref()
-                .map(|s| s.spawned_at)
-                .filter(|t| *t > 0)
-                .unwrap_or_else(|| {
-                    trackers
-                        .get(child_id)
-                        .map(|t| t.spawned_at)
-                        .unwrap_or_else(now_unix)
-                });
-            let tool_calls = scope.as_ref().map(|s| s.tool_calls).unwrap_or(0);
-            let db_rounds = scope.as_ref().map(|s| s.rounds).unwrap_or(0);
-            let db_tokens = scope.as_ref().map(|s| s.total_tokens).unwrap_or(0);
-            let parent_id = scope
-                .as_ref()
-                .and_then(|s| s.parent_thread_id.clone())
-                .or_else(|| db.thread_parent(child_id).ok().flatten())
-                .unwrap_or_else(|| root_id.clone());
-            if !trackers.contains_key(child_id) {
-                let attached = {
-                    match system_slot.try_lock() {
-                        Ok(guard) => match guard.as_ref() {
-                            Some(system) => {
-                                system
-                                    .thread_handle(&ThreadId::from(child_id.clone()))
-                                    .await
-                            }
-                            None => return,
-                        },
-                        Err(TryLockError::WouldBlock) => continue,
-                        Err(TryLockError::Poisoned(_)) => return,
-                    }
-                };
-                let handle = match attached {
-                    Ok(Some(h)) => h,
-                    _ => continue,
-                };
-                let seed_rounds = scope.as_ref().map(|s| s.rounds).unwrap_or(0);
-                let seed_tokens = scope.as_ref().map(|s| s.total_tokens).unwrap_or(0);
-                trackers.insert(
-                    child_id.clone(),
-                    ChildTrack {
-                        handle,
-                        rounds: seed_rounds,
-                        total_tokens: seed_tokens,
-                        spawned_at,
-                    },
-                );
-            }
-            // Drain available events (short-timeout recv is cancel-safe:
-            // `ThreadHandle::recv` is a tokio mpsc recv, see
-            // `drive_until_quiet`). Count only CompletionFinished.
-            // The drain is BOUNDED per tick: a fast-looping child produces
-            // events continuously, and an unbounded drain would chase them
-            // forever without ever reaching the budget check below.
-            let mut channel_closed = false;
-            if let Some(track) = trackers.get_mut(child_id) {
-                let mut drained: u32 = 0;
-                loop {
-                    if drained >= 128 {
-                        break;
-                    }
-                    drained += 1;
-                    match tokio::time::timeout(Duration::from_millis(1), track.handle.recv()).await
-                    {
-                        Ok(Some(AgentEvent::CompletionFinished { usage })) => {
-                            track.rounds = track.rounds.saturating_add(1);
-                            if let Some(u) = usage {
-                                track.total_tokens =
-                                    track.total_tokens.saturating_add(u.total_tokens);
-                            }
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            channel_closed = true;
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-            // Rounds and tokens are counted authoritatively by
-            // CountingProvider at invoke time and persisted into
-            // thread_scopes; event-tracked counts are only fallbacks.
-            let (tracked_rounds, tracked_tokens) = trackers
-                .get(child_id)
-                .map(|track| (track.rounds, track.total_tokens))
-                .unwrap_or((0, 0));
-            let rounds = db_rounds.max(tracked_rounds);
-            let total_tokens = db_tokens.max(tracked_tokens);
-            let elapsed_secs = now_unix().saturating_sub(spawned_at);
-            if let Some(reason) =
-                child_budget_exceeded(rounds, total_tokens, tool_calls, elapsed_secs, &budget)
+            if !check_one_child(
+                &system_slot,
+                &db,
+                &root_id,
+                &budget,
+                &mut trackers,
+                child_id,
+            )
+            .await
             {
-                match system_slot.try_lock() {
-                    Ok(guard) => {
-                        if let Some(system) = guard.as_ref() {
-                            let _ =
-                                stop_child_on_system(system, &db, &parent_id, child_id, &reason)
-                                    .await;
-                        }
-                    }
-                    Err(TryLockError::WouldBlock) => {}
-                    Err(TryLockError::Poisoned(_)) => return,
-                }
-                trackers.remove(child_id);
-            } else if channel_closed {
-                trackers.remove(child_id);
+                return;
             }
         }
     }

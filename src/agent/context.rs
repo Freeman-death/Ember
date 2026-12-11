@@ -23,6 +23,63 @@ fn tools_schema_bytes<M: infinity_agent_core::traits::InputSender>(
     .len()
 }
 
+fn measure_tool_schema_bytes(session: &Session, is_worker: bool) -> usize {
+    // Tool schemas do not depend on the approver/workspace, so a
+    // deny placeholder measures the same bytes `resolve` returns.
+    let placeholder: Arc<dyn Approver> = Arc::new(crate::approver::FixedApprover(
+        crate::approver::Decision::Deny,
+    ));
+    let workspace = Arc::new(tools::local::Workspace::new(
+        session.config.workspace.clone(),
+    ));
+    if is_worker {
+        tools::worker_tools(
+            workspace,
+            placeholder,
+            session.db.clone(),
+            session.config.budget.child_max_tool_calls,
+        )
+        .iter()
+        .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))
+        .sum()
+    } else {
+        tools::all_tools(
+            workspace,
+            placeholder,
+            session.db.clone(),
+            session.config.data_dir.clone(),
+            session.config.budget.child_max_tool_calls,
+            session.stop_sender.clone(),
+        )
+        .iter()
+        .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))
+        .sum()
+    }
+}
+
+async fn measure_history_bytes(session: &Session, tid: &ThreadId<String>) -> (usize, usize, usize) {
+    let store = SqliteConversationStore::new(session.db.clone());
+    let (history, _compacted_up_to, _prefix) = store
+        .load_history_with_ancestors(tid)
+        .await
+        .unwrap_or_default();
+    let msg_bytes = |m: &infinity_agent_core::message::InfinityMessage| {
+        serde_json::to_string(m)
+            .map(|s| s.len())
+            .unwrap_or_else(|_| format!("{m:?}").len())
+    };
+    let history_bytes: usize = history.iter().map(&msg_bytes).sum();
+    let total_bytes: usize = store
+        .load_history_up_to(tid, None, None)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(&msg_bytes)
+        .sum();
+    let compacted_away = total_bytes.saturating_sub(history_bytes);
+    (history.len(), history_bytes, compacted_away)
+}
+
 impl Session {
     /// Measured `/context` breakdown (P4 §3) from the actual
     /// resolve-time sections: prompt sections via [`assemble_prompt`]
@@ -39,54 +96,8 @@ impl Session {
         let tid = ThreadId::from(thread_id.clone());
         let is_worker = is_worker_thread(&self.db, &thread_id);
         let (_prompt, sections) = assemble_prompt(&self.db, &thread_id, is_worker);
-        // Tool schemas do not depend on the approver/workspace, so a
-        // deny placeholder measures the same bytes `resolve` returns.
-        let placeholder: Arc<dyn Approver> = Arc::new(crate::approver::FixedApprover(
-            crate::approver::Decision::Deny,
-        ));
-        let workspace = Arc::new(tools::local::Workspace::new(self.config.workspace.clone()));
-        let tool_bytes: usize = if is_worker {
-            tools::worker_tools(
-                workspace,
-                placeholder,
-                self.db.clone(),
-                self.config.budget.child_max_tool_calls,
-            )
-            .iter()
-            .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))
-            .sum()
-        } else {
-            tools::all_tools(
-                workspace,
-                placeholder,
-                self.db.clone(),
-                self.config.data_dir.clone(),
-                self.config.budget.child_max_tool_calls,
-                self.stop_sender.clone(),
-            )
-            .iter()
-            .map(|tool| tools_schema_bytes::<ChannelSender>(tool.as_ref()))
-            .sum()
-        };
-        let store = SqliteConversationStore::new(self.db.clone());
-        let (history, _compacted_up_to, _prefix) = store
-            .load_history_with_ancestors(&tid)
-            .await
-            .unwrap_or_default();
-        let msg_bytes = |m: &infinity_agent_core::message::InfinityMessage| {
-            serde_json::to_string(m)
-                .map(|s| s.len())
-                .unwrap_or_else(|_| format!("{m:?}").len())
-        };
-        let history_bytes: usize = history.iter().map(&msg_bytes).sum();
-        let total_bytes: usize = store
-            .load_history_up_to(&tid, None, None)
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(&msg_bytes)
-            .sum();
-        let compacted_away = total_bytes.saturating_sub(history_bytes);
+        let tool_bytes = measure_tool_schema_bytes(self, is_worker);
+        let (history_len, history_bytes, compacted_away) = measure_history_bytes(self, &tid).await;
         ContextSnapshot {
             segments: vec![
                 ContextSegment {
@@ -110,7 +121,7 @@ impl Session {
                     bytes: tool_bytes,
                 },
                 ContextSegment {
-                    label: format!("Conversation history ({} msgs)", history.len()),
+                    label: format!("Conversation history ({history_len} msgs)"),
                     bytes: history_bytes,
                 },
             ],
