@@ -57,6 +57,11 @@ fn main() {
     if args.get(1).map(|s| s.as_str()) == Some("workflow") {
         std::process::exit(cli::workflow_cmd::run_workflow_cli(&args[2..]));
     }
+    // T17: explicit Hermes import; must not start the agent runtime and
+    // is the only path that reads the Hermes home.
+    if args.get(1).map(|s| s.as_str()) == Some("import") {
+        std::process::exit(cli::import_cmd::run_import_cli(&args[2..]));
+    }
     let _ = std::io::stdout().flush();
     let cli = match cli::args::parse_cli(&args[1..]) {
         Ok(c) => c,
