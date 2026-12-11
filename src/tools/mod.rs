@@ -5,6 +5,7 @@ pub mod memory;
 pub mod skill;
 pub mod subagent;
 pub mod workflow;
+pub mod workspace;
 
 use crate::approver::Approver;
 use crate::store::Db;
