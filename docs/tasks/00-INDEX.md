@@ -13,7 +13,7 @@ branch.
 | [T00b](T00b-quality-follow-ups.md) | Quality follow-ups B1–B6 + A2–A4: Q5 splits, ingress hardening, cap-std confinement, typed errors, lints/coverage, migrations guardrail | **Done** — landed on `development` via PR #16 |
 | [T00c](T00c-residual-closure.md) | Post-B5 residual closure: >80-line helper extractions, workflow errors split, shell-cwd cap-std confinement, `SessionError` | **Done** — landed on `development` via PR #16 |
 | [T00d](T00d-closeout.md) | PR #16 closeout D0–D5: DROP history decision, TUI screenshot suite, `detach_at_dir` fd ownership, housekeeping, PR #15 closure, canonical-history landing | **Done** — landed on `development` via PR #16 (D5-DROP) |
-| [T01](T01-daemon-event-queue.md) | Daemon, schema migrations and durable event queue | Slice 1 (migrations framework) **done** (T00 Q4, `src/migrate.rs` — extend it, do not rebuild); slice 2 (event store, migration 0004 + `src/store/events.rs`) **done**; slices 3–7 not started |
+| [T01](T01-daemon-event-queue.md) | Daemon, schema migrations and durable event queue | Slice 1 (migrations framework) **done** (T00 Q4, `src/migrate.rs` — extend it, do not rebuild); slice 2 (event store, migration 0004 + `src/store/events.rs`) **done**; slice 3 (dispatcher loop, `src/dispatcher.rs`) **done**; slices 4–7 not started |
 | [T02](T02-workflow-definitions-tables.md) | Workflow definitions as database tables | Not started |
 | [T03](T03-workflow-runner.md) | Workflow runner (auto + step mode) | Not started |
 | [T04](T04-port-p2-gates-evidence.md) | Port P2 gates, evidence and rework into workflow nodes | Not started — carries the per-node `env_allow` requirement from T00b A3 |

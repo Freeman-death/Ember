@@ -35,8 +35,20 @@
 > documented on the module; covered by the `store::tests` event
 > tests and the 0004 cases in the `migrate` tests (fresh shape,
 > pre-0004 DB migrated in place).
-> Slices 3–7 (dispatcher, daemon process, control socket/CLI, TUI
-> client mode, ingress merge) are **not started**.
+> **Slice 3 (dispatcher) DONE.** `src/dispatcher.rs`: a
+> `kind`-keyed `HandlerRegistry` of `EventHandler`s and a
+> `Dispatcher` whose `tick(now)` reclaims expired leases, claims a
+> batch, releases run-paused events straight back to `pending`,
+> and runs the rest with bounded concurrency
+> (`EMBER_DISPATCH_CONCURRENCY`, default 4), applying
+> `Done`/`Retry`/`Fail` outcomes (plus handler errors and
+> unregistered kinds) to the store; `run(shutdown)` polls ticks
+> until signalled. Global pause is the `global_paused`
+> daemon_state key; run pause is recorded as `run_paused:<run_id>`
+> keys until T03's `runs.status` lands behind the same store
+> helpers. Covered by the `dispatcher` unit tests.
+> Slices 4–7 (daemon process, control socket/CLI, TUI client mode,
+> ingress merge) are **not started**.
 
 ## Summary
 
@@ -182,7 +194,8 @@ check (`flock` on `<data-dir>/ember.lock`), structured logs to
    enqueue (dedup), claim batch (one transaction,
    `UPDATE … RETURNING`), complete, retry with backoff,
    dead-letter, reclaim expired leases.
-3. **Dispatcher loop.** Bounded concurrency; skips events whose run is paused
+3. **Dispatcher loop — ✅ DONE (slice 3).** `src/dispatcher.rs`.
+   Bounded concurrency; skips events whose run is paused
    or when `global_paused`; handler registry by `kind`.
 4. **Daemon process.** Runtime split (D2), lock file, signal handling
    (SIGTERM → stop claiming, wait for in-flight up to 30 s, persist, exit).
