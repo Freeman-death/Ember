@@ -50,6 +50,9 @@ pulldown-cmark = "0.12"
 sha2 = "0.10"
 tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# T00b B3: capability-style confined file I/O for the local tools
+# (`cap_std::fs::Dir`, opened on the workspace root once at construction).
+cap-std = "4.0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

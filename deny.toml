@@ -28,6 +28,8 @@ confidence-threshold = 0.8
 #   smartstring                 MPL-2.0+         (via rap-protocol strkind)
 #   tiny-keccak                 CC0-1.0          (via sha3/keccak stack)
 #   webpki-roots/-root-certs    CDLA-Permissive-2.0 (rustls root stores)
+#   winx                        Apache-2.0 WITH LLVM-exception
+#                               (windows-only, via cap-std/cap-primitives, T00b B3)
 exceptions = [
     { allow = ["BSL-1.0"], crate = "clipboard-win" },
     { allow = ["BSL-1.0"], crate = "error-code" },
@@ -35,6 +37,7 @@ exceptions = [
     { allow = ["CC0-1.0"], crate = "tiny-keccak" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "winx" },
 ]
 # cargo-deny >= 0.19: licenses outside `allow` are denied by
 # default (the old `unlicensed`/`copyleft` lint keys were removed).
