@@ -890,6 +890,63 @@ fn run_log(ev: &ember::store::WorkflowEvidenceRecord) -> String {
     std::fs::read_to_string(path).expect("read evidence log")
 }
 
+// T00b A3: workflow test commands inherit only the allowlisted env:
+// CARGO_HOME is absent by default and present when added to
+// EMBER_SHELL_ENV_ALLOW.
+#[test]
+fn test_command_env_allowlist() {
+    let _restore = EnvRestore::capture(&["EMBER_SHELL_ENV_ALLOW", "CARGO_HOME"]);
+    std::env::set_var("CARGO_HOME", "/q6/real-cargo-home");
+    std::env::remove_var("EMBER_SHELL_ENV_ALLOW");
+
+    let echo_cargo_home = "printf '%s' \"$CARGO_HOME\"";
+
+    // Default allowlist: CARGO_HOME is dropped, so the command sees "".
+    {
+        let (_tmp, db, app, store) = fixture_app();
+        let run = workflow::create_run(&db, "app", "env default", "builder-1").expect("create");
+        workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+        let ev = workflow::run_test_evidence(
+            &db,
+            &run,
+            echo_cargo_home,
+            &app,
+            &store.join("evidence"),
+            &WorkflowConfig::default(),
+        )
+        .expect("default-env test evidence");
+        assert_eq!(ev.status, "pass", "log: {}", run_log(&ev));
+        let log = run_log(&ev);
+        assert!(
+            !log.contains("/q6/real-cargo-home"),
+            "CARGO_HOME must not leak into the default env: {log:?}"
+        );
+    }
+
+    // Extended allowlist: the exact name is inherited.
+    {
+        std::env::set_var("EMBER_SHELL_ENV_ALLOW", "CARGO_HOME");
+        let (_tmp, db, app, store) = fixture_app();
+        let run = workflow::create_run(&db, "app", "env extended", "builder-1").expect("create");
+        workflow::snapshot_artifact(&db, &run, &app, &store).expect("snapshot");
+        let ev = workflow::run_test_evidence(
+            &db,
+            &run,
+            echo_cargo_home,
+            &app,
+            &store.join("evidence"),
+            &WorkflowConfig::default(),
+        )
+        .expect("extended-env test evidence");
+        assert_eq!(ev.status, "pass", "log: {}", run_log(&ev));
+        assert!(
+            run_log(&ev).contains("/q6/real-cargo-home"),
+            "allowlisted CARGO_HOME must be inherited: {:?}",
+            run_log(&ev)
+        );
+    }
+}
+
 // T00b A4: `sleep 30` under a 1s deadline fails fast with exit -1 and a
 // "timed out after Ns" log line instead of blocking the workflow.
 #[test]

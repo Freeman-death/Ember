@@ -253,10 +253,49 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_USER_SKILLS_DIR` | User skills dir for slice-6 discovery (default `~/.hermes/skills`, read-only) |
 | `EMBER_CHILD_MAX_ROUNDS` / `EMBER_CHILD_MAX_TOKENS` / `EMBER_CHILD_MAX_TOOL_CALLS` / `EMBER_CHILD_TIMEOUT_SECS` | Per-worker budgets (defaults 20 / 200000 / 40 / 600; supervisor stops over-budget workers) |
 | `EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS` | P2 bounded-rework cap (default 3; exceeding it escalates the run to the operator) |
+| `EMBER_WORKFLOW_TEST_TIMEOUT_SECS` | Wall-clock limit for one P2 workflow test command (default 1800; on timeout the whole process group is killed and failed evidence with exit `-1` is recorded) |
 | `EMBER_INGRESS_TOKEN` / `EMBER_INGRESS_TENANT` / `EMBER_INGRESS_DB` / `EMBER_INGRESS_ADDR` | P3 `ember-ingress` service: bearer token (required, ≥16 chars), tenant (default `staging`), ledger DB path, listen address — see [docs/P3.md](docs/P3.md) |
 
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.
+
+### Child-process environment (allowlist)
+
+**Behaviour change (T00):** shell commands, background-job workers,
+workflow test commands and the self-update smoke probe no longer inherit
+the caller's environment minus dangerous names. They inherit **only** an
+allowlist:
+
+* `PATH, HOME, USER, LOGNAME, SHELL, LANG, TERM, TMPDIR, TZ, PWD`
+* every name starting with `LC_`
+* every name listed in `EMBER_SHELL_ENV_ALLOW`
+
+`EMBER_SHELL_ENV_ALLOW` is comma-separated; an entry ending in `*` is a
+prefix pattern (`CARGO_*` allows `CARGO_HOME` and `CARGO_TARGET_DIR`).
+Everything else is dropped — including build-tool variables a project may
+depend on: `CARGO_HOME`, `RUSTUP_HOME`, `NODE_ENV`, `NPM_CONFIG_*`,
+`GOPATH`, `JAVA_HOME`, `VIRTUAL_ENV`, `PYTHONPATH`. A name is never
+inherited just because it looks harmless: the allowlist is the whole
+contract, and unknown secrets (`MY_WEIRD_KEY`, future provider keys) cannot
+leak by accident.
+
+Worked examples:
+
+```sh
+# Rust project: let cargo/rustup find their home directories
+export CARGO_HOME="$HOME/.cargo"
+export RUSTUP_HOME="$HOME/.rustup"
+export EMBER_SHELL_ENV_ALLOW="CARGO_HOME,RUSTUP_HOME"
+
+# Node project: pass NODE_ENV and any NPM_CONFIG_* setting
+export NODE_ENV=test
+export EMBER_SHELL_ENV_ALLOW="NODE_ENV,NPM_CONFIG_*"
+```
+
+A command that needs a variable not listed here sees it as unset (the
+allowlist is applied with `env_clear` first). Extend the list rather than
+exporting the whole environment. The default list and matching rules live
+in `src/sys/env.rs`.
 
 ## Usage accounting
 
