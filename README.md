@@ -9,27 +9,22 @@ personal agent needs around it: a durable SQLite conversation/state store, a
 job ledger for genuinely asynchronous work, tool approvals, and a CLI with a
 Hermes-style `/model` picker.
 
-> Status: P0 complete and shipped as v0.1.0. P1 (personal agent:
-> budgeted loops, isolated subagents, scoped memory, skill import,
-> hardened approvals) merged via PR #1; see [docs/P1.md](docs/P1.md).
-> P2 (app/service workflows, bounded rework, staging pilot) merged
-> via PR #2; see [docs/P2.md](docs/P2.md).
-> P3 (Dokploy staging service: authenticated ingress, replay-safe
-> callbacks, backup/restore) is implemented; see [docs/P3.md](docs/P3.md).
-> P4 (ratatui TUI) is merged. The CLI, providers, tools, and
-> restart/resume machinery are implemented; see "Verified
-> behaviour" below for what has actually been exercised end to
-> end, and "Known limitations" for what has not.
->
-> Current work happens on branch **`development`**. **T00/T00b
-> quality hardening is complete** on `development` (landing on
-> `main` via PR #16) — scorecard in
+> **Status.** P0–P4 are merged: crash-safe agent loop, budgeted
+> subagents, scoped memory, skill import, P2 app/service workflows, the P3
+> ingress service and the P4 TUI. **T00 quality hardening is complete** on
+> `development` (property tests, a fixed symlink-escape bug, an
+> environment allowlist, `cap-std` file confinement, typed errors,
+> fuzzing, versioned migrations); scorecard in
 > [docs/QUALITY.md](docs/QUALITY.md), architecture in
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), threat model in
-> [SECURITY.md](SECURITY.md). The T-card roadmap index is
-> [docs/tasks/00-INDEX.md](docs/tasks/00-INDEX.md); the P5–P7
-> security mode is **FROZEN** behind the `security` cargo
-> feature (default off).
+> [SECURITY.md](SECURITY.md). The P5–P7 security mode is **FROZEN**
+> behind the `security` cargo feature (default off).
+>
+> **Next:** the orchestration roadmap (T01–T17), which turns Ember into an
+> always-on, event-driven workflow engine; see [Roadmap](#roadmap) and
+> [docs/tasks/00-INDEX.md](docs/tasks/00-INDEX.md). All work branches from
+> and targets `development`; `main` only moves forward from `development`
+> after CI passes.
 
 ## Install / update
 
@@ -71,8 +66,33 @@ overlay), `/context`, `/usage`, `/sessions`, `/memory`, `/status`,
 
 ## How it works
 
+<p align="center">
+  <img src="docs/diagrams/architecture-current.svg" width="680"
+       alt="Ember architecture today: terminal/TUI, workflow CLI and ember-ingress feed one agent loop; the loop calls file/shell tools, read-only subagents, memory/skills and background jobs; a safety gate, a hardcoded workflow engine and the frozen security mode sit around it; everything persists to SQLite.">
+</p>
+
+Everything you type goes into **one agent loop**. The loop calls tools,
+every risky action passes the **safety gate** (approvals and budgets), and
+every step is written to **SQLite before it happens**, which is what makes
+crashes harmless. `ember-ingress` currently only *records* incoming
+webhooks and Telegram messages; nothing answers on Telegram yet.
+
+### One agent turn
+
+<p align="center">
+  <img src="docs/diagrams/agent-turn-loop.svg" width="680"
+       alt="One Ember turn: the message is saved, a model round runs; if the model calls a tool it passes the safety gate, runs, its result is saved and the next round starts; if not, the turn ends and the reply is shown.">
+</p>
+
+A turn ends when the model stops calling tools or a budget (rounds,
+tokens, tool calls, wall clock) runs out. Because a waiting turn is just
+rows in the database, killing Ember mid-turn loses nothing: on restart it
+resumes from the last persisted step.
+
+### Module map
+
 ```
-REPL / --once
+TUI / REPL / --once
    └─ Infinity local system (infinity-agent-core 0.2)
         ├─ ModelSource (resolved per round) ── DynamicModelSource
         │     ├─ OpenRouterProvider   (primary; implements ModelProvider over
@@ -219,6 +239,16 @@ Recorded as implemented and exercised during the P0 build (re-run
 - `/model` overlay inside the TUI is the interactive picker; the
   numbered-list fallback remains only for non-TTY/pipe use.
 
+- T00 quality hardening (no behaviour changes except the documented
+  environment allowlist): property tests over path confinement, revision
+  hashing and approval binding, which found and fixed a symlink-escape bug
+  in workspace confinement; file-tool and shell `cwd` I/O through a
+  `cap-std` directory handle; `unsafe` confined to `src/sys/` with SAFETY
+  notes; ingress on `axum` with header timeouts and a connection cap;
+  numbered schema migrations with checksums; fuzzing of skill frontmatter
+  and workflow manifests; `ingress` and `tools/local` line coverage above
+  95%. Measurements in [docs/QUALITY.md](docs/QUALITY.md).
+
 ## Known limitations (v1)
 
 - `/new` clears the saved thread and takes effect on restart;
@@ -235,6 +265,13 @@ Recorded as implemented and exercised during the P0 build (re-run
   approved-revision-only + hash read-back contract is the deliverable);
   real staging/VPS targets are P3. External send/publish/dns actions are
   authorization records only — P2 performs no such effect.
+
+- No orchestration yet: the P2 workflow engine is passive (each stage is
+  advanced by a CLI call or tool call), templates are hardcoded in Rust,
+  subagents are read-only generic workers, and Ember only runs while a
+  terminal session is open. These are exactly what T01–T05 address.
+- No outbound channels: Telegram updates are recorded by `ember-ingress`
+  but never read by the agent, and nothing is sent back (T12–T13).
 
 ## Configuration
 
@@ -297,6 +334,43 @@ A command that needs a variable not listed here sees it as unset (the
 allowlist is applied with `env_clear` first). Extend the list rather than
 exporting the whole environment. The default list and matching rules live
 in `src/sys/env.rs`.
+
+## Roadmap
+
+<p align="center">
+  <img src="docs/diagrams/architecture-target.svg" width="680"
+       alt="Target architecture: TUI, Telegram and WhatsApp channels feed an always-on daemon with an event queue; it drives a workflow runner (auto or step mode) that reads workflow graphs, roles and runs from database tables; workflow agents (architect, engineer, QA) use cheap in-thread subagents and native tools; P2 gates and evidence and the crash-safe agent loop plus SQLite are reused.">
+</p>
+
+The goal is workflows that run until their target is met without anyone
+watching them, and that you can pause, step through, or steer from your
+phone. Three principles drive the design:
+
+- **Verification lives in the workflow, not the thread.** An agent does
+  one job and reports a structured result; the workflow graph decides
+  what happens next (QA fails → GitHub issue → engineer → QA again, with a
+  bounded rework cap).
+- **Two kinds of agents.** *Workflow agents* are named roles (architect,
+  engineer, QA…) with their own prompt, model, tools and permissions,
+  started by the runner. *In-thread subagents* are cheap-model helpers any
+  agent spawns for small tasks, to keep its own context and bill small.
+- **Everything is data.** Workflows, roles, runs and events are database
+  rows, so the TUI, Telegram and a future n8n-style visual editor are all
+  views over the same tables. A per-run **step mode** pauses before each
+  node so you can inspect output, edit a prompt and re-run.
+
+| Milestone | Cards | What it delivers |
+|---|---|---|
+| M0 Quality | T00 ✅, T17 | Hardened base; Hermes decoupling |
+| M1 Core | T01–T04 | Daemon + event queue, workflow tables, runner (auto/step), P2 gates as nodes |
+| M2 Agents | T05–T07 | Roles, cheap scoped subagents, git worktree per agent |
+| M3 Channels | T12–T13 | Two-way Telegram: plans, approvals, progress, pause/continue |
+| M4 Tools | T08–T11 | Native SSH/logs/Docker, doc search, skill search, GitHub |
+| M5 Evolve | T14–T15 | Opt-in self-improvement, `/evolve on\|off`, versioned and reversible |
+| M6 Editor | T16 | Visual workflow editor |
+
+Each card (implementation plan, technical requirements, design decisions,
+acceptance tests) is in [docs/tasks/](docs/tasks/00-INDEX.md).
 
 ## Usage accounting
 
