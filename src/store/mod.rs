@@ -1,0 +1,289 @@
+//! SQLite-backed Infinity stores plus Ember's durable job ledger.
+//!
+//! `ConversationStore` + `StateStore` are implemented directly against
+//! SQLite (WAL mode, busy timeout) so a killed process can restart, reattach
+//! to the same thread, and reconcile in-flight work from the ledger instead
+//! of rerunning it. The job ledger is Ember-owned: Infinity intentionally
+//! knows nothing about it. Dispatch intent is persisted *before* an async
+//! job is handed to the external worker process, and delivery is marked
+//! only after the tool result has been sent back into the thread; if the
+//! process dies between send and mark, redelivery uses the same stable
+//! dedup id and the runtime deduplicates against history.
+
+use rusqlite::Connection;
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub mod errors;
+pub mod jobs;
+pub mod memory;
+pub mod messages;
+pub mod scopes;
+pub mod skills;
+pub mod threads;
+pub mod usage;
+pub mod workflow;
+
+#[cfg(test)]
+mod tests;
+
+use errors::err;
+pub use errors::SqliteStoreError;
+pub use messages::{SqliteConversationStore, SqliteStateStore};
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// One provider-reported usage measurement set for a single completion
+/// call. Every measurement is `Option`: `None` means the provider did not
+/// report that field (stored as SQL NULL) — values are never estimated or
+/// invented. `cost_usd` is stored only when the provider reports it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewMessageUsage {
+    pub model: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    /// Epoch seconds at persist time (messages carry no timestamps).
+    pub created_at: f64,
+}
+
+/// Aggregated usage sums. Token sums treat NULL (unreported) as 0; `cost_usd`
+/// stays `None` when no row reported a cost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadSummary {
+    pub thread_id: String,
+    pub msg_count: i64,
+    pub last_rowid: i64,
+    pub first_message_json: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageTotals {
+    pub api_calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelUsage {
+    pub model: String,
+    pub api_calls: i64,
+    pub sessions: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DayUsage {
+    /// Epoch-day bucket: created_at / 86400 (matches the Hostwatch pusher).
+    pub day: i64,
+    pub api_calls: i64,
+    pub sessions: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Maximum queued (not yet flushed) usage entries per thread. Upstream
+/// flushes each completed turn immediately, so depth is normally 0-1; the
+/// bound only guards against pathological no-flush accumulation. On
+/// overflow the oldest entry is dropped (totals lose that call's usage,
+/// never a message).
+pub const MAX_PENDING_USAGE_PER_THREAD: usize = 64;
+
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    pub path: std::path::PathBuf,
+    /// Provider usage captured at `StreamChunk::Final`, keyed by thread,
+    /// waiting for the assistant message insert that owns its `ord`.
+    /// Peeked by `append_messages`, consumed from the head only after the
+    /// message transaction commits (see `peek_pending_usage`).
+    pending_usage: Arc<Mutex<HashMap<String, VecDeque<NewMessageUsage>>>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobRecord {
+    pub thread_id: String,
+    pub tool_call_id: String,
+    pub provider_call_id: Option<String>,
+    pub name: String,
+    pub args_json: String,
+    pub status: String, // dispatched | running | done | failed
+    pub result_text: Option<String>,
+    pub error_text: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub delivered_at: Option<i64>,
+    pub worker_pid: Option<i64>,
+    pub executions: i64,
+    pub label: String,
+    pub seconds: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadScope {
+    pub thread_id: String,
+    pub parent_thread_id: Option<String>,
+    pub root_thread_id: Option<String>,
+    pub role: String,
+    pub depth: i64,
+    pub rounds: u64,
+    pub total_tokens: u64,
+    pub tool_calls: u64,
+    pub spawned_at: i64,
+    pub stopped_reason: Option<String>,
+}
+
+/// One scoped-memory fact (P1 slice 5). `id` is a per-root monotonic
+/// sequence used as the spawn cutoff for inherit-context children.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryRow {
+    pub id: i64,
+    pub root_thread_id: String,
+    pub scope_thread_id: String,
+    pub key: String,
+    pub value: String,
+    pub created_at: i64,
+}
+
+/// One discovered skill in the registry (P1 slice 6). Bodies are never
+/// stored; only name/path/description/body_hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillRecord {
+    pub name: String,
+    pub path: String,
+    pub description: String,
+    pub body_hash: String,
+}
+
+/// One P2 workflow run (app or service). `artifact_revision` is the
+/// SHA-256 manifest hash of the latest snapshot; approvals bind to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRunRecord {
+    pub run_id: String,
+    pub kind: String, // app | service
+    pub title: String,
+    pub created_by: String,
+    pub template_version: i64,
+    pub status: String, // running|awaiting_approval|deployed|previewed|failed|escalated
+    pub current_stage: String,
+    pub artifact_revision: Option<String>,
+    pub artifact_manifest_json: Option<String>,
+    pub artifact_source: Option<String>,
+    pub artifact_snapshot: Option<String>,
+    pub rework_attempts: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowStageRecord {
+    pub run_id: String,
+    pub stage_key: String,
+    pub ordinal: i64,
+    pub template_version: i64,
+    pub status: String, // pending|running|done|failed|skipped
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowEvidenceRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub stage_key: String,
+    pub kind: String,   // test|review
+    pub status: String, // pass|fail
+    pub revision_hash: String,
+    pub actor: String,
+    pub command: String,
+    pub exit_code: Option<i64>,
+    pub log_path: Option<String>,
+    pub log_hash: Option<String>,
+    pub summary: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowApprovalRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub stage_key: String,
+    pub action: String, // staging_deploy|private_preview|send|publish|dns
+    pub revision_hash: String,
+    pub approver: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingDeploymentRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub environment: String, // staging only in P2
+    pub revision_hash: String,
+    pub staging_path: String,
+    pub verified_hash: Option<String>,
+    pub status: String, // deployed|failed
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalActionRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub action: String, // send|publish|dns
+    pub revision_hash: String,
+    pub approval_id: i64,
+    pub external_effect: i64, // always 0 in P2: recorded intent only
+    pub created_at: i64,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Db, SqliteStoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(err)?;
+        }
+        let mut conn = Connection::open(path).map_err(err)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(err)?;
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(err)?;
+        // T00 Q4: numbered migrations (src/migrate.rs) replace the
+        // former SCHEMA batch + ad-hoc ALTER/rebuild blocks. 0001 is
+        // the old SCHEMA verbatim; 0002/0003 are the old ad-hoc repairs.
+        crate::migrate::run(&mut conn).map_err(|e| err(e.to_string()))?;
+        Ok(Db {
+            conn: Arc::new(Mutex::new(conn)),
+            path: path.to_path_buf(),
+            pending_usage: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, SqliteStoreError> {
+        self.conn.lock().map_err(|_| err("mutex poisoned"))
+    }
+
+    // ---- job ledger (Ember-owned) ----
+}
