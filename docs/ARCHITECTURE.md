@@ -1,23 +1,24 @@
 # Ember architecture
 
-Module map after the T00 hardening pass (Q5 large-file splits are
-still pending — see [QUALITY.md](QUALITY.md); file sizes there).
+Module map after the T00 hardening pass (Q5 splits done for
+`store/`, `workflow/manifest`, and the trailing test modules;
+remaining large files are listed in [QUALITY.md](QUALITY.md)).
 One diagram, one turn's data flow, and where state lives.
 
 ## Module map (`src/`)
 
 | Module | Responsibility |
 |---|---|
-| `main.rs` | CLI entry: parse args, dispatch modes (`--once`, REPL, TUI host, `--doctor`, `--models`, `workflow`, `update`, `__job-worker`), owns the process runtime. Binary crate, target <150 lines after Q5. |
+| `main.rs` | CLI entry: parse args, dispatch modes (`--once`, REPL, TUI host, `--doctor`, `--models`, `workflow`, `update`, `__job-worker`), owns the process runtime. (Q5 split into `cli/` modules still pending.) |
 | `lib.rs` | Library root + T00 Q2 lint baseline (no `unwrap`/`expect`/`panic` outside tests). |
 | `agent.rs` | Infinity wiring: `Session` (system slot, thread attach-or-launch/resume), per-thread config source (root vs read-only worker toolsets + prompts), turn driving, budget supervisor, child stop path. |
-| `store.rs` | SQLite persistence: conversations/messages (Infinity stores), job ledger, thread scopes, scoped memory, skills registry/activations, workflow tables, usage aggregates. Schema itself is owned by `migrate.rs`. |
+| `store/` | SQLite persistence, split by area (T00 Q5): `mod` (types + `Db::open`), `errors`, `jobs` (job ledger), `scopes`/`threads` (scope accounting + thread lifecycle), `usage`, `memory`, `skills`, `workflow` (workflow tables), `messages` (Infinity conversation/state stores), `tests`. Schema itself is owned by `migrate.rs`. |
 | `migrate.rs` + `migrations/*.sql` | Numbered migrations (0001 initial schema verbatim, 0002 memory append-only rebuild, 0003 legacy columns), `schema_migrations` ledger with checksums, transactional apply, refuse-on-mismatch/future. |
 | `config.rs` | Env/file configuration, credential resolution (key never logged), data-dir/db-path resolution, budgets. |
 | `provider/` | `ModelProvider` implementations: OpenRouter streaming (`openrouter.rs`) and the offline `ScriptedProvider` (`--fake`, test driver). |
 | `tools/` | Model tools: `local` (workspace-confined read/list/search/write/edit/shell + worker gate), `job` (delayed-job ledger + detached worker), `subagent` (`stop_child` via control channel), `memory`, `skill`, `workflow` shells. |
 | `approver.rs` | Bound approvals: decision binds (tool, args, thread, call id) hash; prompt on `/dev/tty`, audit log, fail-closed without terminal. TUI variant in `tui/approver.rs` (same audit format). |
-| `workflow.rs` | P2 workflow engine: artifact manifest/revision SHA-256 (via `sha2`), test/review evidence gates, approval bound to exact revision, staging-only promotion. |
+| `workflow/` | P2 workflow engine: `mod` (runs, evidence gates, approval bound to exact revision, staging-only promotion) + `manifest` (artifact manifest/revision SHA-256 via `sha2`). |
 | `ingress.rs` + `bin/ember-ingress.rs` | P3 authenticated ingress on axum: pure `handle()` (auth → tenant → idempotent ledger), `CallbackStore`. Hand parser `read_request` retained only for the frozen security service. |
 | `update.rs` | Self-update: GitHub release selection, SHA-256 verification, tar.gz extraction, atomic install + `--version` smoke check. |
 | `backup.rs` | SQLite online backup/restore helpers used by `ember-ingress`. |

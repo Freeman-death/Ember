@@ -265,7 +265,7 @@ model, provider-reported cost when present) keyed to the assistant message
 it produced. Token fields are exactly what the provider reports in its
 `usage` object — unreported fields stay NULL, historical messages recorded
 before this feature have no rows and are never backfilled or estimated.
-Aggregates (per-thread / global / per-model / per-day) live in `src/store.rs`;
+Aggregates (per-thread / global / per-model / per-day) live in `src/store/usage.rs`;
 `scripts/hostwatch_push.py` surfaces them to Hostwatch. See
 [docs/USAGE.md](docs/USAGE.md).
 
