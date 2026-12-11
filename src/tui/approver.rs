@@ -91,7 +91,10 @@ impl ApprovalSlot {
         self.ready.notify_all();
     }
 
-    fn ask(&self, request: ApprovalRequest) -> Decision {
+    /// Bridged ask (slice 6 client mode): publish a request built by
+    /// another transport and block for the UI's decision. Returns
+    /// `Deny` when closed (fail-closed).
+    pub fn ask(&self, request: ApprovalRequest) -> Decision {
         let mut g = self.lock();
         if g.closed {
             return Decision::Deny;

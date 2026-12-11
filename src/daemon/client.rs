@@ -108,20 +108,26 @@ impl ControlClient {
 
     /// Read one response frame line (with its trailing newline).
     pub async fn read_frame(&mut self) -> Result<ResponseEnvelope, ClientError> {
-        let mut line = String::new();
-        let n = self
-            .reader
-            .read_line(&mut line)
-            .await
-            .map_err(|_| ClientError::Transport)?;
-        if n == 0 {
-            return Err(ClientError::Transport);
-        }
-        if line.len() > MAX_REQUEST_BYTES {
-            return Err(ClientError::Protocol);
-        }
-        serde_json::from_str(line.trim_end()).map_err(|_| ClientError::Protocol)
+        read_frame_from(&mut self.reader).await
     }
+}
+
+/// Read one response frame from a buffered reader half.
+pub async fn read_frame_from(
+    reader: &mut BufReader<OwnedReadHalf>,
+) -> Result<ResponseEnvelope, ClientError> {
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .await
+        .map_err(|_| ClientError::Transport)?;
+    if n == 0 {
+        return Err(ClientError::Transport);
+    }
+    if line.len() > MAX_REQUEST_BYTES {
+        return Err(ClientError::Protocol);
+    }
+    serde_json::from_str(line.trim_end()).map_err(|_| ClientError::Protocol)
 }
 
 /// Send one command and read frames until a terminal one (reply, error,
@@ -161,6 +167,298 @@ pub fn reply_value(frames: &[ResponseEnvelope]) -> Result<serde_json::Value, Cli
             code: *code,
             message: message.clone(),
         }),
+        _ => Err(ClientError::Protocol),
+    }
+}
+
+// ------------------------------------------------------ TUI session client
+
+use crate::daemon::protocol::{ApprovalRequestView, EffectWire, SessionSnapshot};
+use crate::tui::{Effect, UiEvent};
+use tokio::sync::{mpsc, oneshot};
+
+/// One pushed frame from the daemon session actor.
+#[derive(Clone, Debug)]
+pub enum SessionEvent {
+    Ui(UiEvent),
+    Approval(ApprovalRequestView),
+    Snapshot(SessionSnapshot),
+}
+
+/// A connected, attached TUI session client (slice 6). Outbound
+/// commands go through [`SessionClient::prompt`] etc.; inbound
+/// `UiEvent`s arrive on [`SessionClient::events`] in daemon order.
+pub struct SessionClient {
+    tx: mpsc::UnboundedSender<RequestEnvelope>,
+    pub events: mpsc::UnboundedReceiver<SessionEvent>,
+    client_id: String,
+}
+
+impl fmt::Debug for SessionClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionClient")
+    }
+}
+
+fn new_frame_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+impl SessionClient {
+    /// Connect and claim driver ownership for `client_id`. Returns
+    /// the attach snapshot; a busy session is
+    /// [`ClientError::Daemon`] with [`ErrorCode::SessionBusy`].
+    pub async fn connect_attach(
+        path: &Path,
+        client_id: &str,
+    ) -> Result<(SessionClient, SessionSnapshot), ClientError> {
+        let conn = ControlClient::connect(path).await?;
+        let ControlClient { reader, writer } = conn;
+        let attach_id = new_frame_id();
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel::<RequestEnvelope>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<SessionEvent>();
+        let (hs_tx, hs_rx) = oneshot::channel::<Result<SessionSnapshot, ClientError>>();
+        tokio::spawn(async move {
+            let mut writer = writer;
+            while let Some(env) = req_rx.recv().await {
+                let Ok(line) = protocol::to_line(&env) else {
+                    break;
+                };
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = writer.flush().await;
+            }
+        });
+        let hs_tx = Some(hs_tx);
+        tokio::spawn(async move {
+            // The reader correlates the handshake by kind: the first
+            // Reply/Error after connect is the attach answer (nothing
+            // else is sent before attaching).
+            session_reader_loop(reader, hs_tx, ev_tx).await;
+        });
+        let env = RequestEnvelope::new(
+            attach_id.clone(),
+            Request::SessionAttach {
+                client_id: client_id.to_string(),
+            },
+        );
+        req_tx.send(env).map_err(|_| ClientError::Transport)?;
+        let snapshot = hs_rx.await.map_err(|_| ClientError::Transport)??;
+        Ok((
+            SessionClient {
+                tx: req_tx,
+                events: ev_rx,
+                client_id: client_id.to_string(),
+            },
+            snapshot,
+        ))
+    }
+
+    fn send_cmd(&self, cmd: Request) -> Result<(), ClientError> {
+        self.tx
+            .send(RequestEnvelope::new(new_frame_id(), cmd))
+            .map_err(|_| ClientError::Transport)
+    }
+
+    pub fn prompt(&self, prompt: &str) -> Result<(), ClientError> {
+        self.send_cmd(Request::SessionPrompt {
+            client_id: self.client_id.clone(),
+            prompt: prompt.to_string(),
+        })
+    }
+
+    pub fn interrupt(&self) -> Result<(), ClientError> {
+        self.send_cmd(Request::SessionInterrupt {
+            client_id: self.client_id.clone(),
+        })
+    }
+
+    pub fn effect(&self, effect: &Effect) -> Result<(), ClientError> {
+        self.send_cmd(Request::SessionEffect {
+            client_id: self.client_id.clone(),
+            effect: EffectWire::from(effect),
+        })
+    }
+
+    /// Answer an approval with its request identity + bound hash.
+    pub fn decide(&self, request: &ApprovalRequestView, allow: bool) -> Result<(), ClientError> {
+        self.send_cmd(Request::ApprovalDecide {
+            client_id: self.client_id.clone(),
+            request_id: request.request_id.clone(),
+            bound_hash: request.bound_hash.clone(),
+            allow,
+        })
+    }
+
+    pub fn detach(&self) -> Result<(), ClientError> {
+        self.send_cmd(Request::SessionDetach {
+            client_id: self.client_id.clone(),
+        })
+    }
+
+    /// Cloneable outbound handle (for the approval bridge thread).
+    pub fn handle(&self) -> SessionClientHandle {
+        SessionClientHandle {
+            tx: self.tx.clone(),
+            client_id: self.client_id.clone(),
+        }
+    }
+}
+
+/// Cloneable outbound half of a [`SessionClient`].
+#[derive(Clone)]
+pub struct SessionClientHandle {
+    tx: mpsc::UnboundedSender<RequestEnvelope>,
+    client_id: String,
+}
+
+impl SessionClientHandle {
+    fn send_cmd(&self, cmd: Request) -> Result<(), ClientError> {
+        self.tx
+            .send(RequestEnvelope::new(new_frame_id(), cmd))
+            .map_err(|_| ClientError::Transport)
+    }
+
+    pub fn prompt(&self, prompt: &str) -> Result<(), ClientError> {
+        self.send_cmd(Request::SessionPrompt {
+            client_id: self.client_id.clone(),
+            prompt: prompt.to_string(),
+        })
+    }
+
+    pub fn interrupt(&self) -> Result<(), ClientError> {
+        self.send_cmd(Request::SessionInterrupt {
+            client_id: self.client_id.clone(),
+        })
+    }
+
+    pub fn effect(&self, effect: &Effect) -> Result<(), ClientError> {
+        self.send_cmd(Request::SessionEffect {
+            client_id: self.client_id.clone(),
+            effect: EffectWire::from(effect),
+        })
+    }
+
+    pub fn detach(&self) -> Result<(), ClientError> {
+        self.send_cmd(Request::SessionDetach {
+            client_id: self.client_id.clone(),
+        })
+    }
+
+    pub fn decide(&self, request: &ApprovalRequestView, allow: bool) -> Result<(), ClientError> {
+        self.tx
+            .send(RequestEnvelope::new(
+                new_frame_id(),
+                Request::ApprovalDecide {
+                    client_id: self.client_id.clone(),
+                    request_id: request.request_id.clone(),
+                    bound_hash: request.bound_hash.clone(),
+                    allow,
+                },
+            ))
+            .map_err(|_| ClientError::Transport)
+    }
+}
+
+async fn session_reader_loop(
+    mut reader: BufReader<OwnedReadHalf>,
+    mut handshake: Option<oneshot::Sender<Result<SessionSnapshot, ClientError>>>,
+    events: mpsc::UnboundedSender<SessionEvent>,
+) {
+    loop {
+        let frame = match read_frame_from(&mut reader).await {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(hs) = handshake.take() {
+                    let _ = hs.send(Err(e));
+                }
+                return;
+            }
+        };
+        if frame.v != protocol::PROTOCOL_VERSION {
+            if let Some(hs) = handshake.take() {
+                let _ = hs.send(Err(ClientError::Incompatible {
+                    daemon: frame.v,
+                    ours: protocol::PROTOCOL_VERSION,
+                }));
+                return;
+            }
+            return;
+        }
+        match frame.body {
+            Response::Reply { result } => {
+                if let Some(hs) = handshake.take() {
+                    let parsed = serde_json::from_value::<SessionSnapshot>(result)
+                        .map_err(|_| ClientError::Protocol);
+                    let _ = hs.send(parsed);
+                }
+                // Later replies are command acks: not session events.
+            }
+            Response::Error { code, message } => {
+                if let Some(hs) = handshake.take() {
+                    let _ = hs.send(Err(ClientError::Daemon { code, message }));
+                    return;
+                }
+            }
+            Response::Ui { event } => {
+                if events.send(SessionEvent::Ui(event.to_event())).is_err() {
+                    return;
+                }
+            }
+            Response::ApprovalRequest { request } => {
+                if events.send(SessionEvent::Approval(request)).is_err() {
+                    return;
+                }
+            }
+            Response::Snapshot { snapshot } => {
+                if events.send(SessionEvent::Snapshot(snapshot)).is_err() {
+                    return;
+                }
+            }
+            Response::Stream { .. } | Response::End => {}
+        }
+    }
+}
+
+/// Probe = connect + `session.init` handshake (slice 6 attach
+/// policy). `Ok(())` means a compatible session-capable daemon
+/// answered. Missing/stale sockets are [`ClientError::NotRunning`]
+/// (caller may fall back in-process); a live peer that answers with
+/// the wrong version or refuses the session handshake is
+/// incompatible and must not be fallen back from silently.
+pub async fn probe_session(path: &Path) -> Result<serde_json::Value, ClientError> {
+    let mut client = ControlClient::connect(path).await?;
+    let env = RequestEnvelope::new(
+        new_frame_id(),
+        Request::SessionInit {
+            client_id: format!("probe-{}", new_frame_id()),
+        },
+    );
+    client.send(&env).await?;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), client.read_frame())
+        .await
+        .map_err(|_| ClientError::Transport)??;
+    if frame.v != protocol::PROTOCOL_VERSION {
+        return Err(ClientError::Incompatible {
+            daemon: frame.v,
+            ours: protocol::PROTOCOL_VERSION,
+        });
+    }
+    match frame.body {
+        Response::Reply { result } => Ok(result),
+        Response::Error { code, message } => {
+            if code == ErrorCode::VersionMismatch {
+                Err(ClientError::Incompatible {
+                    daemon: protocol::PROTOCOL_VERSION,
+                    ours: protocol::PROTOCOL_VERSION,
+                })
+            } else {
+                // A live daemon that cannot do the session handshake
+                // is incompatible for client mode (no split-brain).
+                Err(ClientError::Daemon { code, message })
+            }
+        }
         _ => Err(ClientError::Protocol),
     }
 }

@@ -34,6 +34,9 @@ pub mod lock;
 pub mod logging;
 pub mod protocol;
 pub mod runtime;
+pub mod session;
+pub mod session_conn;
+pub mod snapshot;
 
 use crate::approver::Approver;
 use crate::config::AppConfig;
@@ -233,6 +236,20 @@ impl Daemon {
         approver: Arc<dyn Approver>,
         runner: Option<Arc<dyn TurnRunner>>,
     ) -> Result<Daemon, DaemonError> {
+        Daemon::open_with_runner_and_hub(config, app, registry, approver, runner, None)
+    }
+
+    /// As [`Daemon::open_with_runner`], but the caller supplies the
+    /// [`session::SessionHub`] its approver (a
+    /// [`session::DaemonApprover`]) and the control socket share.
+    pub fn open_with_runner_and_hub(
+        config: DaemonConfig,
+        app: AppConfig,
+        registry: HandlerRegistry,
+        approver: Arc<dyn Approver>,
+        runner: Option<Arc<dyn TurnRunner>>,
+        hub: Option<Arc<session::SessionHub>>,
+    ) -> Result<Daemon, DaemonError> {
         // Flock *before* the database is opened and before the control
         // socket's stale-cleanup runs (T01 D1): a second instance fails
         // here and never touches a live daemon's socket or DB.
@@ -251,13 +268,21 @@ impl Daemon {
                 ("started_at", FieldValue::Number(started_at)),
             ],
         );
-        let engine = runtime::spawn_engine(app, approver)?;
-        let runner = runner.unwrap_or_else(|| Arc::new(EngineTurnRunner::new(engine.control())));
-        let state = ControlState::new(
+        let hub = hub.unwrap_or_else(|| Arc::new(session::SessionHub::new()));
+        let engine = runtime::spawn_engine_with_hub(app, approver, hub.clone())?;
+        let runner = runner.unwrap_or_else(|| {
+            Arc::new(EngineTurnRunner::new_with_flag(
+                engine.control(),
+                hub.turn_active_flag(),
+            ))
+        });
+        let state = ControlState::new_with_session(
             db.clone(),
             runner,
             config.control.socket_path.clone(),
             env!("CARGO_PKG_VERSION"),
+            engine.control(),
+            hub,
         );
         let control = ControlServer::bind(&config.control, state)?;
         let socket = control.socket_path().display().to_string();

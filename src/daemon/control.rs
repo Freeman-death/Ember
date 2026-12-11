@@ -35,13 +35,14 @@ use crate::daemon::protocol::{
     self, ErrorCode, EventView, Request, RequestEnvelope, ResponseEnvelope, RunsListResult,
     StatusResult, MAX_CONNECTIONS, MAX_REQUEST_BYTES, PROTOCOL_VERSION,
 };
+use crate::daemon::session_conn::is_session_request;
 use crate::store::{now_unix, Db};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::UnixStream;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Mutex, Semaphore};
 
 pub use async_trait::async_trait;
 
@@ -129,6 +130,8 @@ pub struct ControlState {
     socket_path: PathBuf,
     daemon_version: String,
     shutdown: watch::Sender<bool>,
+    session_engine: Option<crate::daemon::runtime::EngineControl>,
+    session_hub: Option<Arc<crate::daemon::session::SessionHub>>,
 }
 
 impl ControlState {
@@ -138,6 +141,18 @@ impl ControlState {
         socket_path: PathBuf,
         daemon_version: impl Into<String>,
     ) -> Arc<ControlState> {
+        ControlState::new_with_session(db, runner, socket_path, daemon_version, None, None)
+    }
+
+    /// As [`ControlState::new`], plus the slice-6 session engine/hub.
+    pub fn new_with_session(
+        db: Db,
+        runner: Arc<dyn TurnRunner>,
+        socket_path: PathBuf,
+        daemon_version: impl Into<String>,
+        session_engine: impl Into<Option<crate::daemon::runtime::EngineControl>>,
+        session_hub: impl Into<Option<Arc<crate::daemon::session::SessionHub>>>,
+    ) -> Arc<ControlState> {
         let (shutdown, _rx) = watch::channel(false);
         Arc::new(ControlState {
             db,
@@ -145,7 +160,17 @@ impl ControlState {
             socket_path,
             daemon_version: daemon_version.into(),
             shutdown,
+            session_engine: session_engine.into(),
+            session_hub: session_hub.into(),
         })
+    }
+
+    pub fn session_engine(&self) -> Option<&crate::daemon::runtime::EngineControl> {
+        self.session_engine.as_ref()
+    }
+
+    pub fn session_hub(&self) -> Option<&Arc<crate::daemon::session::SessionHub>> {
+        self.session_hub.as_ref()
     }
 
     /// Path of the control socket (for operator output/tests).
@@ -301,7 +326,9 @@ fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
 async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
     let (read_half, write_half) = stream.into_split();
     let mut reader = tokio::io::BufReader::new(read_half);
-    let mut writer = BufWriter::new(write_half);
+    let writer: crate::daemon::session::ConnWriter =
+        Arc::new(Mutex::new(BufWriter::new(write_half)));
+    let mut attached: Option<crate::daemon::session::Attached> = None;
     loop {
         let line = match read_line_bounded(&mut reader).await {
             Ok(LineRead::Eof) => break,
@@ -312,7 +339,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
                     ErrorCode::PayloadTooLarge,
                     "request line exceeds the maximum size",
                 );
-                let _ = write_frame(&mut writer, &frame).await;
+                let _ = write_frame(&writer, &frame).await;
                 // The stream is out of sync; close rather than guess.
                 break;
             }
@@ -326,7 +353,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
             Err(_) => {
                 let frame =
                     ResponseEnvelope::error("", ErrorCode::BadRequest, "request is not UTF-8");
-                if write_frame(&mut writer, &frame).await.is_err() {
+                if write_frame(&writer, &frame).await.is_err() {
                     break;
                 }
                 continue;
@@ -334,10 +361,43 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
         };
         match protocol::parse_request(text.trim_end()) {
             Ok(env) => {
-                if dispatch(&env, &mut reader, &mut writer, &state)
-                    .await
-                    .is_err()
-                {
+                if is_session_request(&env.cmd) {
+                    match (state.session_engine(), state.session_hub()) {
+                        (Some(engine), Some(hub)) => {
+                            let engine = engine.clone();
+                            let hub = Arc::clone(hub);
+                            match crate::daemon::session::dispatch_session(
+                                &env,
+                                &engine,
+                                &hub,
+                                writer.clone(),
+                            )
+                            .await
+                            {
+                                Ok(Some(new_attached)) => {
+                                    if let Some(old) = attached.take() {
+                                        crate::daemon::session::detach_on_disconnect(
+                                            &engine, &hub, &old,
+                                        );
+                                    }
+                                    attached = Some(new_attached);
+                                }
+                                Ok(None) => {}
+                                Err(_) => break,
+                            }
+                        }
+                        _ => {
+                            let frame = ResponseEnvelope::error(
+                                &env.id,
+                                ErrorCode::Internal,
+                                "session engine is not available",
+                            );
+                            if write_frame(&writer, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                } else if dispatch(&env, &mut reader, &writer, &state).await.is_err() {
                     break;
                 }
             }
@@ -350,7 +410,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
                         "protocol version {got} is not supported (expected {PROTOCOL_VERSION})"
                     ),
                 );
-                if write_frame(&mut writer, &frame).await.is_err() {
+                if write_frame(&writer, &frame).await.is_err() {
                     break;
                 }
             }
@@ -360,7 +420,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
                     ErrorCode::PayloadTooLarge,
                     "request line exceeds the maximum size",
                 );
-                if write_frame(&mut writer, &frame).await.is_err() {
+                if write_frame(&writer, &frame).await.is_err() {
                     break;
                 }
             }
@@ -370,10 +430,15 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
                     ErrorCode::BadRequest,
                     "malformed request line",
                 );
-                if write_frame(&mut writer, &frame).await.is_err() {
+                if write_frame(&writer, &frame).await.is_err() {
                     break;
                 }
             }
+        }
+    }
+    if let Some(att) = attached.take() {
+        if let (Some(engine), Some(hub)) = (state.session_engine(), state.session_hub()) {
+            crate::daemon::session::detach_on_disconnect(engine, hub, &att);
         }
     }
 }
@@ -390,7 +455,7 @@ fn best_effort_id(text: &str) -> String {
 async fn dispatch<R, W>(
     env: &RequestEnvelope,
     reader: &mut R,
-    writer: &mut W,
+    writer: &Arc<Mutex<W>>,
     state: &Arc<ControlState>,
 ) -> io::Result<()>
 where
@@ -435,6 +500,26 @@ where
             state.shutdown();
             let result = serde_json::json!({ "stopping": true });
             write_frame(writer, &ResponseEnvelope::reply(&env.id, result)).await
+        }
+        // Session commands are intercepted in `handle_connection`
+        // (they need the concrete connection writer for streaming);
+        // reaching this generic dispatch means no session engine.
+        Request::SessionInit { .. }
+        | Request::SessionAttach { .. }
+        | Request::SessionDetach { .. }
+        | Request::SessionPrompt { .. }
+        | Request::SessionInterrupt { .. }
+        | Request::SessionEffect { .. }
+        | Request::ApprovalDecide { .. } => {
+            write_frame(
+                writer,
+                &ResponseEnvelope::error(
+                    &env.id,
+                    ErrorCode::Internal,
+                    "session engine is not available",
+                ),
+            )
+            .await
         }
     }
 }
@@ -508,7 +593,7 @@ fn read_events(state: &Arc<ControlState>, run_id: Option<&str>) -> io::Result<se
 
 async fn stream_events<R, W>(
     reader: &mut R,
-    writer: &mut W,
+    writer: &Arc<Mutex<W>>,
     state: &Arc<ControlState>,
     id: &str,
     run_id: Option<&str>,
@@ -558,12 +643,13 @@ where
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+    writer: &Arc<Mutex<W>>,
     frame: &ResponseEnvelope,
 ) -> io::Result<()> {
     let line = protocol::to_line(frame).map_err(|_| io::Error::other("encode response"))?;
-    writer.write_all(line.as_bytes()).await?;
-    writer.flush().await
+    let mut g = writer.lock().await;
+    g.write_all(line.as_bytes()).await?;
+    g.flush().await
 }
 
 fn internal<E: std::fmt::Display>(_e: E) -> io::Error {
