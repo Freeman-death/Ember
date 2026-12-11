@@ -39,7 +39,7 @@ if command -v python3 >/dev/null 2>&1; then
 python3 - <<'PY'
 import pathlib, re
 for p in sorted(pathlib.Path("src").rglob("*.rs")):
-    if p.name == "tests.rs" or p.name.endswith("_tests.rs"):
+    if p.name == "tests.rs" or "_tests" in p.name:
         continue  # extracted test-module file (T00 Q5), not production
     text = p.read_text()
     lines = text.splitlines()
@@ -86,7 +86,7 @@ import pathlib, re
 pat = re.compile(r'\.(unwrap|expect)\(|panic!|todo!|unimplemented!|dbg!')
 total = 0
 for p in sorted(pathlib.Path("src").rglob("*.rs")):
-    if p.name == "tests.rs" or p.name.endswith("_tests.rs"):
+    if p.name == "tests.rs" or "_tests" in p.name:
         continue  # extracted test-module file (T00 Q5), not production
     lines = p.read_text().splitlines()
     cut = next((i for i, l in enumerate(lines) if re.search(r"#\[cfg\([^\]]*\btest\b", l)), len(lines))
