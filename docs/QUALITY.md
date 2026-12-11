@@ -10,7 +10,7 @@ measured, not estimated: coverage / cargo-deny / cargo-audit say
 
 | Dimension | Measured result |
 |---|---|
-| Tests | 259 tests listed (default features) / 342 (`--features security`, same for `--all-features`) on this darwin host — the Linux-only D2 fd test adds one more on Linux. `EMBER_CI_MODE=native ./scripts/ci.sh --full` PASS: fmt + clippy `-D warnings` + default tests + `cargo deny check` + `cargo audit` + `--features security` tests + TUI screenshots (re-run at D5 on the final head) |
+| Tests | 259 tests listed (default features) / 342 (`--features security`, same for `--all-features`) on this darwin host; 260 passed on Linux in GitHub Actions Linux CI run 48774483563 (PASS 2026-12-11, incl. the Linux-only D2 fd test). `EMBER_CI_MODE=native ./scripts/ci.sh --full` PASS: fmt + clippy `-D warnings` + default tests + `cargo deny check` + `cargo audit` + `--features security` tests + TUI screenshots (re-run at D5 on the final head) |
 | Security | `cargo deny` PASS, `cargo audit` PASS (exit 0, 5 allowed warnings — see Summary below); 0 `unwrap`/`expect`/`panic!` outside tests; `unsafe` only in `src/sys/process.rs` (each block `// SAFETY:` + tested) plus one string literal; child env is allowlist-only and fail-closed (README "Child-process environment") |
 | Error handling | Typed per-module errors throughout; `SessionError` typed enum replaces `Box<dyn Error>` in the agent session/children APIs. `Box<dyn Error>` remains only at upstream-trait-forced boundaries (6 `Tool::execute` impls, `ModelProvider` impls, `ThreadConfigSource::resolve`), converted once at those boundaries |
 | Maintainability | Files >800 lines (raw `wc -l`): only frozen `security.rs` (1694) + `security_service.rs` (1283) and test-only `tools/local_tests.rs` (809). Functions >80 lines (brace scan re-measured 2026-12-11): exactly 4, all frozen-feature (below). `clippy::needless_pass_by_value` denied with 0 allowed exceptions |
@@ -63,9 +63,15 @@ only `EMBER_ALLOW_SKIP_TUI=1` skips, printing a warning banner.
 - **Non-unix shell cwd fallback** — without unix fd-based
   `fchdir`, the shell tool falls back to the resolved display
   path (`current_dir`); documented residual, unchanged by T00d.
-- **Linux-only fd test** — `detach_at_dir_dup_fd_not_inherited_by_child`
-  is `#[cfg(target_os = "linux")]` and did not run on the darwin
-  host used for this closeout; it must run in a Linux gate.
+- **Linux CI gate** — `detach_at_dir_dup_fd_not_inherited_by_child`
+  is `#[cfg(target_os = "linux")]`, so it cannot run on the darwin
+  closeout host. Closed by T00d follow-up: `.github/workflows/linux-ci.yml`
+  (ubuntu-latest, fmt + full test suite + the named fd test, on push/PR
+  to `main`/`development`) — run 48774483563 PASS 2026-12-11
+  (260 passed / 0 failed on Linux; fd test `ok` in both the suite and
+  its named step). The first Linux run exposed a compile error
+  (E0716, temporary borrowed in the cfg-linux test — never compiled on
+  macOS), fixed in `031da89` without weakening the assertion.
 
 ### Deferred items (one line each, mapped to their T-card)
 
