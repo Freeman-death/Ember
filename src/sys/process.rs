@@ -119,6 +119,108 @@ pub fn kill_group(_pgid: i32, _signal: GroupSignal) -> bool {
 #[cfg(not(unix))]
 pub fn detach(_cmd: &mut Command) {}
 
+/// Terminate the whole process group whose leader pid is published in
+/// `pid_shared`: SIGTERM, poll ~2s for the group to disappear, then
+/// SIGKILL if anything remains. The pid may not have been published yet
+/// (spawn race) — poll briefly for it; a poisoned lock is recovered
+/// rather than panicking. Moved verbatim from `tools/local.rs` (T00b A4)
+/// so the shell tool and workflow test runner share one implementation.
+#[cfg(unix)]
+pub fn terminate_process_group(pid_shared: &std::sync::Arc<std::sync::Mutex<Option<i32>>>) {
+    let read_pid = |pid_shared: &std::sync::Arc<std::sync::Mutex<Option<i32>>>| -> Option<i32> {
+        match pid_shared.lock() {
+            Ok(slot) => *slot,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut pid = read_pid(pid_shared);
+    while pid.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        pid = read_pid(pid_shared);
+    }
+    let Some(pid) = pid else {
+        return;
+    };
+    if pid <= 1 {
+        return;
+    }
+    if !process_group_alive(pid) {
+        // Already exited (e.g. it finished just as the timeout fired).
+        return;
+    }
+    let _ = kill_group(pid, GroupSignal::Term);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if !process_group_alive(pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if process_group_alive(pid) {
+        let _ = kill_group(pid, GroupSignal::Kill);
+    }
+}
+
+/// Run `cmd` in its own process group with a wall-clock deadline,
+/// capturing stdout/stderr. Returns `Ok(None)` when the deadline fired:
+/// the group is then terminated (TERM, poll, KILL) and the child
+/// reaped; `Ok(Some(output))` otherwise. Stdin is `/dev/null` so a
+/// command waiting on input cannot hang the capture (T00b A4).
+pub fn output_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    detach(&mut cmd);
+    let (tx, rx) = mpsc::channel();
+    let pid_shared = Arc::new(Mutex::new(None::<i32>));
+    let pid_for_thread = Arc::clone(&pid_shared);
+    let handle = std::thread::spawn(move || {
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        };
+        match pid_for_thread.lock() {
+            Ok(mut slot) => *slot = Some(child.id() as i32),
+            Err(poisoned) => *poisoned.into_inner() = Some(child.id() as i32),
+        }
+        let out = child.wait_with_output();
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => {
+            let _ = handle.join();
+            result.map(Some)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            #[cfg(unix)]
+            terminate_process_group(&pid_shared);
+            // Reap with a bounded wait; if the kill could not be
+            // delivered, drop the worker rather than block past the
+            // deadline (same contract as the shell tool).
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            let _ = handle.join();
+            Ok(None)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            Err(std::io::Error::other(
+                "command worker exited without reporting a result",
+            ))
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
