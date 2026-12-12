@@ -26,6 +26,7 @@ pub mod skills;
 pub mod threads;
 pub mod usage;
 pub mod workflow;
+pub mod workflow_defs;
 
 #[cfg(test)]
 mod tests;
@@ -186,6 +187,52 @@ pub struct SkillRecord {
     pub body_hash: String,
 }
 
+/// Schema records for T02. JSON fields retain their stored representation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowDefRecord {
+    pub def_id: String,
+    pub name: String,
+    pub description: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowDefVersionRecord {
+    pub def_id: String,
+    pub version: i64,
+    pub status: String,
+    pub input_schema_json: Option<String>,
+    pub settings_json: String,
+    pub created_at: i64,
+    pub published_at: Option<i64>,
+    pub checksum: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowNodeRecord {
+    pub def_id: String,
+    pub version: i64,
+    pub node_key: String,
+    pub kind: String,
+    pub label: String,
+    pub config_json: String,
+    pub break_before: bool,
+    pub pos_x: Option<f64>,
+    pub pos_y: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowEdgeRecord {
+    pub def_id: String,
+    pub version: i64,
+    pub edge_id: String,
+    pub from_node: String,
+    pub from_port: String,
+    pub to_node: String,
+    pub max_traversals: Option<i64>,
+    pub on_exhausted: Option<String>,
+}
+
 /// One P2 workflow run (app or service). `artifact_revision` is the
 /// SHA-256 manifest hash of the latest snapshot; approvals bind to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,6 +327,7 @@ impl Db {
         })?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
         // T00 Q4: numbered migrations (src/migrate.rs) replace the
         // former SCHEMA batch + ad-hoc ALTER/rebuild blocks. 0001 is
         // the old SCHEMA verbatim; 0002/0003 are the old ad-hoc repairs.

@@ -64,3 +64,35 @@ in version order, each in its own transaction together with its
   slipped-through migration falls back to plain execution — so its
   job is catching new migrations during development, not bricking
   shipped upgrades.
+
+## Upgrading a T02 preview database (PR #39, issue #41)
+
+Only the PR branch had two versions of 0005. Databases through 0004
+and fresh installs use the stricter 0005 from `aa7a84a`. For an existing
+0005 record, Ember verifies the checksum against that file or the exact
+earlier SQL from `c4995be` in `history/c4995be.sql`. The historical file
+is used only for verification. Other checksums still stop startup.
+
+Before upgrading a preview database, stop Ember and use SQLite's
+`.backup` to create a separate backup. Keep it for rollback because the
+preview binaries cannot open version 6. Open a working copy with the new
+build. Migration 0006 copies all edges with their original keys, ports,
+limits and exhaustion targets, then replaces the table and its indexes
+in the same transaction. A constraint failure rolls back the whole step.
+
+If the upgrade stops, inspect the working copy with SQLite.
+
+```sql
+SELECT def_id, version, edge_id, typeof(max_traversals) AS storage_type
+FROM workflow_edges
+WHERE max_traversals IS NOT NULL
+  AND (typeof(max_traversals) <> 'integer' OR max_traversals <= 0);
+PRAGMA foreign_key_check(workflow_edges);
+```
+
+Recover the intended positive integer limit or missing node from the
+original graph. Use NULL only for an intentionally unlimited edge.
+Retry on the repaired copy and check that `PRAGMA foreign_key_check`
+returns no rows before switching to it. For an unknown checksum, keep the
+backup and identify the originating build before attempting recovery.
+Never edit the migration ledger or drop edges to force an upgrade.

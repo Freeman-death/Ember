@@ -80,6 +80,33 @@ fn open_test_db() -> (tempfile::TempDir, Db) {
     (dir, db)
 }
 
+#[test]
+fn db_open_enforces_workflow_edge_destination_fk() {
+    let (_dir, db) = open_test_db();
+    let conn = db.lock().expect("store connection");
+    conn.execute_batch(
+        "INSERT INTO workflow_defs (def_id, name, created_at) VALUES ('pilot', 'Pilot', 10);
+         INSERT INTO workflow_def_versions (def_id, version, status, created_at)
+             VALUES ('pilot', 1, 'draft', 11);
+         INSERT INTO workflow_nodes (def_id, version, node_key, kind)
+             VALUES ('pilot', 1, 'start', 'start');",
+    )
+    .expect("valid source node and version");
+    let err = conn
+        .execute(
+            "INSERT INTO workflow_edges (def_id, version, edge_id, from_node, to_node)
+                 VALUES ('pilot', 1, 'go', 'start', 'missing')",
+            [],
+        )
+        .expect_err("missing destination");
+    assert_eq!(
+        err.sqlite_error()
+            .expect("SQLite constraint error")
+            .extended_code,
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    );
+}
+
 async fn spawn_child(
     conv: &SqliteConversationStore,
     parent: &str,
