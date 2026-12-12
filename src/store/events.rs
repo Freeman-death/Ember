@@ -127,6 +127,23 @@ pub enum EnqueueResult {
     Duplicate,
 }
 
+/// Event kind for an authenticated ingress callback (T01 slice 7).
+pub const WEBHOOK_CALLBACK_KIND: &str = "webhook.callback";
+/// Event kind for a Telegram webhook delivery (T01 slice 7).
+pub const WEBHOOK_TELEGRAM_KIND: &str = "webhook.telegram";
+
+/// Outcome of [`Db::enqueue_webhook_event`]: the slice-7
+/// tenant-aware enqueue. Same dedup key + same tenant is a
+/// `Duplicate`; same key under a different tenant is a `Conflict`
+/// (the legacy ledger's semantics, which plain `INSERT OR IGNORE`
+/// cannot distinguish).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebhookEnqueueResult {
+    Inserted(i64),
+    Duplicate,
+    Conflict,
+}
+
 /// Retry backoff in seconds: `min(2^attempts * 5s, 10min)` where
 /// `attempts` is the attempts count *after* the increment performed
 /// by [`Db::retry_event`] (so the first failure, attempts=1, waits
@@ -228,6 +245,89 @@ impl Db {
         } else {
             EnqueueResult::Duplicate
         })
+    }
+
+    /// Tenant-aware webhook enqueue (T01 slice 7): `ev.dedup_key` is
+    /// exactly the legacy ingress idempotency key and
+    /// `ev.payload_json` must carry the recording tenant as a
+    /// top-level `"tenant"` string. Under the store lock this checks
+    /// any existing row for the key first: same tenant (including
+    /// after a claim) is [`WebhookEnqueueResult::Duplicate`], a
+    /// different — or unparsable — tenant is
+    /// [`WebhookEnqueueResult::Conflict`], and no row inserts.
+    /// A payload with no tenant string is a caller contract
+    /// violation and errors instead of guessing.
+    pub fn enqueue_webhook_event(
+        &self,
+        ev: &NewEvent,
+    ) -> Result<WebhookEnqueueResult, SqliteStoreError> {
+        let tenant = payload_tenant(&ev.payload_json).ok_or(SqliteStoreError::Database {
+            operation: "webhook enqueue",
+            kind: "missing tenant",
+        })?;
+        let conn = self.lock()?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM events WHERE dedup_key=?1",
+                params![ev.dedup_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(payload) = existing {
+            return Ok(
+                if payload_tenant(&payload).as_deref() == Some(tenant.as_str()) {
+                    WebhookEnqueueResult::Duplicate
+                } else {
+                    WebhookEnqueueResult::Conflict
+                },
+            );
+        }
+        conn.execute(
+            "INSERT INTO events \
+             (run_id, kind, payload_json, dedup_key, status, attempts, max_attempts, available_at, created_at) \
+             VALUES (?1,?2,?3,?4,'pending',0,?5,?6,?7)",
+            params![
+                ev.run_id,
+                ev.kind,
+                ev.payload_json,
+                ev.dedup_key,
+                ev.max_attempts.unwrap_or(DEFAULT_EVENT_MAX_ATTEMPTS),
+                ev.available_at.unwrap_or(ev.created_at),
+                ev.created_at,
+            ],
+        )?;
+        Ok(WebhookEnqueueResult::Inserted(conn.last_insert_rowid()))
+    }
+
+    /// Number of webhook events (`webhook.callback` +
+    /// `webhook.telegram`): the `GET /v1/callbacks` count for the
+    /// daemon-hosted listener (T01 slice 7).
+    pub fn count_webhook_events(&self) -> Result<i64, SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind IN (?1, ?2)",
+            params![WEBHOOK_CALLBACK_KIND, WEBHOOK_TELEGRAM_KIND],
+            |r| r.get(0),
+        )
+        .map_err(SqliteStoreError::from)
+    }
+
+    /// Webhook dedup keys, oldest first (`GET /v1/callbacks` keys).
+    pub fn webhook_dedup_keys(&self, limit: usize) -> Result<Vec<String>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT dedup_key FROM events WHERE kind IN (?1, ?2) \
+             ORDER BY created_at ASC, dedup_key ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![WEBHOOK_CALLBACK_KIND, WEBHOOK_TELEGRAM_KIND, limit as i64],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn get_event(&self, event_id: i64) -> Result<Option<EventRecord>, SqliteStoreError> {
@@ -517,4 +617,12 @@ pub struct EventStatusCounts {
 
 fn daemon_state_truthy(value: Option<&str>) -> bool {
     matches!(value, Some("1") | Some("true"))
+}
+
+/// Top-level `"tenant"` string of an event payload, if the payload
+/// parses as a JSON object carrying one. Fail-closed: anything else
+/// is `None` (a conflict / contract error upstream, never a match).
+fn payload_tenant(payload_json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    value.get("tenant")?.as_str().map(str::to_string)
 }

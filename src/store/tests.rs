@@ -654,6 +654,55 @@ fn event_enqueue_dedups_by_key_including_after_claim() {
     assert_eq!(row2.max_attempts, 2);
 }
 
+fn new_test_webhook_event(tenant: &str, dedup_key: &str, now: i64) -> NewEvent {
+    NewEvent::new(
+        None,
+        WEBHOOK_CALLBACK_KIND,
+        format!(r#"{{"tenant":"{tenant}","source":"callback","payload":{{}}}}"#),
+        dedup_key,
+        now,
+    )
+}
+
+#[test]
+fn event_webhook_enqueue_distinguishes_duplicate_and_cross_tenant_conflict() {
+    let (_dir, db) = open_test_db();
+    let ev = new_test_webhook_event("staging", "cb-1", 100);
+    assert!(matches!(
+        db.enqueue_webhook_event(&ev).expect("insert"),
+        WebhookEnqueueResult::Inserted(_)
+    ));
+    // Same key + same tenant: duplicate, still one row.
+    assert_eq!(
+        db.enqueue_webhook_event(&ev).expect("dup"),
+        WebhookEnqueueResult::Duplicate
+    );
+    assert_eq!(event_count(&db), 1);
+    // Same key under another tenant: conflict, original row kept.
+    let other = new_test_webhook_event("production", "cb-1", 101);
+    assert_eq!(
+        db.enqueue_webhook_event(&other).expect("conflict"),
+        WebhookEnqueueResult::Conflict
+    );
+    assert_eq!(event_count(&db), 1);
+    // A payload with no tenant string is a contract error.
+    let mut no_tenant = new_test_webhook_event("staging", "cb-2", 102);
+    no_tenant.payload_json = "{}".to_string();
+    assert!(db.enqueue_webhook_event(&no_tenant).is_err());
+    assert_eq!(event_count(&db), 1);
+    // Listing helpers see only webhook kinds.
+    assert!(matches!(
+        db.enqueue_webhook_event(&new_test_webhook_event("staging", "cb-3", 103))
+            .expect("second"),
+        WebhookEnqueueResult::Inserted(_)
+    ));
+    assert_eq!(db.count_webhook_events().expect("count"), 2);
+    assert_eq!(
+        db.webhook_dedup_keys(1000).expect("keys"),
+        vec!["cb-1".to_string(), "cb-3".to_string()]
+    );
+}
+
 #[test]
 fn event_claim_only_due_pending_respects_limit_and_stamps_lease() {
     let (_dir, db) = open_test_db();
