@@ -7,7 +7,7 @@ explicit guardrails**: when in doubt, do less, verify more, and stop to ask.
 
 This file states *how* to work. *What* to build lives in `docs/tasks/`
 (T-cards), open GitHub issues, and `docs/releases/` (release gates). If prose
-anywhere disagrees with the code, the code and its tests win (see §10).
+anywhere disagrees with the code, the code and its tests win (see §9).
 
 ## 0. Mission and vision (why we build this way)
 
@@ -120,10 +120,67 @@ Infinity 0.2 runtime. Its differentiators, in priority order:
 - [ ] Agent-loop changes: `p1_subagents` 50/50 under CPU load and
       `p0_restart` 20/20 (the standing flake evidence bar).
 
-## 3. How to execute an issue (cheap-model playbook)
+## 3. Progress ledger (required for every agent)
 
-1. **Read before writing.** Read the issue, its T-card in `docs/tasks/`,
-   this file, and the *actual* modules you will touch. List existing code
+[`docs/tasks/TODO.md`](docs/tasks/TODO.md) is the canonical execution
+ledger: phases, issues, and PR-sized steps. It supplements — never replaces
+— issue scope and acceptance tests.
+
+1. **At session start**, read the ledger and your issue, then verify actual
+   code/PR/issue state. The ledger may be stale; reality wins. **The lead**
+   claims the first unblocked step it can finish by changing `[ ]` to `[~]`
+   and appending its branch/session. One active step per lead agent.
+   Subagents do not claim ledger steps themselves: they request work and
+   report status/evidence to the lead, which owns all ledger edits.
+2. **Keep it current.** Update on claim, after every merged PR, and before
+   ending a session. Mark `[x]` only after the work is merged into
+   `development` with its evidence linked — never for an unmerged branch,
+   a self-assessment, or a red/unrun test. Use `⛔` for a blocker.
+3. **Only the lead agent edits the ledger.** Subagents return concise
+   status/evidence reports; the lead verifies and records them. This
+   avoids write races when work is parallel.
+4. **Do not rewrite completed history.** Fix stale entries in a new commit
+   and explain material corrections on the issue. When activating a future
+   T-card, first refine its issue and add its PR-sized steps to the ledger.
+
+## 4. Subagent-first execution (default, not optional)
+
+**Always use subagents as much as possible** to accelerate independent work
+and keep the lead agent's context focused. On every non-trivial task,
+decompose before implementing; if you work entirely solo, state why
+(trivial diff, tightly coupled edit, or unsafe overlap).
+
+- **Delegate context gathering.** Use explore/research subagents to inspect
+  modules, cards, tests, APIs, and prior PRs. Ask for concise conclusions
+  with file/line references instead of loading whole files into the lead's
+  context.
+- **Parallelize independent implementation.** Give each subagent one
+  coherent workstream with disjoint file ownership (for example, protocol
+  vs CLI vs tests). Use separate branches/worktrees for write work; never
+  let two agents edit the same files concurrently.
+- **Use a fresh reviewer.** Before committing/merging a substantial change,
+  have a review subagent check correctness against the issue, safety
+  invariants, and test quality. A second implementation agent is not proof;
+  the lead still verifies real test output.
+- **Prompts must be complete.** Include the issue/goal, exact files owned,
+  this prompt's constraints, required tests, and the expected concise
+  report (changes, evidence, unresolved risks). Subagents inherit these
+  standards; they may not weaken tests, suppress lints, or expand scope.
+- **The lead owns coordination.** Only the lead integrates branches,
+  resolves cross-module design, edits `docs/tasks/TODO.md`, updates
+  issues/PRs, and declares completion. Do not sleep/poll on running
+  subagents; do non-overlapping work and integrate their reports.
+- **Bound parallelism by useful independence and machine capacity.** Do not
+  launch competing full builds in one target directory or parallel agents
+  whose outputs must be serialized anyway. Small tasks stay in the lead;
+  forced decomposition wastes context instead of saving it.
+
+## 5. How to execute an issue (cheap-model playbook)
+
+1. **Read before writing.** Read `docs/tasks/TODO.md`, the issue, its
+   T-card in `docs/tasks/`, this file, and the *actual* modules you will
+   touch. Claim your ledger step and delegate independent exploration per
+   §4. List existing code
    you must reuse (event store, dispatcher, `Db`, `migrate.rs`, approval
    path, UI sinks) — never build a parallel system.
 2. **Write the plan in the PR/issue first.** Ordered micro-steps, each a
@@ -148,7 +205,7 @@ Infinity 0.2 runtime. Its differentiators, in priority order:
    do not churn a third speculative fix. Record non-obvious decisions
    as issue comments so the next agent (or human) can resume cold.
 
-## 4. Decision heuristics
+## 6. Decision heuristics
 
 - **Conservative by default:** smallest API surface, existing modules,
   typed sanitized errors, deny on uncertainty, persistence before side
@@ -169,7 +226,7 @@ Infinity 0.2 runtime. Its differentiators, in priority order:
   reuses the existing seam. Record the rejected option in one line in the
   PR rather than building both.
 
-## 5. PR evidence format
+## 7. PR evidence format
 
 Use this structure (copy into the PR body; no section may be empty):
 
@@ -186,7 +243,7 @@ Unverified: <anything not run or measured, and why>
 
 "Unverified: none" is a claim you must be able to back with output.
 
-## 6. Verification command reference
+## 8. Verification command reference
 
 ```sh
 cargo fmt --all --check
@@ -203,7 +260,7 @@ cargo llvm-cov --locked --summary-only        # coverage measurement
 ./scripts/quality.sh                          # metrics only — NOT a gate (always exits 0)
 ```
 
-## 7. Code-trumps-docs notes (known stale references)
+## 9. Code-trumps-docs notes (known stale references)
 
 - `docs/ARCHITECTURE.md` predates splits: actual code uses `src/agent/`,
   `src/store/`, `src/cli/`, `src/provider/`, `src/update/`,

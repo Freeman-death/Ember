@@ -5,6 +5,10 @@ work) is tracked here. This index is the entry point referenced by
 the frozen P5–P7 design docs. Work happens on the `development`
 branch.
 
+**Agents:** claim and update PR-sized steps in [TODO.md](TODO.md), the
+canonical execution ledger, and follow [`agent.md`](../../agent.md).
+Only mark ledger steps complete after merge with evidence.
+
 ## Status
 
 | Card | Scope | Status |
