@@ -295,7 +295,7 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_CHILD_MAX_ROUNDS` / `EMBER_CHILD_MAX_TOKENS` / `EMBER_CHILD_MAX_TOOL_CALLS` / `EMBER_CHILD_TIMEOUT_SECS` | Per-worker budgets (defaults 20 / 200000 / 40 / 600; supervisor stops over-budget workers) |
 | `EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS` | P2 bounded-rework cap (default 3; exceeding it escalates the run to the operator) |
 | `EMBER_WORKFLOW_TEST_TIMEOUT_SECS` | Wall-clock limit for one P2 workflow test command (default 1800; on timeout the whole process group is killed and failed evidence with exit `-1` is recorded) |
-| `EMBER_INGRESS_TOKEN` / `EMBER_INGRESS_TENANT` / `EMBER_INGRESS_DB` / `EMBER_INGRESS_ADDR` | P3 `ember-ingress` service: bearer token (required, ≥16 chars), tenant (default `staging`), ledger DB path, listen address — see [docs/P3.md](docs/P3.md) |
+| `EMBER_INGRESS_TOKEN` / `EMBER_INGRESS_TENANT` / `EMBER_INGRESS_DB` / `EMBER_INGRESS_ADDR` | P3 ingress service and the T01 slice-7 daemon listener (`ember daemon --http`, `--features http-ingress` builds): bearer token (required, ≥16 chars), tenant (default `staging`), legacy ledger DB path (imported as events at daemon startup), listen address — see [docs/P3.md](docs/P3.md) and [docs/DAEMON.md](docs/DAEMON.md) |
 
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.

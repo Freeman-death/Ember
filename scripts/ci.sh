@@ -20,8 +20,9 @@
 #     (SKIP notice with the reason when they are not — never silently
 #     claimed green).
 #   * --full (forces native mode): default tier plus the TUI screenshot
-#     suite (scripts/p4-shots.sh; needs tmux) and, once Q11 lands the
-#     `security` cargo feature, `cargo test --features security`.
+#     suite (scripts/p4-shots.sh; needs tmux), `cargo test --features
+#     security`, and the T01 slice-7 `http-ingress` suite
+#     (clippy + tests/t01_ingress_daemon.rs).
 #     The screenshot suite is NOT optional in --full: without tmux the
 #     run FAILS (naming the tool and how to install it). The only skip
 #     hatch is EMBER_ALLOW_SKIP_TUI=1, which prints a warning banner
@@ -103,6 +104,14 @@ run_native() {
       echo "PASS: cargo test --features security"
     else
       echo "SKIP: no 'security' cargo feature yet (lands with T00 Q11)"
+    fi
+    if grep -q '^\[features\]' "$CI_SRC/Cargo.toml" && grep -q '^http-ingress[[:space:]]*=' "$CI_SRC/Cargo.toml"; then
+      ( cd "$CI_SRC" \
+          && cargo clippy --all-targets --locked --features http-ingress -- -D warnings \
+          && cargo test --locked --features http-ingress --test t01_ingress_daemon )
+      echo "PASS: http-ingress suite (clippy + t01_ingress_daemon)"
+    else
+      echo "SKIP: no 'http-ingress' cargo feature"
     fi
     if command -v tmux >/dev/null 2>&1; then
       ( cd "$CI_SRC" && ./scripts/p4-shots.sh --mode in-process )
