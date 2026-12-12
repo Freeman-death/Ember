@@ -371,6 +371,7 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
                                 &engine,
                                 &hub,
                                 writer.clone(),
+                                &attached,
                             )
                             .await
                             {

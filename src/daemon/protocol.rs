@@ -109,9 +109,18 @@ pub enum Request {
     /// Claim turn-driving ownership and stream `UiEvent`s.
     #[serde(rename = "session.attach")]
     SessionAttach { client_id: String },
-    /// Release ownership (the session itself survives).
+    /// Release ownership (the session itself survives). Carries the
+    /// attach id from the attach reply so a stale detach (queued
+    /// before a reconnect reused the same client id) can never clear
+    /// the newer attach's ownership. `#[serde(default)]` keeps the
+    /// older field-less frame decodable; the daemon treats a missing
+    /// id as never-matching (fail closed, no clear).
     #[serde(rename = "session.detach")]
-    SessionDetach { client_id: String },
+    SessionDetach {
+        client_id: String,
+        #[serde(default)]
+        attach_id: Option<String>,
+    },
     /// Queue/send one user prompt (serialized server-side).
     #[serde(rename = "session.prompt")]
     SessionPrompt { client_id: String, prompt: String },

@@ -192,6 +192,7 @@ pub struct SessionClient {
     tx: mpsc::UnboundedSender<RequestEnvelope>,
     pub events: mpsc::UnboundedReceiver<SessionEvent>,
     client_id: String,
+    attach_id: String,
 }
 
 impl fmt::Debug for SessionClient {
@@ -250,6 +251,7 @@ impl SessionClient {
                 tx: req_tx,
                 events: ev_rx,
                 client_id: client_id.to_string(),
+                attach_id: attach_id.clone(),
             },
             snapshot,
         ))
@@ -294,6 +296,7 @@ impl SessionClient {
     pub fn detach(&self) -> Result<(), ClientError> {
         self.send_cmd(Request::SessionDetach {
             client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
         })
     }
 
@@ -302,6 +305,7 @@ impl SessionClient {
         SessionClientHandle {
             tx: self.tx.clone(),
             client_id: self.client_id.clone(),
+            attach_id: self.attach_id.clone(),
         }
     }
 }
@@ -311,6 +315,7 @@ impl SessionClient {
 pub struct SessionClientHandle {
     tx: mpsc::UnboundedSender<RequestEnvelope>,
     client_id: String,
+    attach_id: String,
 }
 
 impl SessionClientHandle {
@@ -343,6 +348,7 @@ impl SessionClientHandle {
     pub fn detach(&self) -> Result<(), ClientError> {
         self.send_cmd(Request::SessionDetach {
             client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
         })
     }
 

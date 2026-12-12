@@ -105,20 +105,6 @@ impl SessionHub {
         Ok(())
     }
 
-    /// Release ownership if `client_id` holds it. A pending approval
-    /// for the gone driver is denied (fail-closed).
-    pub fn clear_driver(&self, client_id: &str) {
-        let mut g = self.lock();
-        let mine = matches!(&g.driver, Some((id, _, _)) if id == client_id);
-        if mine {
-            g.driver = None;
-            if g.pending.is_some() {
-                g.decision = Some(false);
-                self.ready.notify_all();
-            }
-        }
-    }
-
     /// Release ownership only if this exact attach still holds it.
     /// A stale connection's disconnect must never clear a newer
     /// attach that reused the same client id (reconnect race).
@@ -243,6 +229,11 @@ impl Default for SessionHub {
 pub enum AttachError {
     Busy,
     Unavailable,
+    /// The caller is not the current driver (never attached, already
+    /// detached, or a stale attach superseded by a reconnect). Used
+    /// for prompt rejection so a lost prompt surfaces as an error
+    /// instead of being silently dropped by the actor.
+    NotAttached,
 }
 
 impl fmt::Display for AttachError {
@@ -250,6 +241,7 @@ impl fmt::Display for AttachError {
         match self {
             AttachError::Busy => f.write_str("another TUI client is already driving this session"),
             AttachError::Unavailable => f.write_str("the daemon session engine is not running"),
+            AttachError::NotAttached => f.write_str("this client does not drive the session"),
         }
     }
 }
@@ -409,6 +401,14 @@ impl SessionHub {
     pub fn driver_is(&self, client_id: &str) -> bool {
         matches!(&self.lock().driver, Some((id, _, _)) if id == client_id)
     }
+
+    /// The current attach id for `client_id`, if it drives.
+    pub fn driver_attach(&self, client_id: &str) -> Option<(String, String, DriverStream)> {
+        match &self.lock().driver {
+            Some((id, att, tx)) if id == client_id => Some((id.clone(), att.clone(), tx.clone())),
+            _ => None,
+        }
+    }
 }
 
 /// Run the session actor on the engine thread until shutdown. Owns
@@ -500,18 +500,30 @@ pub(crate) async fn run_actor(
                         }
                     }
                     EngineCommand::SessionDetach { client_id, attach_id } => {
-                        match attach_id {
-                            Some(att) => hub.clear_driver_attach(&client_id, &att),
-                            None => hub.clear_driver(&client_id),
+                        // Attach-scoped only: a stale detach (queued
+                        // before a reconnect reused this client id)
+                        // must never clear the newer attach. A missing
+                        // id never matches (fail closed, no clear) —
+                        // the disconnect path passes the conn's own
+                        // attach id, so cleanup still works.
+                        if let Some(att) = attach_id {
+                            hub.clear_driver_attach(&client_id, &att);
                         }
                     }
-                    EngineCommand::SessionPrompt { client_id, prompt } => {
+                    EngineCommand::SessionPrompt { client_id, prompt, reply } => {
                         if is_driver(&hub, &client_id) {
                             if turn.is_some() || session_opt.is_none() {
                                 queued.push_back(Queued::Prompt(prompt));
                             } else {
                                 start_turn(&mut session_opt, &mut turn, &hub, prompt);
                             }
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            // Fail closed, never silently drop: the
+                            // conn layer awaits this ack before its
+                            // `accepted: true` reply, so a rejected
+                            // prompt surfaces as an error to the client.
+                            let _ = reply.send(Err(AttachError::NotAttached));
                         }
                     }
                     EngineCommand::SessionInterrupt { client_id } => {
@@ -526,7 +538,13 @@ pub(crate) async fn run_actor(
                             } else if matches!(effect, Effect::Interrupt) {
                                 interrupt.store(true, Ordering::SeqCst);
                             } else if matches!(effect, Effect::Quit) {
-                                hub.clear_driver(&client_id);
+                                // Driver-scoped inside the actor (the
+                                // sender was just verified as driver):
+                                // release only this attach's ownership,
+                                // never a newer re-attach's.
+                                if let Some((_, att, _)) = hub.driver_attach(&client_id) {
+                                    hub.clear_driver_attach(&client_id, &att);
+                                }
                             } else {
                                 handle_effect(&session_opt, effect, &hub).await;
                             }
@@ -666,6 +684,7 @@ pub fn attach_error_code(e: AttachError) -> ErrorCode {
     match e {
         AttachError::Busy => ErrorCode::SessionBusy,
         AttachError::Unavailable => ErrorCode::Internal,
+        AttachError::NotAttached => ErrorCode::NotAttached,
     }
 }
 

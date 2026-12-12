@@ -20,7 +20,8 @@ use ember::approver::PolicyApprover;
 use ember::config::{AppConfig, BudgetConfig};
 use ember::daemon::client::{probe_session, ClientError, SessionClient, SessionEvent};
 use ember::daemon::protocol::{
-    ApprovalRequestView, ErrorCode, Response, ResponseEnvelope, UiEventWire, PROTOCOL_VERSION,
+    ApprovalRequestView, ErrorCode, Request, RequestEnvelope, Response, ResponseEnvelope,
+    UiEventWire, PROTOCOL_VERSION,
 };
 use ember::tui::{UiEvent, UiSink, UsageExtra};
 use std::io::{Read, Write};
@@ -567,6 +568,79 @@ fn second_driver_rejected() {
             "first driver's turn completed: {evs:?}"
         );
         let _ = first.detach();
+    });
+    stop_daemon(daemon);
+}
+
+/// Regression (PR #36 QA): the explicit detach that preceded a
+/// reconnect travels unscoped in the old wire shape. A stale detach
+/// frame carrying a superseded attach id must never evict the live
+/// driver, and the live driver's next prompt must still run.
+#[test]
+fn stale_detach_does_not_evict_reconnected_driver() {
+    let dir = short_data_dir("stale-detach");
+    let daemon = spawn_daemon(dir.path(), &[("EMBER_PERMISSION_MODE", "deny")]);
+    let sock = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let (mut client, _snap) = SessionClient::connect_attach(&sock, "tui-stale")
+            .await
+            .expect("attach");
+        client.prompt("first turn").expect("prompt");
+        let evs = collect_until_turn_finished(&mut client, 60).await;
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, UiEvent::TextDelta(t) if t.contains("first turn"))),
+            "first turn completed: {evs:?}"
+        );
+
+        // Stale detach from a superseded attach: same client id,
+        // bogus attach id. Sent on a raw connection so the frame
+        // lands after ownership was already established.
+        let stale = RequestEnvelope::new(
+            "stale-detach-frame",
+            Request::SessionDetach {
+                client_id: "tui-stale".to_string(),
+                attach_id: Some("superseded-attach".to_string()),
+            },
+        );
+        let line = serde_json::to_string(&stale).expect("serialise stale detach");
+        let sock2 = sock.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let rt = rt();
+            rt.block_on(async move {
+                let mut stream = tokio::net::UnixStream::connect(sock2)
+                    .await
+                    .expect("raw connect");
+                let (read, mut write) = stream.split();
+                write
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .expect("write stale detach");
+                let mut lines = BufReader::new(read).lines();
+                lines.next_line().await.expect("read reply").expect("reply")
+            })
+        })
+        .await
+        .expect("raw detach task");
+        let env: ResponseEnvelope =
+            serde_json::from_str(&reply).expect("stale detach reply parses");
+        assert!(
+            matches!(env.body, Response::Reply { .. }),
+            "stale detach reply: {env:?}"
+        );
+
+        // The live driver survived: its next prompt still runs.
+        client
+            .prompt("still driving")
+            .expect("prompt after stale detach");
+        let evs = collect_until_turn_finished(&mut client, 60).await;
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, UiEvent::TextDelta(t) if t.contains("still driving"))),
+            "prompt after stale detach completed: {evs:?}"
+        );
+        let _ = client.detach();
     });
     stop_daemon(daemon);
 }

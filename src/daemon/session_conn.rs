@@ -41,6 +41,7 @@ pub async fn dispatch_session(
     engine: &EngineControl,
     hub: &Arc<SessionHub>,
     writer: ConnWriter,
+    attached: &Option<Attached>,
 ) -> io::Result<Option<Attached>> {
     match &env.cmd {
         Request::SessionInit { .. } => {
@@ -96,9 +97,26 @@ pub async fn dispatch_session(
                 }
             }
         }
-        Request::SessionDetach { client_id } => {
-            engine.session_detach(client_id, None);
-            hub.clear_driver(client_id);
+        Request::SessionDetach {
+            client_id,
+            attach_id,
+        } => {
+            // Scoped to the attach that issued the frame. A missing
+            // or mismatched id never clears (fail closed): a stale
+            // detach queued before a same-id reconnect must not evict
+            // the newer attach. The synchronous hub clear keeps the
+            // `detached` reply honest; the actor command carries the
+            // same scope for session state.
+            let attach_id = attach_id.as_deref().or_else(|| {
+                attached
+                    .as_ref()
+                    .filter(|a| a.client_id == *client_id)
+                    .map(|a| a.attach_id.as_str())
+            });
+            engine.session_detach(client_id, attach_id);
+            if let Some(att) = attach_id {
+                hub.clear_driver_attach(client_id, att);
+            }
             write_conn(
                 &writer,
                 &ResponseEnvelope::reply(&env.id, serde_json::json!({ "detached": true })),
@@ -118,12 +136,29 @@ pub async fn dispatch_session(
                 )
                 .await?;
             } else {
-                engine.session_prompt(client_id, prompt);
-                write_conn(
-                    &writer,
-                    &ResponseEnvelope::reply(&env.id, serde_json::json!({ "accepted": true })),
-                )
-                .await?;
+                // Await the actor's verdict before claiming acceptance:
+                // a prompt rejected at the actor (e.g. driver state
+                // changed between the check above and dispatch)
+                // surfaces as an error, never a silent drop.
+                match engine.session_prompt(client_id, prompt).await {
+                    Ok(()) => {
+                        write_conn(
+                            &writer,
+                            &ResponseEnvelope::reply(
+                                &env.id,
+                                serde_json::json!({ "accepted": true }),
+                            ),
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        write_conn(
+                            &writer,
+                            &ResponseEnvelope::error(&env.id, attach_error_code(e), e.to_string()),
+                        )
+                        .await?;
+                    }
+                }
             }
             Ok(None)
         }

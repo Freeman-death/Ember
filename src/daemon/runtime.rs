@@ -70,6 +70,7 @@ pub(crate) enum EngineCommand {
     SessionPrompt {
         client_id: String,
         prompt: String,
+        reply: oneshot::Sender<Result<(), super::session::AttachError>>,
     },
     SessionInterrupt {
         client_id: String,
@@ -188,11 +189,32 @@ impl EngineControl {
         });
     }
 
-    pub fn session_prompt(&self, client_id: &str, prompt: &str) {
-        let _ = self.tx.send(EngineCommand::SessionPrompt {
-            client_id: client_id.to_string(),
-            prompt: prompt.to_string(),
-        });
+    /// Queue a prompt and wait for the actor's verdict. A rejected
+    /// prompt (stale/non-driver) returns `Err` so the connection can
+    /// fail closed with an error reply instead of the actor silently
+    /// dropping it (the QA #36 reconnect flake: a stale detach cleared
+    /// the fresh driver registration before the first prompt arrived).
+    pub async fn session_prompt(
+        &self,
+        client_id: &str,
+        prompt: &str,
+    ) -> Result<(), super::session::AttachError> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(EngineCommand::SessionPrompt {
+                client_id: client_id.to_string(),
+                prompt: prompt.to_string(),
+                reply,
+            })
+            .is_err()
+        {
+            return Err(super::session::AttachError::Unavailable);
+        }
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(super::session::AttachError::Unavailable),
+        }
     }
 
     pub fn session_interrupt(&self, client_id: &str) {
