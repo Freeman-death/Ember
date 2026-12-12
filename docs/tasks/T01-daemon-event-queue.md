@@ -47,8 +47,8 @@
 > daemon_state key; run pause is recorded as `run_paused:<run_id>`
 > keys until T03's `runs.status` lands behind the same store
 > helpers. Covered by the `dispatcher` unit tests.
-> Slices 4–7 (daemon process, control socket/CLI, TUI client mode,
-> ingress merge). Slice 4 is done (below); 5–7 are **not started**.
+> **Slices 4–7 are DONE** (below). **T01 is complete**; the `runs` table
+> itself remains T03 work.
 > **Slice 4 (daemon process) DONE.** `ember daemon` runs the existing
 > dispatcher in the foreground: `src/daemon/mod.rs` (lock → log → db →
 > engine → tick loop, SIGTERM/SIGINT drain), `src/daemon/lock.rs`
@@ -68,9 +68,44 @@
 > `daemon` stage, `docs/DAEMON.md`. Covered by the `daemon::` unit tests
 > and `tests/t01_daemon.rs` (real subprocesses: flock refusal, SIGKILL
 > reclaim + single effect, SIGTERM drain, drain-timeout recoverability,
-> startup reclaim ordering, log rotation without secrets). No handler
-> kinds yet (slices 5–7/T02/T03); no control socket, listener or `runs`
-> table.
+> startup reclaim ordering, log rotation without secrets). At slice 4
+> there were no handler kinds yet and no control socket or listener;
+> those landed in slices 5–7 below. The `runs` table remained T02/T03 work.
+> **Slice 5 (control socket + CLI) DONE (PR #35).** JSON-Lines wire
+> protocol (`src/daemon/protocol.rs`, `v1`), bound only after the flock
+> is held (`src/daemon/control.rs`, socket file `0600` — ownership is the
+> authentication), commands `status`, `runs.list` (stable empty until
+> T03), `run.pause`/`run.resume`, `global.pause`/`global.resume`,
+> `events.tail`, `shutdown`; typed error frames and capped connections.
+> The operational CLI (`ember status|pause|resume|events`,
+> `src/cli/daemon_cmd.rs` + `src/daemon/client.rs`) never opens the
+> database — the daemon stays the single writer (D1). Pause keeps D5
+> semantics (queue filtering, soft vs `--now`). Covered by
+> `tests/t01_control.rs` and the `daemon::control` unit tests.
+> **Slice 6 (TUI client mode) DONE (PR #36).** Turn driving extracted
+> into an in-process `TuiDriver` (`src/cli/tui_driver.rs`, pure move from
+> the TUI host); the daemon session actor (`src/daemon/session.rs`,
+> `session_conn.rs`) runs on the D2 thread with a single live driver,
+> reconnectable attach, attach-scoped detach and fail-closed stale/missing
+> prompt ids, and bound-hash approvals routed only to the requesting
+> client. The socket client (`src/cli/tui_client.rs`) attaches on the
+> interactive TTY path only: absent/stale daemon falls back in-process,
+> live-but-incompatible fails closed; `--once`/`--resume`/REPL/non-TTY are
+> untouched (T7 byte parity). Covered by `tests/t01_tui_client.rs` and
+> both `p4-shots.sh` modes in `ci.sh --full`.
+> **Slice 7 (ingress merge) DONE (PR #37).** Daemon-hosted HTTP listener
+> behind the default-off `http-ingress` cargo feature
+> (`src/daemon/ingress.rs`): `ember daemon --http` validates and binds
+> before the flock, fails closed without the feature, and serves on its
+> own thread drained like the control socket. Authenticated callback and
+> telegram deliveries enqueue `webhook.*` events through the tenant-aware
+> store enqueue (dedup key = legacy idempotency key; cross-tenant reuse
+> conflicts), the legacy `ingress.db` imports at startup before first
+> serve (conflicts refuse startup), and `ember-ingress serve` delegates
+> to `ember daemon --http` for one compatibility release behind a
+> `CallbackRecorder` seam (`src/ingress.rs`). Covered by
+> `tests/t01_ingress_daemon.rs` (7 tests) and the `http-ingress` tier in
+> `ci.sh --full`.
 
 ## Summary
 
@@ -219,14 +254,16 @@ check (`flock` on `<data-dir>/ember.lock`), structured logs to
 3. **Dispatcher loop — ✅ DONE (slice 3).** `src/dispatcher.rs`.
    Bounded concurrency; skips events whose run is paused
    or when `global_paused`; handler registry by `kind`.
-4. **Daemon process.** Runtime split (D2), lock file, signal handling
-   (SIGTERM → stop claiming, wait for in-flight up to 30 s, persist, exit).
-5. **Control socket + CLI commands.**
-6. **TUI client mode.** Move session driving behind the socket; TUI renders
-   the same `UiEvent`s streamed from the daemon.
-7. **Ingress merge.** Route handlers enqueue `webhook.*` events; keep the
-   idempotency semantics (dedup key = old idempotency key).
-8. **Docs + deploy units.**
+4. **Daemon process — ✅ DONE (slice 4).** Runtime split (D2), lock file,
+   signal handling (SIGTERM → stop claiming, wait for in-flight up to 30 s,
+   persist, exit).
+5. **Control socket + CLI commands — ✅ DONE (slice 5).**
+6. **TUI client mode — ✅ DONE (slice 6).** Move session driving behind the
+   socket; TUI renders the same `UiEvent`s streamed from the daemon.
+7. **Ingress merge — ✅ DONE (slice 7).** Route handlers enqueue `webhook.*`
+   events; keep the idempotency semantics (dedup key = old idempotency key).
+8. **Docs + deploy units — ✅ DONE.** Slice 4 shipped the systemd/Docker
+   units; `docs/DAEMON.md` covers slices 4–7 and this card's status block.
 
 ## Acceptance tests
 
