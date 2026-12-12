@@ -359,82 +359,11 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
                 continue;
             }
         };
-        match protocol::parse_request(text.trim_end()) {
-            Ok(env) => {
-                if is_session_request(&env.cmd) {
-                    match (state.session_engine(), state.session_hub()) {
-                        (Some(engine), Some(hub)) => {
-                            let engine = engine.clone();
-                            let hub = Arc::clone(hub);
-                            match crate::daemon::session::dispatch_session(
-                                &env,
-                                &engine,
-                                &hub,
-                                writer.clone(),
-                                &attached,
-                            )
-                            .await
-                            {
-                                Ok(Some(new_attached)) => {
-                                    if let Some(old) = attached.take() {
-                                        crate::daemon::session::detach_on_disconnect(
-                                            &engine, &hub, &old,
-                                        );
-                                    }
-                                    attached = Some(new_attached);
-                                }
-                                Ok(None) => {}
-                                Err(_) => break,
-                            }
-                        }
-                        _ => {
-                            let frame = ResponseEnvelope::error(
-                                &env.id,
-                                ErrorCode::Internal,
-                                "session engine is not available",
-                            );
-                            if write_frame(&writer, &frame).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                } else if dispatch(&env, &mut reader, &writer, &state).await.is_err() {
-                    break;
-                }
-            }
-            Err(protocol::IncomingError::VersionMismatch(got)) => {
-                let id = best_effort_id(text);
-                let frame = ResponseEnvelope::error(
-                    id,
-                    ErrorCode::VersionMismatch,
-                    format!(
-                        "protocol version {got} is not supported (expected {PROTOCOL_VERSION})"
-                    ),
-                );
-                if write_frame(&writer, &frame).await.is_err() {
-                    break;
-                }
-            }
-            Err(protocol::IncomingError::TooLarge) => {
-                let frame = ResponseEnvelope::error(
-                    best_effort_id(text),
-                    ErrorCode::PayloadTooLarge,
-                    "request line exceeds the maximum size",
-                );
-                if write_frame(&writer, &frame).await.is_err() {
-                    break;
-                }
-            }
-            Err(protocol::IncomingError::Malformed) => {
-                let frame = ResponseEnvelope::error(
-                    best_effort_id(text),
-                    ErrorCode::BadRequest,
-                    "malformed request line",
-                );
-                if write_frame(&writer, &frame).await.is_err() {
-                    break;
-                }
-            }
+        if handle_request_line(text.trim_end(), &mut reader, &writer, &state, &mut attached)
+            .await
+            .is_err()
+        {
+            break;
         }
     }
     if let Some(att) = attached.take() {
@@ -442,6 +371,80 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
             crate::daemon::session::detach_on_disconnect(engine, hub, &att);
         }
     }
+}
+
+async fn handle_request_line(
+    text: &str,
+    reader: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &crate::daemon::session::ConnWriter,
+    state: &Arc<ControlState>,
+    attached: &mut Option<crate::daemon::session::Attached>,
+) -> io::Result<()> {
+    match protocol::parse_request(text) {
+        Ok(env) if is_session_request(&env.cmd) => {
+            match (state.session_engine(), state.session_hub()) {
+                (Some(engine), Some(hub)) => {
+                    crate::daemon::session::handle_session_request(
+                        &env,
+                        engine,
+                        hub,
+                        writer.clone(),
+                        attached,
+                    )
+                    .await
+                }
+                _ => {
+                    write_frame(
+                        writer,
+                        &ResponseEnvelope::error(
+                            &env.id,
+                            ErrorCode::Internal,
+                            "session engine is not available",
+                        ),
+                    )
+                    .await
+                }
+            }
+        }
+        Ok(env) => dispatch(&env, reader, writer, state).await,
+        Err(protocol::IncomingError::VersionMismatch(got)) => {
+            write_parse_error(
+                writer,
+                text,
+                ErrorCode::VersionMismatch,
+                format!("protocol version {got} is not supported (expected {PROTOCOL_VERSION})"),
+            )
+            .await
+        }
+        Err(protocol::IncomingError::TooLarge) => {
+            write_parse_error(
+                writer,
+                text,
+                ErrorCode::PayloadTooLarge,
+                "request line exceeds the maximum size".to_string(),
+            )
+            .await
+        }
+        Err(protocol::IncomingError::Malformed) => {
+            write_parse_error(
+                writer,
+                text,
+                ErrorCode::BadRequest,
+                "malformed request line".to_string(),
+            )
+            .await
+        }
+    }
+}
+
+async fn write_parse_error(
+    writer: &crate::daemon::session::ConnWriter,
+    text: &str,
+    code: ErrorCode,
+    message: String,
+) -> io::Result<()> {
+    let frame = ResponseEnvelope::error(best_effort_id(text), code, message);
+    write_frame(writer, &frame).await
 }
 
 /// Best-effort `id` for an error frame whose envelope did not parse —

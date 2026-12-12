@@ -109,14 +109,48 @@ fn bridge_approval(
 /// process exit code. The daemon session survives our exit.
 pub(crate) async fn run_tui_client(socket_path: &Path) -> i32 {
     let client_id = format!("tui-{}", uuid::Uuid::new_v4());
-    let (mut client, snapshot) = match SessionClient::connect_attach(socket_path, &client_id).await
-    {
+    let (client, snapshot) = match SessionClient::connect_attach(socket_path, &client_id).await {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("ember: cannot attach to the daemon session: {e}");
             return 1;
         }
     };
+    let app = build_app(&snapshot);
+    apply_snapshot(&app, &snapshot);
+
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<ember::tui::UiEvent>();
+    let (effect_tx, mut effect_rx) = tokio::sync::mpsc::unbounded_channel::<Effect>();
+    let slot = Arc::new(ApprovalSlot::new());
+    let interrupt_flag = Arc::new(AtomicBool::new(false));
+    let ui_shutdown = Arc::new(AtomicBool::new(false));
+    let ui_handle = spawn_ui_thread(UiFrameCtx {
+        app: app.clone(),
+        ui_rx,
+        effect_tx,
+        interrupt: interrupt_flag.clone(),
+        slot: Some(slot.clone()),
+        shutdown: ui_shutdown.clone(),
+    });
+
+    let handle = client.handle();
+    let bridge = spawn_event_bridge(
+        client,
+        app.clone(),
+        slot.clone(),
+        ui_tx.clone(),
+        handle.clone(),
+    );
+    drive_effects(&handle, &mut effect_rx, &ui_tx, &interrupt_flag).await;
+    let _ = handle.detach();
+    ui_shutdown.store(true, Ordering::SeqCst);
+    slot.close();
+    bridge.abort();
+    let _ = ui_handle.join();
+    0
+}
+
+fn build_app(snapshot: &SessionSnapshot) -> Arc<Mutex<App>> {
     let no_color = std::env::var_os("NO_COLOR").is_some();
     let mut app = App::with_real_clock(
         TuiAppConfig {
@@ -140,46 +174,64 @@ pub(crate) async fn run_tui_client(socket_path: &Path) -> i32 {
             })
             .collect(),
     );
-    let app = Arc::new(Mutex::new(app));
-    apply_snapshot(&app, &snapshot);
+    Arc::new(Mutex::new(app))
+}
 
-    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<ember::tui::UiEvent>();
-    let (effect_tx, mut effect_rx) = tokio::sync::mpsc::unbounded_channel::<Effect>();
-    let slot = Arc::new(ApprovalSlot::new());
-    let interrupt_flag = Arc::new(AtomicBool::new(false));
-    let ui_shutdown = Arc::new(AtomicBool::new(false));
-    let ui_handle = spawn_ui_thread(UiFrameCtx {
-        app: app.clone(),
-        ui_rx,
-        effect_tx,
-        interrupt: interrupt_flag.clone(),
-        slot: Some(slot.clone()),
-        shutdown: ui_shutdown.clone(),
-    });
-
-    let handle = client.handle();
-    let bridge_handle = handle.clone();
-    let bridge_app = app.clone();
-    let bridge_slot = slot.clone();
-    let bridge_ui_tx = ui_tx.clone();
-    let bridge = tokio::spawn(async move {
+fn spawn_event_bridge(
+    mut client: SessionClient,
+    app: Arc<Mutex<App>>,
+    slot: Arc<ApprovalSlot>,
+    ui_tx: std::sync::mpsc::Sender<ember::tui::UiEvent>,
+    command_handle: ember::daemon::client::SessionClientHandle,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         while let Some(ev) = client.events.recv().await {
             match ev {
                 ember::daemon::client::SessionEvent::Ui(e) => {
-                    let _ = bridge_ui_tx.send(e);
+                    let _ = ui_tx.send(e);
                 }
                 ember::daemon::client::SessionEvent::Snapshot(snap) => {
-                    apply_snapshot(&bridge_app, &snap);
+                    apply_snapshot(&app, &snap);
                 }
                 ember::daemon::client::SessionEvent::Approval(req) => {
-                    bridge_approval(bridge_slot.clone(), bridge_handle.clone(), req);
+                    bridge_approval(slot.clone(), command_handle.clone(), req);
                 }
+                ember::daemon::client::SessionEvent::Error {
+                    command,
+                    code,
+                    message,
+                } => bridge_error(&ui_tx, command, code, &message),
             }
         }
-    });
+    })
+}
 
-    let mut quit = false;
-    while !quit {
+fn bridge_error(
+    ui_tx: &std::sync::mpsc::Sender<ember::tui::UiEvent>,
+    command: ember::daemon::client::SessionCommandKind,
+    code: ember::daemon::protocol::ErrorCode,
+    message: &str,
+) {
+    if matches!(command, ember::daemon::client::SessionCommandKind::Prompt) {
+        let _ = ui_tx.send(ember::tui::UiEvent::Notice(format!(
+            "prompt rejected: {message}"
+        )));
+        // Clear the UI's turn-waiting state; no turn ran.
+        let _ = ui_tx.send(ember::tui::UiEvent::TurnFinished);
+    } else {
+        let _ = ui_tx.send(ember::tui::UiEvent::Notice(format!(
+            "daemon command failed ({code:?}): {message}"
+        )));
+    }
+}
+
+async fn drive_effects(
+    handle: &ember::daemon::client::SessionClientHandle,
+    effect_rx: &mut tokio::sync::mpsc::UnboundedReceiver<Effect>,
+    ui_tx: &std::sync::mpsc::Sender<ember::tui::UiEvent>,
+    interrupt_flag: &AtomicBool,
+) {
+    loop {
         // Poll the UI thread's interrupt flag at a bounded cadence
         // alongside the effect channel (the shared UI frame code
         // sets the flag rather than forwarding an Effect).
@@ -188,14 +240,17 @@ pub(crate) async fn run_tui_client(socket_path: &Path) -> i32 {
                 let Some(eff) = eff else { break };
                 match eff {
                     Effect::SendPrompt(prompt) => {
-                        let _ = handle.prompt(&prompt);
+                        if let Err(e) = handle.prompt(&prompt) {
+                            let _ = ui_tx.send(ember::tui::UiEvent::Notice(format!(
+                                "prompt rejected: {e}"
+                            )));
+                            let _ = ui_tx.send(ember::tui::UiEvent::TurnFinished);
+                        }
                     }
                     Effect::Interrupt => {
                         let _ = handle.interrupt();
                     }
-                    Effect::Quit => {
-                        quit = true;
-                    }
+                    Effect::Quit => break,
                     Effect::ApprovalDecision(_) => {
                         // Answered directly by the UI thread via the slot.
                     }
@@ -211,10 +266,4 @@ pub(crate) async fn run_tui_client(socket_path: &Path) -> i32 {
             }
         }
     }
-    let _ = handle.detach();
-    ui_shutdown.store(true, Ordering::SeqCst);
-    slot.close();
-    bridge.abort();
-    let _ = ui_handle.join();
-    0
 }

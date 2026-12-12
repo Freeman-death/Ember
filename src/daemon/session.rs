@@ -108,7 +108,7 @@ impl SessionHub {
     /// Release ownership only if this exact attach still holds it.
     /// A stale connection's disconnect must never clear a newer
     /// attach that reused the same client id (reconnect race).
-    pub fn clear_driver_attach(&self, client_id: &str, attach_id: &str) {
+    pub fn clear_driver_attach(&self, client_id: &str, attach_id: &str) -> bool {
         let mut g = self.lock();
         let mine = matches!(&g.driver, Some((id, att, _)) if id == client_id && att == attach_id);
         if mine {
@@ -118,6 +118,7 @@ impl SessionHub {
                 self.ready.notify_all();
             }
         }
+        mine
     }
 
     pub fn driver_attached(&self) -> bool {
@@ -190,12 +191,13 @@ impl SessionHub {
     pub fn decide(
         &self,
         client_id: &str,
+        attach_id: Option<&str>,
         request_id: &str,
         bound_hash: &str,
         allow: bool,
     ) -> Result<(), DecideError> {
         let mut g = self.lock();
-        let is_driver = matches!(&g.driver, Some((id, _, _)) if id == client_id);
+        let is_driver = matches!(&g.driver, Some((id, att, _)) if id == client_id && Some(att.as_str()) == attach_id);
         if !is_driver {
             return Err(DecideError::NotAttached);
         }
@@ -229,10 +231,7 @@ impl Default for SessionHub {
 pub enum AttachError {
     Busy,
     Unavailable,
-    /// The caller is not the current driver (never attached, already
-    /// detached, or a stale attach superseded by a reconnect). Used
-    /// for prompt rejection so a lost prompt surfaces as an error
-    /// instead of being silently dropped by the actor.
+    /// Not the current `(client_id, attach_id)` driver.
     NotAttached,
 }
 
@@ -364,49 +363,288 @@ pub struct InitInfo {
     pub driver_attached: bool,
 }
 
-pub enum SessionCommand {
-    Attach {
+enum Queued {
+    Prompt {
+        prompt: String,
+        reply: oneshot::Sender<Result<(), AttachError>>,
+    },
+    Effect(Effect),
+}
+
+fn fail_queued(queued: &mut VecDeque<Queued>, error: AttachError) {
+    for item in queued.drain(..) {
+        if let Queued::Prompt { reply, .. } = item {
+            let _ = reply.send(Err(error));
+        }
+    }
+}
+
+fn is_driver(hub: &SessionHub, client_id: &str, attach_id: Option<&str>) -> bool {
+    // The hub is the ownership record the actor mirrors.
+    hub.driver_is(client_id, attach_id)
+}
+
+impl SessionHub {
+    pub fn driver_is(&self, client_id: &str, attach_id: Option<&str>) -> bool {
+        matches!(&self.lock().driver, Some((id, att, _)) if id == client_id && Some(att.as_str()) == attach_id)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActorStep {
+    Continue,
+    Stop,
+}
+
+struct Actor {
+    session: Option<Session>,
+    turn: Option<tokio::task::JoinHandle<Option<Session>>>,
+    queued: VecDeque<Queued>,
+    shutting_down: bool,
+    root_thread_id: String,
+    interrupt: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Actor {
+    fn new(session: Session) -> Self {
+        Actor {
+            interrupt: session.interrupt_handle(),
+            root_thread_id: session.thread_id(),
+            session: Some(session),
+            turn: None,
+            queued: VecDeque::new(),
+            shutting_down: false,
+        }
+    }
+
+    async fn run(
+        mut self,
+        hub: Arc<SessionHub>,
+        mut commands: mpsc::UnboundedReceiver<crate::daemon::runtime::EngineCommand>,
+    ) {
+        use std::sync::atomic::Ordering;
+        loop {
+            if self.shutting_down && self.turn.is_none() {
+                break;
+            }
+            if self.turn.is_none() && !self.shutting_down && self.run_next_queued(&hub).await {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                cmd = commands.recv() => {
+                    let Some(cmd) = cmd else {
+                        if self.turn.is_none() { break; }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    };
+                    if self.handle_command(cmd, &hub).await == ActorStep::Stop {
+                        break;
+                    }
+                }
+                res = async {
+                    match &mut self.turn {
+                        Some(h) => Some(h.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.turn = None;
+                    hub.turn_active.store(false, Ordering::SeqCst);
+                    self.session = res.and_then(Result::ok).flatten();
+                    if self.session.is_none() {
+                        fail_queued(&mut self.queued, AttachError::Unavailable);
+                    }
+                    if let Some(s) = &self.session {
+                        let snap = build_snapshot(s, false).await;
+                        hub.send_snapshot(snap);
+                    }
+                    if self.shutting_down && self.session.is_some() {
+                        if let Some(s) = self.session.take() { s.shutdown().await; }
+                        break;
+                    }
+                }
+            }
+        }
+        fail_queued(&mut self.queued, AttachError::Unavailable);
+        if let Some(s) = self.session.take() {
+            s.shutdown().await;
+        }
+        hub.close();
+    }
+
+    async fn run_next_queued(&mut self, hub: &Arc<SessionHub>) -> bool {
+        let Some(next) = self.queued.pop_front() else {
+            return false;
+        };
+        match next {
+            Queued::Prompt { prompt, reply } => {
+                let result = start_turn(&mut self.session, &mut self.turn, hub, prompt);
+                let _ = reply.send(result);
+            }
+            Queued::Effect(eff) => handle_effect(&self.session, eff, hub).await,
+        }
+        true
+    }
+
+    fn prompt(
+        &mut self,
+        client_id: &str,
+        attach_id: Option<&str>,
+        prompt: String,
+        reply: oneshot::Sender<Result<(), AttachError>>,
+        hub: &Arc<SessionHub>,
+    ) {
+        if !is_driver(hub, client_id, attach_id) {
+            let _ = reply.send(Err(AttachError::NotAttached));
+        } else if self.turn.is_some() {
+            self.queued.push_back(Queued::Prompt { prompt, reply });
+        } else {
+            let result = start_turn(&mut self.session, &mut self.turn, hub, prompt);
+            let _ = reply.send(result);
+        }
+    }
+
+    async fn effect(
+        &mut self,
+        client_id: String,
+        attach_id: Option<String>,
+        effect: Effect,
+        hub: &Arc<SessionHub>,
+    ) {
+        use std::sync::atomic::Ordering;
+        if !is_driver(hub, &client_id, attach_id.as_deref()) {
+            return;
+        }
+        if matches!(effect, Effect::Interrupt) {
+            self.interrupt.store(true, Ordering::SeqCst);
+        } else if matches!(effect, Effect::Quit) {
+            if let Some(att) = attach_id {
+                let _ = hub.clear_driver_attach(&client_id, &att);
+            }
+        } else if self.turn.is_some() {
+            self.queued.push_back(Queued::Effect(effect));
+        } else {
+            handle_effect(&self.session, effect, hub).await;
+        }
+    }
+
+    async fn handle_command(
+        &mut self,
+        cmd: crate::daemon::runtime::EngineCommand,
+        hub: &Arc<SessionHub>,
+    ) -> ActorStep {
+        use crate::daemon::runtime::EngineCommand;
+        use std::sync::atomic::Ordering;
+        match cmd {
+            EngineCommand::Status { reply } => self.status(reply),
+            EngineCommand::Interrupt { now, reply } => self.interrupt_all(now, reply),
+            EngineCommand::Shutdown { reply } => return self.shutdown(reply, hub).await,
+            EngineCommand::SessionInit { reply } => self.session_init(reply, hub),
+            EngineCommand::SessionAttach {
+                client_id,
+                attach_id,
+                stream,
+                reply,
+            } => self.attach(client_id, attach_id, stream, reply, hub).await,
+            EngineCommand::SessionDetach {
+                client_id,
+                attach_id,
+            } => {
+                if let Some(att) = attach_id {
+                    let _ = hub.clear_driver_attach(&client_id, &att);
+                }
+            }
+            EngineCommand::SessionPrompt {
+                client_id,
+                attach_id,
+                prompt,
+                reply,
+            } => {
+                self.prompt(&client_id, attach_id.as_deref(), prompt, reply, hub);
+            }
+            EngineCommand::SessionInterrupt {
+                client_id,
+                attach_id,
+            } => {
+                if is_driver(hub, &client_id, attach_id.as_deref()) {
+                    self.interrupt.store(true, Ordering::SeqCst);
+                }
+            }
+            EngineCommand::SessionEffect {
+                client_id,
+                attach_id,
+                effect,
+            } => {
+                self.effect(client_id, attach_id, effect, hub).await;
+            }
+        }
+        ActorStep::Continue
+    }
+
+    fn status(&self, reply: oneshot::Sender<crate::daemon::runtime::EngineStatus>) {
+        let _ = reply.send(crate::daemon::runtime::EngineStatus {
+            root_thread_id: Some(self.root_thread_id.clone()),
+        });
+    }
+
+    fn interrupt_all(&self, now: bool, reply: oneshot::Sender<()>) {
+        use std::sync::atomic::Ordering;
+        // Both strengths set the session interrupt flag; `now` (pause
+        // --now) skips any soft wait, which has no separate path here.
+        let _ = now;
+        if let Some(s) = self.session.as_ref() {
+            s.request_interrupt();
+        }
+        self.interrupt.store(true, Ordering::SeqCst);
+        let _ = reply.send(());
+    }
+
+    async fn shutdown(&mut self, reply: oneshot::Sender<()>, hub: &Arc<SessionHub>) -> ActorStep {
+        self.shutting_down = true;
+        fail_queued(&mut self.queued, AttachError::Unavailable);
+        hub.close();
+        if self.turn.is_some() {
+            drop(reply);
+            return ActorStep::Continue;
+        }
+        if let Some(s) = self.session.take() {
+            s.shutdown().await;
+        }
+        let _ = reply.send(());
+        ActorStep::Stop
+    }
+
+    fn session_init(&self, reply: oneshot::Sender<Result<InitInfo, String>>, hub: &SessionHub) {
+        let _ = reply.send(Ok(InitInfo {
+            protocol_version: PROTOCOL_VERSION,
+            root_thread_id: self.root_thread_id.clone(),
+            turn_active: self.turn.is_some(),
+            driver_attached: hub.driver_attached(),
+        }));
+    }
+
+    async fn attach(
+        &mut self,
         client_id: String,
         attach_id: String,
         stream: DriverStream,
         reply: oneshot::Sender<Result<SessionSnapshot, AttachError>>,
-    },
-    Detach {
-        client_id: String,
-    },
-    Prompt {
-        client_id: String,
-        prompt: String,
-    },
-    Interrupt {
-        client_id: String,
-    },
-    Effect {
-        client_id: String,
-        effect: Effect,
-    },
-}
-
-enum Queued {
-    Prompt(String),
-    Effect(Effect),
-}
-
-fn is_driver(hub: &SessionHub, client_id: &str) -> bool {
-    // The hub is the ownership record the actor mirrors.
-    hub.driver_is(client_id)
-}
-
-impl SessionHub {
-    pub fn driver_is(&self, client_id: &str) -> bool {
-        matches!(&self.lock().driver, Some((id, _, _)) if id == client_id)
-    }
-
-    /// The current attach id for `client_id`, if it drives.
-    pub fn driver_attach(&self, client_id: &str) -> Option<(String, String, DriverStream)> {
-        match &self.lock().driver {
-            Some((id, att, tx)) if id == client_id => Some((id.clone(), att.clone(), tx.clone())),
-            _ => None,
+        hub: &Arc<SessionHub>,
+    ) {
+        match hub.set_driver(&client_id, &attach_id, stream) {
+            Ok(()) => {
+                let snap = match &self.session {
+                    Some(s) => build_snapshot(s, self.turn.is_some()).await,
+                    None => SessionSnapshot {
+                        root_thread_id: self.root_thread_id.clone(),
+                        ..Default::default()
+                    },
+                };
+                let _ = reply.send(Ok(snap));
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
         }
     }
 }
@@ -417,165 +655,11 @@ impl SessionHub {
 pub(crate) async fn run_actor(
     mut session: Session,
     hub: Arc<SessionHub>,
-    mut commands: mpsc::UnboundedReceiver<crate::daemon::runtime::EngineCommand>,
+    commands: mpsc::UnboundedReceiver<crate::daemon::runtime::EngineCommand>,
 ) {
-    use crate::daemon::runtime::EngineCommand;
-    use std::sync::atomic::Ordering;
     session.set_ui_sink(Box::new(HubSink { hub: hub.clone() }));
     let _ = session.resume_pending_jobs().await;
-    let interrupt = session.interrupt_handle();
-    let root_thread_id = session.thread_id();
-    let mut session_opt: Option<Session> = Some(session);
-    let mut turn: Option<tokio::task::JoinHandle<Option<Session>>> = None;
-    let mut queued: VecDeque<Queued> = VecDeque::new();
-    let mut shutting_down = false;
-    loop {
-        if shutting_down && turn.is_none() {
-            break;
-        }
-        if turn.is_none() {
-            if let Some(next) = queued.pop_front() {
-                match next {
-                    Queued::Prompt(prompt) => {
-                        start_turn(&mut session_opt, &mut turn, &hub, prompt);
-                    }
-                    Queued::Effect(eff) => {
-                        handle_effect(&session_opt, eff, &hub).await;
-                    }
-                }
-                continue;
-            }
-        }
-        tokio::select! {
-            biased;
-            cmd = commands.recv() => {
-                let Some(cmd) = cmd else {
-                    if turn.is_none() { break; }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    continue;
-                };
-                match cmd {
-                    EngineCommand::Status { reply } => {
-                        let _ = reply.send(crate::daemon::runtime::EngineStatus {
-                            root_thread_id: Some(root_thread_id.clone()),
-                        });
-                    }
-                    EngineCommand::Interrupt { now, reply } => {
-                        // Both strengths set the session interrupt flag;
-                        // `now` (pause --now) skips any soft wait, which
-                        // the in-process actor has no separate wait for.
-                        let _ = now;
-                        if let Some(s) = session_opt.as_ref() { s.request_interrupt(); }
-                        interrupt.store(true, Ordering::SeqCst);
-                        let _ = reply.send(());
-                    }
-                    EngineCommand::Shutdown { reply } => {
-                        shutting_down = true;
-                        hub.close();
-                        if turn.is_none() {
-                            if let Some(s) = session_opt.take() { s.shutdown().await; }
-                            let _ = reply.send(());
-                            return;
-                        }
-                        drop(reply);
-                    }
-                    EngineCommand::SessionInit { reply } => {
-                        let _ = reply.send(Ok(InitInfo {
-                            protocol_version: PROTOCOL_VERSION,
-                            root_thread_id: root_thread_id.clone(),
-                            turn_active: turn.is_some(),
-                            driver_attached: hub.driver_attached(),
-                        }));
-                    }
-                    EngineCommand::SessionAttach { client_id, attach_id, stream, reply } => {
-                        match hub.set_driver(&client_id, &attach_id, stream) {
-                            Ok(()) => {
-                                let snap = match &session_opt {
-                                    Some(s) => build_snapshot(s, turn.is_some()).await,
-                                    None => SessionSnapshot { root_thread_id: root_thread_id.clone(), ..Default::default() },
-                                };
-                                let _ = reply.send(Ok(snap));
-                            }
-                            Err(e) => { let _ = reply.send(Err(e)); }
-                        }
-                    }
-                    EngineCommand::SessionDetach { client_id, attach_id } => {
-                        // Attach-scoped only: a stale detach (queued
-                        // before a reconnect reused this client id)
-                        // must never clear the newer attach. A missing
-                        // id never matches (fail closed, no clear) —
-                        // the disconnect path passes the conn's own
-                        // attach id, so cleanup still works.
-                        if let Some(att) = attach_id {
-                            hub.clear_driver_attach(&client_id, &att);
-                        }
-                    }
-                    EngineCommand::SessionPrompt { client_id, prompt, reply } => {
-                        if is_driver(&hub, &client_id) {
-                            if turn.is_some() || session_opt.is_none() {
-                                queued.push_back(Queued::Prompt(prompt));
-                            } else {
-                                start_turn(&mut session_opt, &mut turn, &hub, prompt);
-                            }
-                            let _ = reply.send(Ok(()));
-                        } else {
-                            // Fail closed, never silently drop: the
-                            // conn layer awaits this ack before its
-                            // `accepted: true` reply, so a rejected
-                            // prompt surfaces as an error to the client.
-                            let _ = reply.send(Err(AttachError::NotAttached));
-                        }
-                    }
-                    EngineCommand::SessionInterrupt { client_id } => {
-                        if is_driver(&hub, &client_id) {
-                            interrupt.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    EngineCommand::SessionEffect { client_id, effect } => {
-                        if is_driver(&hub, &client_id) {
-                            if turn.is_some() && !matches!(effect, Effect::Interrupt | Effect::Quit) {
-                                queued.push_back(Queued::Effect(effect));
-                            } else if matches!(effect, Effect::Interrupt) {
-                                interrupt.store(true, Ordering::SeqCst);
-                            } else if matches!(effect, Effect::Quit) {
-                                // Driver-scoped inside the actor (the
-                                // sender was just verified as driver):
-                                // release only this attach's ownership,
-                                // never a newer re-attach's.
-                                if let Some((_, att, _)) = hub.driver_attach(&client_id) {
-                                    hub.clear_driver_attach(&client_id, &att);
-                                }
-                            } else {
-                                handle_effect(&session_opt, effect, &hub).await;
-                            }
-                        }
-                    }
-                }
-            }
-            res = async {
-                match &mut turn {
-                    Some(h) => Some(h.await),
-                    None => std::future::pending().await,
-                }
-            } => {
-                turn = None;
-                hub.turn_active.store(false, Ordering::SeqCst);
-                session_opt = res.and_then(Result::ok).flatten();
-                if let Some(s) = &session_opt {
-                    let snap = build_snapshot(s, false).await;
-                    hub.send_snapshot(snap);
-                }
-                if shutting_down && session_opt.is_some() {
-                    if let Some(s) = session_opt.take() { s.shutdown().await; }
-                    return;
-                }
-            }
-        }
-    }
-    if let Some(s) = session_opt.take() {
-        s.shutdown().await;
-    }
-    hub.close();
+    Actor::new(session).run(hub, commands).await;
 }
 
 fn start_turn(
@@ -583,21 +667,23 @@ fn start_turn(
     turn: &mut Option<tokio::task::JoinHandle<Option<Session>>>,
     hub: &Arc<SessionHub>,
     prompt: String,
-) {
+) -> Result<(), AttachError> {
     use std::sync::atomic::Ordering;
-    if let Some(mut session) = session_opt.take() {
-        hub.turn_active.store(true, Ordering::SeqCst);
-        let hub2 = hub.clone();
-        *turn = Some(tokio::task::spawn_local(async move {
-            if let Err(e) = session.send_and_drive(&prompt).await {
-                hub2.send_ui(UiEventWire::Notice {
-                    text: format!("turn failed: {e}"),
-                });
-                hub2.send_ui(UiEventWire::TurnFinished);
-            }
-            Some(session)
-        }));
-    }
+    let Some(mut session) = session_opt.take() else {
+        return Err(AttachError::Unavailable);
+    };
+    hub.turn_active.store(true, Ordering::SeqCst);
+    let hub2 = hub.clone();
+    *turn = Some(tokio::task::spawn_local(async move {
+        if let Err(e) = session.send_and_drive(&prompt).await {
+            hub2.send_ui(UiEventWire::Notice {
+                text: format!("turn failed: {e}"),
+            });
+            hub2.send_ui(UiEventWire::TurnFinished);
+        }
+        Some(session)
+    }));
+    Ok(())
 }
 
 /// Idle-effect handling against the daemon session. Mirrors the
@@ -688,5 +774,12 @@ pub fn attach_error_code(e: AttachError) -> ErrorCode {
     }
 }
 
-pub use super::session_conn::{detach_on_disconnect, dispatch_session, Attached, ConnWriter};
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;
+
+pub use super::session_conn::{
+    detach_on_disconnect, dispatch_session, handle_session_request, Attached, ConnWriter,
+    DispatchOutcome,
+};
 use super::snapshot::build_snapshot;

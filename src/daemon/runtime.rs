@@ -69,14 +69,17 @@ pub(crate) enum EngineCommand {
     },
     SessionPrompt {
         client_id: String,
+        attach_id: Option<String>,
         prompt: String,
         reply: oneshot::Sender<Result<(), super::session::AttachError>>,
     },
     SessionInterrupt {
         client_id: String,
+        attach_id: Option<String>,
     },
     SessionEffect {
         client_id: String,
+        attach_id: Option<String>,
         effect: crate::tui::Effect,
     },
 }
@@ -189,43 +192,46 @@ impl EngineControl {
         });
     }
 
-    /// Queue a prompt and wait for the actor's verdict. A rejected
-    /// prompt (stale/non-driver) returns `Err` so the connection can
-    /// fail closed with an error reply instead of the actor silently
-    /// dropping it (the QA #36 reconnect flake: a stale detach cleared
-    /// the fresh driver registration before the first prompt arrived).
-    pub async fn session_prompt(
+    /// Enqueue a prompt in connection order and return its actor verdict.
+    /// The caller awaits the verdict independently so later frames (most
+    /// importantly `approval.decide`) remain readable while a turn runs.
+    pub fn session_prompt(
         &self,
         client_id: &str,
+        attach_id: Option<&str>,
         prompt: &str,
-    ) -> Result<(), super::session::AttachError> {
+    ) -> Result<
+        oneshot::Receiver<Result<(), super::session::AttachError>>,
+        super::session::AttachError,
+    > {
         let (reply, rx) = oneshot::channel();
-        if self
-            .tx
+        self.tx
             .send(EngineCommand::SessionPrompt {
                 client_id: client_id.to_string(),
+                attach_id: attach_id.map(str::to_string),
                 prompt: prompt.to_string(),
                 reply,
             })
-            .is_err()
-        {
-            return Err(super::session::AttachError::Unavailable);
-        }
-        match rx.await {
-            Ok(result) => result,
-            Err(_) => Err(super::session::AttachError::Unavailable),
-        }
+            .map_err(|_| super::session::AttachError::Unavailable)?;
+        Ok(rx)
     }
 
-    pub fn session_interrupt(&self, client_id: &str) {
+    pub fn session_interrupt(&self, client_id: &str, attach_id: Option<&str>) {
         let _ = self.tx.send(EngineCommand::SessionInterrupt {
             client_id: client_id.to_string(),
+            attach_id: attach_id.map(str::to_string),
         });
     }
 
-    pub fn session_effect(&self, client_id: &str, effect: crate::tui::Effect) {
+    pub fn session_effect(
+        &self,
+        client_id: &str,
+        attach_id: Option<&str>,
+        effect: crate::tui::Effect,
+    ) {
         let _ = self.tx.send(EngineCommand::SessionEffect {
             client_id: client_id.to_string(),
+            attach_id: attach_id.map(str::to_string),
             effect,
         });
     }

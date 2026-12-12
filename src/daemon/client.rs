@@ -175,7 +175,20 @@ pub fn reply_value(frames: &[ResponseEnvelope]) -> Result<serde_json::Value, Cli
 
 use crate::daemon::protocol::{ApprovalRequestView, EffectWire, SessionSnapshot};
 use crate::tui::{Effect, UiEvent};
+use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
+
+/// Command kind correlated with a post-handshake daemon error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionCommandKind {
+    Prompt,
+    Interrupt,
+    Effect,
+    Detach,
+    ApprovalDecision,
+    Unknown,
+}
 
 /// One pushed frame from the daemon session actor.
 #[derive(Clone, Debug)]
@@ -183,6 +196,11 @@ pub enum SessionEvent {
     Ui(UiEvent),
     Approval(ApprovalRequestView),
     Snapshot(SessionSnapshot),
+    Error {
+        command: SessionCommandKind,
+        code: ErrorCode,
+        message: String,
+    },
 }
 
 /// A connected, attached TUI session client (slice 6). Outbound
@@ -193,7 +211,10 @@ pub struct SessionClient {
     pub events: mpsc::UnboundedReceiver<SessionEvent>,
     client_id: String,
     attach_id: String,
+    pending: PendingRequests,
 }
+
+type PendingRequests = Arc<std::sync::Mutex<HashMap<String, SessionCommandKind>>>;
 
 impl fmt::Debug for SessionClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -203,6 +224,41 @@ impl fmt::Debug for SessionClient {
 
 fn new_frame_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+fn command_kind(cmd: &Request) -> SessionCommandKind {
+    match cmd {
+        Request::SessionPrompt { .. } => SessionCommandKind::Prompt,
+        Request::SessionInterrupt { .. } => SessionCommandKind::Interrupt,
+        Request::SessionEffect { .. } => SessionCommandKind::Effect,
+        Request::SessionDetach { .. } => SessionCommandKind::Detach,
+        Request::ApprovalDecide { .. } => SessionCommandKind::ApprovalDecision,
+        _ => SessionCommandKind::Unknown,
+    }
+}
+
+fn lock_pending(
+    pending: &PendingRequests,
+) -> std::sync::MutexGuard<'_, HashMap<String, SessionCommandKind>> {
+    match pending.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn send_tracked(
+    tx: &mpsc::UnboundedSender<RequestEnvelope>,
+    pending: &PendingRequests,
+    cmd: Request,
+) -> Result<(), ClientError> {
+    let env = RequestEnvelope::new(new_frame_id(), cmd);
+    let id = env.id.clone();
+    lock_pending(pending).insert(id.clone(), command_kind(&env.cmd));
+    if tx.send(env).is_err() {
+        lock_pending(pending).remove(&id);
+        return Err(ClientError::Transport);
+    }
+    Ok(())
 }
 
 impl SessionClient {
@@ -219,6 +275,8 @@ impl SessionClient {
         let (req_tx, mut req_rx) = mpsc::unbounded_channel::<RequestEnvelope>();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<SessionEvent>();
         let (hs_tx, hs_rx) = oneshot::channel::<Result<SessionSnapshot, ClientError>>();
+        let pending: PendingRequests = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let reader_pending = Arc::clone(&pending);
         tokio::spawn(async move {
             let mut writer = writer;
             while let Some(env) = req_rx.recv().await {
@@ -236,7 +294,7 @@ impl SessionClient {
             // The reader correlates the handshake by kind: the first
             // Reply/Error after connect is the attach answer (nothing
             // else is sent before attaching).
-            session_reader_loop(reader, hs_tx, ev_tx).await;
+            session_reader_loop(reader, hs_tx, ev_tx, reader_pending).await;
         });
         let env = RequestEnvelope::new(
             attach_id.clone(),
@@ -252,20 +310,20 @@ impl SessionClient {
                 events: ev_rx,
                 client_id: client_id.to_string(),
                 attach_id: attach_id.clone(),
+                pending,
             },
             snapshot,
         ))
     }
 
     fn send_cmd(&self, cmd: Request) -> Result<(), ClientError> {
-        self.tx
-            .send(RequestEnvelope::new(new_frame_id(), cmd))
-            .map_err(|_| ClientError::Transport)
+        send_tracked(&self.tx, &self.pending, cmd)
     }
 
     pub fn prompt(&self, prompt: &str) -> Result<(), ClientError> {
         self.send_cmd(Request::SessionPrompt {
             client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
             prompt: prompt.to_string(),
         })
     }
@@ -273,12 +331,14 @@ impl SessionClient {
     pub fn interrupt(&self) -> Result<(), ClientError> {
         self.send_cmd(Request::SessionInterrupt {
             client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
         })
     }
 
     pub fn effect(&self, effect: &Effect) -> Result<(), ClientError> {
         self.send_cmd(Request::SessionEffect {
             client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
             effect: EffectWire::from(effect),
         })
     }
@@ -287,6 +347,7 @@ impl SessionClient {
     pub fn decide(&self, request: &ApprovalRequestView, allow: bool) -> Result<(), ClientError> {
         self.send_cmd(Request::ApprovalDecide {
             client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
             request_id: request.request_id.clone(),
             bound_hash: request.bound_hash.clone(),
             allow,
@@ -306,6 +367,7 @@ impl SessionClient {
             tx: self.tx.clone(),
             client_id: self.client_id.clone(),
             attach_id: self.attach_id.clone(),
+            pending: Arc::clone(&self.pending),
         }
     }
 }
@@ -316,18 +378,18 @@ pub struct SessionClientHandle {
     tx: mpsc::UnboundedSender<RequestEnvelope>,
     client_id: String,
     attach_id: String,
+    pending: PendingRequests,
 }
 
 impl SessionClientHandle {
     fn send_cmd(&self, cmd: Request) -> Result<(), ClientError> {
-        self.tx
-            .send(RequestEnvelope::new(new_frame_id(), cmd))
-            .map_err(|_| ClientError::Transport)
+        send_tracked(&self.tx, &self.pending, cmd)
     }
 
     pub fn prompt(&self, prompt: &str) -> Result<(), ClientError> {
         self.send_cmd(Request::SessionPrompt {
             client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
             prompt: prompt.to_string(),
         })
     }
@@ -335,12 +397,14 @@ impl SessionClientHandle {
     pub fn interrupt(&self) -> Result<(), ClientError> {
         self.send_cmd(Request::SessionInterrupt {
             client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
         })
     }
 
     pub fn effect(&self, effect: &Effect) -> Result<(), ClientError> {
         self.send_cmd(Request::SessionEffect {
             client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
             effect: EffectWire::from(effect),
         })
     }
@@ -353,17 +417,13 @@ impl SessionClientHandle {
     }
 
     pub fn decide(&self, request: &ApprovalRequestView, allow: bool) -> Result<(), ClientError> {
-        self.tx
-            .send(RequestEnvelope::new(
-                new_frame_id(),
-                Request::ApprovalDecide {
-                    client_id: self.client_id.clone(),
-                    request_id: request.request_id.clone(),
-                    bound_hash: request.bound_hash.clone(),
-                    allow,
-                },
-            ))
-            .map_err(|_| ClientError::Transport)
+        self.send_cmd(Request::ApprovalDecide {
+            client_id: self.client_id.clone(),
+            attach_id: Some(self.attach_id.clone()),
+            request_id: request.request_id.clone(),
+            bound_hash: request.bound_hash.clone(),
+            allow,
+        })
     }
 }
 
@@ -371,6 +431,7 @@ async fn session_reader_loop(
     mut reader: BufReader<OwnedReadHalf>,
     mut handshake: Option<oneshot::Sender<Result<SessionSnapshot, ClientError>>>,
     events: mpsc::UnboundedSender<SessionEvent>,
+    pending: PendingRequests,
 ) {
     loop {
         let frame = match read_frame_from(&mut reader).await {
@@ -398,12 +459,26 @@ async fn session_reader_loop(
                     let parsed = serde_json::from_value::<SessionSnapshot>(result)
                         .map_err(|_| ClientError::Protocol);
                     let _ = hs.send(parsed);
+                } else {
+                    lock_pending(&pending).remove(&frame.id);
                 }
-                // Later replies are command acks: not session events.
             }
             Response::Error { code, message } => {
                 if let Some(hs) = handshake.take() {
                     let _ = hs.send(Err(ClientError::Daemon { code, message }));
+                    return;
+                }
+                let command = lock_pending(&pending)
+                    .remove(&frame.id)
+                    .unwrap_or(SessionCommandKind::Unknown);
+                if events
+                    .send(SessionEvent::Error {
+                        command,
+                        code,
+                        message,
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }

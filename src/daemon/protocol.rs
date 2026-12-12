@@ -97,11 +97,8 @@ pub enum Request {
     /// Ask the daemon to stop (clean drain).
     #[serde(rename = "shutdown")]
     Shutdown,
-    // --- TUI session driving (T01 slice 6). A TUI client attaches as
-    // the single turn-driving owner, sends prompts/idle effects, and
-    // receives `Ui`/`Snapshot`/`ApprovalRequest` frames on the attach
-    // request id. Disconnecting never stops the daemon or its root
-    // session; re-attaching resumes the same session.
+    // --- TUI session driving (T01 slice 6): one turn-driving owner,
+    // frames on the attach id; disconnect/re-attach preserves the session.
     /// Handshake/probe only: reports the daemon can drive a session
     /// (and its protocol version) without claiming driver ownership.
     #[serde(rename = "session.init")]
@@ -109,36 +106,47 @@ pub enum Request {
     /// Claim turn-driving ownership and stream `UiEvent`s.
     #[serde(rename = "session.attach")]
     SessionAttach { client_id: String },
-    /// Release ownership (the session itself survives). Carries the
-    /// attach id from the attach reply so a stale detach (queued
-    /// before a reconnect reused the same client id) can never clear
-    /// the newer attach's ownership. `#[serde(default)]` keeps the
-    /// older field-less frame decodable; the daemon treats a missing
-    /// id as never-matching (fail closed, no clear).
+    /// Release ownership (the session survives). A stale attach id
+    /// cannot clear a newer reconnect. A missing id falls back only to
+    /// this connection's attach; the reply reports the actual outcome.
     #[serde(rename = "session.detach")]
     SessionDetach {
         client_id: String,
         #[serde(default)]
         attach_id: Option<String>,
     },
-    /// Queue/send one user prompt (serialized server-side).
+    /// Queue/send one user prompt (serialized server-side). The current
+    /// attach id is required; an omitted or superseded id is rejected.
     #[serde(rename = "session.prompt")]
-    SessionPrompt { client_id: String, prompt: String },
+    SessionPrompt {
+        client_id: String,
+        #[serde(default)]
+        attach_id: Option<String>,
+        prompt: String,
+    },
     /// Interrupt the streaming turn (between events, as in-process).
     #[serde(rename = "session.interrupt")]
-    SessionInterrupt { client_id: String },
+    SessionInterrupt {
+        client_id: String,
+        #[serde(default)]
+        attach_id: Option<String>,
+    },
     /// A non-turn `Effect` (persist model, stop child, …) to apply
     /// against the daemon session while it is idle.
     #[serde(rename = "session.effect")]
     SessionEffect {
         client_id: String,
+        #[serde(default)]
+        attach_id: Option<String>,
         effect: EffectWire,
     },
-    /// Answer a correlated approval request. Carries the request id
-    /// and bound hash, never a bare boolean alone.
+    /// Answer a correlated approval request. Carries the request id,
+    /// bound hash and current attach id, never a bare boolean alone.
     #[serde(rename = "approval.decide")]
     ApprovalDecide {
         client_id: String,
+        #[serde(default)]
+        attach_id: Option<String>,
         request_id: String,
         bound_hash: String,
         allow: bool,

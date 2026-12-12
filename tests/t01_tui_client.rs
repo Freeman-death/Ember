@@ -18,10 +18,12 @@
 use ember::agent::Session;
 use ember::approver::PolicyApprover;
 use ember::config::{AppConfig, BudgetConfig};
-use ember::daemon::client::{probe_session, ClientError, SessionClient, SessionEvent};
+use ember::daemon::client::{
+    probe_session, ClientError, ControlClient, SessionClient, SessionEvent,
+};
 use ember::daemon::protocol::{
-    ApprovalRequestView, ErrorCode, Request, RequestEnvelope, Response, ResponseEnvelope,
-    UiEventWire, PROTOCOL_VERSION,
+    ApprovalRequestView, EffectWire, ErrorCode, Request, RequestEnvelope, Response,
+    ResponseEnvelope, UiEventWire, PROTOCOL_VERSION,
 };
 use ember::tui::{UiEvent, UiSink, UsageExtra};
 use std::io::{Read, Write};
@@ -260,6 +262,93 @@ fn spawn_mismatch_server(path: &Path) {
             let _ = stream.flush();
         }
     });
+}
+
+async fn raw_reply(raw: &mut ControlClient, id: &str) -> ResponseEnvelope {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(remaining, raw.read_frame())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for raw reply {id}"))
+            .expect("raw reply frame");
+        if frame.id == id && matches!(frame.body, Response::Reply { .. } | Response::Error { .. }) {
+            return frame;
+        }
+    }
+}
+
+async fn raw_command(raw: &mut ControlClient, env: RequestEnvelope) -> ResponseEnvelope {
+    let id = env.id.clone();
+    raw.send(&env).await.expect("send raw command");
+    raw_reply(raw, &id).await
+}
+
+async fn raw_attach(sock: &Path, client_id: &str, attach_id: &str) -> ControlClient {
+    let mut raw = ControlClient::connect(sock).await.expect("raw connect");
+    let reply = raw_command(
+        &mut raw,
+        RequestEnvelope::new(
+            attach_id,
+            Request::SessionAttach {
+                client_id: client_id.to_string(),
+            },
+        ),
+    )
+    .await;
+    assert!(
+        matches!(reply.body, Response::Reply { .. }),
+        "raw attach {attach_id} failed: {reply:?}"
+    );
+    raw
+}
+
+fn assert_raw_error(frame: &ResponseEnvelope, id: &str, code: ErrorCode) {
+    assert_eq!(frame.id, id, "error correlation: {frame:?}");
+    match frame.body {
+        Response::Error { code: got, .. } => assert_eq!(got, code, "{frame:?}"),
+        _ => panic!("expected {code:?} for {id}, got {frame:?}"),
+    }
+}
+
+fn detached_outcome(frame: &ResponseEnvelope) -> bool {
+    match &frame.body {
+        Response::Reply { result } => result["detached"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("detach reply has no detached boolean: {frame:?}")),
+        _ => panic!("detach did not reply: {frame:?}"),
+    }
+}
+
+async fn raw_prompt_completes(raw: &mut ControlClient, id: &str, client_id: &str, attach_id: &str) {
+    raw.send(&RequestEnvelope::new(
+        id,
+        Request::SessionPrompt {
+            client_id: client_id.to_string(),
+            attach_id: Some(attach_id.to_string()),
+            prompt: format!("prompt {id}"),
+        },
+    ))
+    .await
+    .expect("raw prompt");
+    let mut accepted = false;
+    let mut finished = false;
+    while !accepted || !finished {
+        let frame = tokio::time::timeout(Duration::from_secs(20), raw.read_frame())
+            .await
+            .expect("raw prompt timeout")
+            .expect("raw prompt frame");
+        match frame.body {
+            Response::Reply { .. } if frame.id == id => accepted = true,
+            Response::Ui {
+                event: UiEventWire::TurnFinished,
+            } => finished = true,
+            Response::Error { code, message } => {
+                panic!("raw prompt {id} failed: {code:?}: {message}")
+            }
+            _ => {}
+        }
+    }
 }
 
 // ------------------------------------------------------------------ tests
@@ -537,6 +626,118 @@ fn approval_bound_hash_roundtrip() {
     );
 }
 
+/// A second prompt pipelined behind an approval must not prevent the
+/// connection from reading the decision that releases the engine thread.
+#[test]
+fn pipelined_prompt_during_approval_completes_both_turns() {
+    let dir = short_data_dir("approval-pipeline");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("daemon workspace");
+    let daemon = spawn_daemon_in(
+        dir.path(),
+        Some(&workspace),
+        &[
+            ("EMBER_PERMISSION_MODE", "ask"),
+            (
+                "EMBER_WORKSPACE",
+                workspace.to_str().expect("utf8 workspace"),
+            ),
+        ],
+    );
+    let sock = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let mut raw = ControlClient::connect(&sock).await.expect("raw connect");
+        raw.send(&RequestEnvelope::new(
+            "pipeline-attach",
+            Request::SessionAttach {
+                client_id: "tui-pipeline".to_string(),
+            },
+        ))
+        .await
+        .expect("attach");
+        let attach = tokio::time::timeout(Duration::from_secs(10), raw.read_frame())
+            .await
+            .expect("attach reply timeout")
+            .expect("attach reply");
+        assert!(matches!(attach.body, Response::Reply { .. }), "{attach:?}");
+
+        raw.send(&RequestEnvelope::new(
+            "pipeline-prompt-1",
+            Request::SessionPrompt {
+                client_id: "tui-pipeline".to_string(),
+                attach_id: Some("pipeline-attach".to_string()),
+                prompt: "write file pipelined.txt".to_string(),
+            },
+        ))
+        .await
+        .expect("first prompt");
+        let request = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(20), raw.read_frame())
+                .await
+                .expect("approval request timeout")
+                .expect("approval request frame");
+            match frame.body {
+                Response::ApprovalRequest { request } => break request,
+                Response::Error { code, message } => {
+                    panic!("first prompt failed before approval: {code:?}: {message}")
+                }
+                _ => {}
+            }
+        };
+
+        // Do not wait for prompt 2's acknowledgement: the decision is
+        // immediately behind it on the same sequential connection.
+        raw.send(&RequestEnvelope::new(
+            "pipeline-prompt-2",
+            Request::SessionPrompt {
+                client_id: "tui-pipeline".to_string(),
+                attach_id: Some("pipeline-attach".to_string()),
+                prompt: "hello queued behind approval".to_string(),
+            },
+        ))
+        .await
+        .expect("pipeline second prompt");
+        raw.send(&RequestEnvelope::new(
+            "pipeline-decide",
+            Request::ApprovalDecide {
+                client_id: "tui-pipeline".to_string(),
+                attach_id: Some("pipeline-attach".to_string()),
+                request_id: request.request_id,
+                bound_hash: request.bound_hash,
+                allow: true,
+            },
+        ))
+        .await
+        .expect("pipeline approval decision");
+
+        let mut finished = 0;
+        let mut decided = false;
+        let mut second_accepted = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while finished < 2 || !decided || !second_accepted {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let frame = tokio::time::timeout(remaining, raw.read_frame())
+                .await
+                .expect("pipelined turns/decision timed out")
+                .expect("pipelined response frame");
+            match frame.body {
+                Response::Reply { .. } if frame.id == "pipeline-prompt-2" => {
+                    second_accepted = true;
+                }
+                Response::Reply { .. } if frame.id == "pipeline-decide" => decided = true,
+                Response::Ui {
+                    event: UiEventWire::TurnFinished,
+                } => finished += 1,
+                Response::Error { code, message } => {
+                    panic!("pipelined command failed: {} {code:?}: {message}", frame.id)
+                }
+                _ => {}
+            }
+        }
+    });
+    stop_daemon(daemon);
+}
+
 /// One driver at a time: a second attach while the first holds the
 /// session is rejected with `SessionBusy`, never queued silently.
 #[test]
@@ -568,6 +769,304 @@ fn second_driver_rejected() {
             "first driver's turn completed: {evs:?}"
         );
         let _ = first.detach();
+    });
+    stop_daemon(daemon);
+}
+
+/// A superseded connection cannot operate a newer attachment that
+/// reused its client id, including through Quit or disconnect cleanup.
+#[test]
+fn stale_attach_frames_cannot_control_new_driver() {
+    let dir = short_data_dir("stale-frames");
+    let daemon = spawn_daemon(dir.path(), &[("EMBER_PERMISSION_MODE", "deny")]);
+    let sock = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let mut stale = raw_attach(&sock, "tui-stale-frames", "stale-a1").await;
+        let mut live = raw_attach(&sock, "tui-stale-frames", "live-a2").await;
+
+        let requests = [
+            Request::SessionPrompt {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: Some("stale-a1".to_string()),
+                prompt: "stale prompt must not run".to_string(),
+            },
+            Request::SessionInterrupt {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: Some("stale-a1".to_string()),
+            },
+            Request::SessionEffect {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: Some("stale-a1".to_string()),
+                effect: EffectWire::NewThread,
+            },
+            Request::SessionEffect {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: Some("stale-a1".to_string()),
+                effect: EffectWire::Quit,
+            },
+            Request::ApprovalDecide {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: Some("stale-a1".to_string()),
+                request_id: "stale-approval".to_string(),
+                bound_hash: "stale-hash".to_string(),
+                allow: true,
+            },
+        ];
+        for (index, cmd) in requests.into_iter().enumerate() {
+            let id = format!("stale-command-{index}");
+            let reply = raw_command(&mut stale, RequestEnvelope::new(&id, cmd)).await;
+            assert_raw_error(&reply, &id, ErrorCode::NotAttached);
+        }
+
+        // A missing attach id never falls back to the connection's own
+        // attach for control frames (only `session.detach` has that
+        // compatibility fallback), so these fail closed too.
+        let missing_id = [
+            Request::SessionPrompt {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: None,
+                prompt: "unscoped prompt must not run".to_string(),
+            },
+            Request::SessionInterrupt {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: None,
+            },
+            Request::SessionEffect {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: None,
+                effect: EffectWire::NewThread,
+            },
+            Request::ApprovalDecide {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: None,
+                request_id: "unscoped-approval".to_string(),
+                bound_hash: "unscoped-hash".to_string(),
+                allow: true,
+            },
+        ];
+        for (index, cmd) in missing_id.into_iter().enumerate() {
+            let id = format!("unscoped-command-{index}");
+            let reply = raw_command(&mut stale, RequestEnvelope::new(&id, cmd)).await;
+            assert_raw_error(&reply, &id, ErrorCode::NotAttached);
+        }
+
+        // EOF on the superseded connection is attach-scoped too.
+        drop(stale);
+        live.send(&RequestEnvelope::new(
+            "live-after-stale",
+            Request::SessionPrompt {
+                client_id: "tui-stale-frames".to_string(),
+                attach_id: Some("live-a2".to_string()),
+                prompt: "live attachment survives".to_string(),
+            },
+        ))
+        .await
+        .expect("live prompt");
+        let mut accepted = false;
+        let mut finished = false;
+        while !accepted || !finished {
+            let frame = tokio::time::timeout(Duration::from_secs(20), live.read_frame())
+                .await
+                .expect("live turn timeout")
+                .expect("live frame");
+            match frame.body {
+                Response::Reply { .. } if frame.id == "live-after-stale" => accepted = true,
+                Response::Ui {
+                    event: UiEventWire::TurnFinished,
+                } => finished = true,
+                Response::Error { code, message } => {
+                    panic!("live prompt failed: {code:?}: {message}")
+                }
+                _ => {}
+            }
+        }
+    });
+    stop_daemon(daemon);
+}
+
+/// The real reconnect sequence: a stale detach is already in flight
+/// when the same client id re-attaches; it must report no release and
+/// leave the new attach driving.
+#[test]
+fn stale_detach_in_flight_does_not_evict_reconnected_attach() {
+    let dir = short_data_dir("stale-detach-flight");
+    let daemon = spawn_daemon(dir.path(), &[("EMBER_PERMISSION_MODE", "deny")]);
+    let sock = wait_for_socket(dir.path());
+    rt().block_on(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let stale_stream = tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("stale connect");
+        let (read, mut write) = stale_stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let attach = ember::daemon::protocol::to_line(&RequestEnvelope::new(
+            "flight-a1",
+            Request::SessionAttach {
+                client_id: "tui-flight".to_string(),
+            },
+        ))
+        .expect("encode attach");
+        write
+            .write_all(attach.as_bytes())
+            .await
+            .expect("write attach");
+        let attach_reply = lines
+            .next_line()
+            .await
+            .expect("attach read")
+            .expect("attach line");
+        assert!(
+            attach_reply.contains(r#""kind":"reply""#),
+            "stale attach reply: {attach_reply}"
+        );
+
+        // Queue a partial stale-detach frame on A1, attach A2, then
+        // deliver the terminating newline so the stale frame is
+        // processed only after A2 owns the session.
+        let detach = ember::daemon::protocol::to_line(&RequestEnvelope::new(
+            "flight-stale-detach",
+            Request::SessionDetach {
+                client_id: "tui-flight".to_string(),
+                attach_id: Some("flight-a1".to_string()),
+            },
+        ))
+        .expect("encode detach");
+        let (body, newline) = detach.as_bytes().split_at(detach.len() - 1);
+        write
+            .write_all(body)
+            .await
+            .expect("queue stale detach body");
+        write.flush().await.expect("flush stale detach body");
+
+        let mut live = raw_attach(&sock, "tui-flight", "flight-a2").await;
+        write
+            .write_all(newline)
+            .await
+            .expect("deliver stale detach");
+        write.flush().await.expect("flush stale detach");
+        let reply = lines
+            .next_line()
+            .await
+            .expect("stale detach read")
+            .expect("stale detach line");
+        let reply: ResponseEnvelope = serde_json::from_str(&reply).expect("stale detach parses");
+        assert!(
+            !detached_outcome(&reply),
+            "stale detach must report that it released nothing: {reply:?}"
+        );
+        raw_prompt_completes(&mut live, "flight-live-prompt", "tui-flight", "flight-a2").await;
+    });
+    stop_daemon(daemon);
+}
+
+/// Missing detach ids only use the same connection's attach, and a
+/// successful explicit detach reports true and aborts that attachment.
+#[test]
+fn detach_outcome_missing_id_and_same_connection_fallback() {
+    let dir = short_data_dir("detach-outcome");
+    let daemon = spawn_daemon(dir.path(), &[("EMBER_PERMISSION_MODE", "deny")]);
+    let sock = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let mut live = raw_attach(&sock, "tui-outcome", "outcome-a1").await;
+        let mut fresh = ControlClient::connect(&sock)
+            .await
+            .expect("fresh raw connect");
+        let reply = raw_command(
+            &mut fresh,
+            RequestEnvelope::new(
+                "fresh-missing-detach",
+                Request::SessionDetach {
+                    client_id: "tui-outcome".to_string(),
+                    attach_id: None,
+                },
+            ),
+        )
+        .await;
+        assert!(
+            !detached_outcome(&reply),
+            "a fresh connection with no attach cannot clear: {reply:?}"
+        );
+        raw_prompt_completes(&mut live, "before-same-detach", "tui-outcome", "outcome-a1").await;
+
+        let reply = raw_command(
+            &mut live,
+            RequestEnvelope::new(
+                "same-missing-detach",
+                Request::SessionDetach {
+                    client_id: "tui-outcome".to_string(),
+                    attach_id: None,
+                },
+            ),
+        )
+        .await;
+        assert!(
+            detached_outcome(&reply),
+            "same-connection fallback releases its attach: {reply:?}"
+        );
+        let rejected = raw_command(
+            &mut live,
+            RequestEnvelope::new(
+                "after-detach-prompt",
+                Request::SessionPrompt {
+                    client_id: "tui-outcome".to_string(),
+                    attach_id: Some("outcome-a1".to_string()),
+                    prompt: "must not run after detach".to_string(),
+                },
+            ),
+        )
+        .await;
+        assert_raw_error(&rejected, "after-detach-prompt", ErrorCode::NotAttached);
+    });
+    stop_daemon(daemon);
+}
+
+/// Prompt rejection is explicit both on the raw wire and through the
+/// shipping SessionClient event path (which must not drop errors).
+#[test]
+fn prompt_rejection_reaches_raw_wire_and_session_client() {
+    let dir = short_data_dir("prompt-rejection");
+    let daemon = spawn_daemon(dir.path(), &[("EMBER_PERMISSION_MODE", "deny")]);
+    let sock = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let mut raw = ControlClient::connect(&sock).await.expect("raw connect");
+        let reply = raw_command(
+            &mut raw,
+            RequestEnvelope::new(
+                "non-driver-prompt",
+                Request::SessionPrompt {
+                    client_id: "never-attached".to_string(),
+                    attach_id: Some("not-an-attach".to_string()),
+                    prompt: "must be rejected".to_string(),
+                },
+            ),
+        )
+        .await;
+        assert_raw_error(&reply, "non-driver-prompt", ErrorCode::NotAttached);
+
+        let (mut stale, _) = SessionClient::connect_attach(&sock, "tui-rejected")
+            .await
+            .expect("stale attach");
+        let (mut live, _) = SessionClient::connect_attach(&sock, "tui-rejected")
+            .await
+            .expect("replacement attach");
+        stale.prompt("stale client prompt").expect("local send");
+        let event = tokio::time::timeout(Duration::from_secs(10), stale.events.recv())
+            .await
+            .expect("SessionClient dropped prompt rejection")
+            .expect("session event stream closed");
+        match event {
+            SessionEvent::Error {
+                command: ember::daemon::client::SessionCommandKind::Prompt,
+                code: ErrorCode::NotAttached,
+                message,
+            } => assert!(!message.is_empty()),
+            other => panic!("expected correlated NotAttached prompt error, got {other:?}"),
+        }
+
+        live.prompt("live client still runs").expect("live prompt");
+        let events = collect_until_turn_finished(&mut live, 60).await;
+        assert!(events.iter().any(|e| matches!(e, UiEvent::TurnFinished)));
+        let _ = live.detach();
     });
     stop_daemon(daemon);
 }
@@ -628,6 +1127,10 @@ fn stale_detach_does_not_evict_reconnected_driver() {
         assert!(
             matches!(env.body, Response::Reply { .. }),
             "stale detach reply: {env:?}"
+        );
+        assert!(
+            !detached_outcome(&env),
+            "stale detach releases nothing: {env:?}"
         );
 
         // The live driver survived: its next prompt still runs.
