@@ -33,8 +33,9 @@ pub(crate) fn run_daemon_cli(args: &[String]) -> i32 {
             // The daemon is always a foreground loop; the flag is
             // accepted so units and docs can be explicit about it.
             "--foreground" => foreground = true,
-            // Parsed and stored; the HTTP listener itself is #26. #26 owns
-            // binding it, so this only records the requested address.
+            // Slice 7: record the requested HTTP ingress bind. The
+            // daemon binds it only in `http-ingress` builds (and
+            // fails closed otherwise; see `Daemon::open`).
             "--http" => match args.get(i + 1) {
                 Some(addr) => {
                     std::env::set_var("EMBER_DAEMON_HTTP", addr);
@@ -78,7 +79,8 @@ pub(crate) fn run_daemon_cli(args: &[String]) -> i32 {
         audit_path: Some(app.data_dir.join("approvals.log")),
     });
     let config = DaemonConfig::from_env(app.data_dir.clone(), DispatcherConfig::from_env());
-    let daemon = match Daemon::open(config, app, HandlerRegistry::new(), approver) {
+    let http_bind = config.http_bind.clone();
+    let daemon = match Daemon::open(config, app, webhook_registry(), approver) {
         Ok(daemon) => daemon,
         Err(e) => {
             eprintln!("ember daemon: {e}");
@@ -91,6 +93,9 @@ pub(crate) fn run_daemon_cli(args: &[String]) -> i32 {
         daemon.socket_path().display(),
         daemon.log_path().display()
     );
+    if let Some(bind) = &http_bind {
+        eprintln!("ember daemon: HTTP ingress listener on {bind}");
+    }
     match daemon.run() {
         Ok(exit) => {
             eprintln!("ember daemon: stopped ({})", exit.as_str());
@@ -103,6 +108,24 @@ pub(crate) fn run_daemon_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Slice 7: webhook events are claimed by an acknowledge-only
+/// handler (the enqueue is the durable effect; channels are T12).
+/// Without the `http-ingress` feature the registry stays empty and
+/// `--http` fails closed in `Daemon::open` instead.
+fn webhook_registry() -> HandlerRegistry {
+    #[cfg(feature = "http-ingress")]
+    let mut registry = HandlerRegistry::new();
+    #[cfg(not(feature = "http-ingress"))]
+    let registry = HandlerRegistry::new();
+    #[cfg(feature = "http-ingress")]
+    {
+        let handler: Arc<dyn ember::dispatcher::EventHandler> =
+            Arc::new(ember::daemon::ingress::WebhookHandler);
+        registry.register(&handler);
+    }
+    registry
+}
+
 fn print_daemon_usage() {
     println!("Usage: ember daemon [--foreground] [--http <host:port>]");
     println!();
@@ -112,7 +135,10 @@ fn print_daemon_usage() {
     println!("Control socket: <data-dir>/ember.sock (EMBER_DAEMON_SOCKET), mode 0600.");
     println!("SIGTERM drains in-flight work (<=30 s, EMBER_DAEMON_DRAIN_SECS) and exits;");
     println!("unfinished claims keep their leases and are reclaimed on the next start.");
-    println!("--http is parsed and stored only; binding the HTTP listener is #26.");
+    println!("--http <host:port> binds the daemon-hosted ingress listener (T01 slice 7):");
+    println!("requires a --features http-ingress build and EMBER_INGRESS_TOKEN (>=16 chars);");
+    println!("without the feature --http fails closed instead of being ignored. Webhook");
+    println!("deliveries enqueue webhook.* events; any legacy ingress.db is imported first.");
     println!("Logs: <data-dir>/logs/daemon.log (JSON lines, bounded rotation,");
     println!("EMBER_DAEMON_LOG_MAX_BYTES / EMBER_DAEMON_LOG_BACKUPS).");
 }

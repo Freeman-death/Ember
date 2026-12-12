@@ -11,6 +11,11 @@ default = []
 # Default builds exclude src/security*.rs and the
 # ember-security-service binary entirely.
 security = []
+# T01 slice 7 (D7): daemon-hosted HTTP ingress listener. Enabling the
+# feature never opens a port by itself: `ember daemon --http <addr>`
+# binds only in a build with this feature, and `--http` in a build
+# without it fails closed with a clear error.
+http-ingress = []
 
 [[bin]]
 name = "ember-security-service"
