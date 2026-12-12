@@ -42,6 +42,8 @@ pub enum IngressError {
     WeakTelegramSecret(usize),
     #[error("tenant must not be empty")]
     EmptyTenant,
+    #[error("idempotency key already recorded for another tenant")]
+    KeyConflict,
     #[error("database error: {0}")]
     Db(String),
 }
@@ -177,9 +179,7 @@ impl CallbackStore {
                 tx.commit().map_err(|e| IngressError::Db(e.to_string()))?;
                 Ok(RecordOutcome::Duplicate)
             }
-            Some(_) => Err(IngressError::Db(
-                "idempotency key already recorded for another tenant".to_string(),
-            )),
+            Some(_) => Err(IngressError::KeyConflict),
             None => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -224,6 +224,88 @@ impl CallbackStore {
         }
         Ok(out)
     }
+
+    /// Every ledger row, oldest first, for the legacy-ledger import
+    /// into the main DB's event queue (T01 slice 7). Read-only: the
+    /// legacy file is never mutated by the import.
+    pub fn rows(&self) -> Result<Vec<LegacyCallbackRow>, IngressError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| IngressError::Db("ledger lock poisoned".to_string()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT idempotency_key, tenant, source, payload, received_at \
+                 FROM ingress_callbacks ORDER BY received_at, idempotency_key",
+            )
+            .map_err(|e| IngressError::Db(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(LegacyCallbackRow {
+                    idempotency_key: r.get(0)?,
+                    tenant: r.get(1)?,
+                    source: r.get(2)?,
+                    payload: r.get(3)?,
+                    received_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| IngressError::Db(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| IngressError::Db(e.to_string()))?);
+        }
+        Ok(out)
+    }
+}
+
+/// One row of the legacy `ingress_callbacks` ledger, as read for the
+/// slice-7 import into the daemon event queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyCallbackRow {
+    pub idempotency_key: String,
+    pub tenant: String,
+    pub source: String,
+    pub payload: String,
+    pub received_at: i64,
+}
+
+/// The recording seam behind [`handle`]/`serve` (T01 slice 7 step 1):
+/// the pure HTTP handlers depend only on this trait, so the legacy
+/// SQLite ledger ([`CallbackStore`]) and the daemon's event queue
+/// (`daemon::ingress::EventCallbackRecorder`) share one auth/replay/
+/// response implementation. Semantics are unchanged from the
+/// ledger-only era: same key + tenant is [`RecordOutcome::Duplicate`],
+/// same key under another tenant is [`IngressError::KeyConflict`].
+pub trait CallbackRecorder: Send + Sync {
+    fn record(
+        &self,
+        key: &str,
+        tenant: &str,
+        source: &str,
+        payload: &str,
+    ) -> Result<RecordOutcome, IngressError>;
+    fn count(&self) -> Result<i64, IngressError>;
+    fn keys(&self) -> Result<Vec<String>, IngressError>;
+}
+
+impl CallbackRecorder for CallbackStore {
+    fn record(
+        &self,
+        key: &str,
+        tenant: &str,
+        source: &str,
+        payload: &str,
+    ) -> Result<RecordOutcome, IngressError> {
+        CallbackStore::record(self, key, tenant, source, payload)
+    }
+
+    fn count(&self) -> Result<i64, IngressError> {
+        CallbackStore::count(self)
+    }
+
+    fn keys(&self) -> Result<Vec<String>, IngressError> {
+        CallbackStore::keys(self)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -263,7 +345,11 @@ impl HttpResponse {
 
 /// Pure request handling (no socket I/O) so auth/replay logic is
 /// unit-testable and the TCP wrapper stays thin.
-pub fn handle(store: &CallbackStore, config: &IngressConfig, req: &HttpRequest) -> HttpResponse {
+pub fn handle<R: CallbackRecorder + ?Sized>(
+    store: &R,
+    config: &IngressConfig,
+    req: &HttpRequest,
+) -> HttpResponse {
     // Telegram webhook authenticates with its own secret header, exactly
     // like Telegram sends it; it can never fall back to the generic token.
     if req.method == "POST" && req.path == "/v1/telegram/webhook" {
@@ -301,8 +387,8 @@ pub fn handle(store: &CallbackStore, config: &IngressConfig, req: &HttpRequest) 
     }
 }
 
-fn handle_callback(
-    store: &CallbackStore,
+fn handle_callback<R: CallbackRecorder + ?Sized>(
+    store: &R,
     config: &IngressConfig,
     req: &HttpRequest,
     source: &str,
@@ -331,8 +417,8 @@ fn handle_callback(
     }
 }
 
-fn handle_telegram(
-    store: &CallbackStore,
+fn handle_telegram<R: CallbackRecorder + ?Sized>(
+    store: &R,
     config: &IngressConfig,
     req: &HttpRequest,
 ) -> HttpResponse {
@@ -537,7 +623,7 @@ fn rejection_log_due(last: Option<std::time::Instant>, now: std::time::Instant) 
 
 #[derive(Clone)]
 struct AppState {
-    store: Arc<CallbackStore>,
+    store: Arc<dyn CallbackRecorder>,
     config: Arc<IngressConfig>,
 }
 
@@ -581,7 +667,7 @@ async fn axum_handler(
     };
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
     let resp = handle(
-        &state.store,
+        &*state.store,
         &state.config,
         &HttpRequest {
             method,

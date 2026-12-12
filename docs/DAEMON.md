@@ -117,8 +117,17 @@ not open the database: they talk to the daemon over a Unix domain socket.
   `shutdown`.
 * CLI: `ember status`, `ember pause [<run>|--all] [--now]`,
   `ember resume [<run>|--all]`, `ember events [--run <id>] [--follow]`.
-  `ember daemon --http <host:port>` is parsed and stored only; binding the
-  HTTP listener is #26. First-token dispatch means
+  `ember daemon --http <host:port>` binds the daemon-hosted ingress
+  listener (T01 slice 7, #26; requires a `--features http-ingress`
+  build plus `EMBER_INGRESS_TOKEN`, and fails closed without the
+  feature). Authenticated `POST /v1/callbacks` / `POST
+  /v1/telegram/webhook` deliveries enqueue `webhook.callback` /
+  `webhook.telegram` events (dedup key = the legacy idempotency key,
+  tenant in the payload); `GET /v1/callbacks` lists them; any legacy
+  `ingress.db` is imported into the event queue at startup. The
+  standalone `ember-ingress` binary is a wrapper that delegates
+  serve mode to `ember daemon --http` for one compatibility release.
+  First-token dispatch means
   `ember --once "status of this repo"` still treats the text as a prompt.
 * Pause semantics (D5): pause is queue filtering (`run_paused:<run_id>` /
   `global_paused`), never an event status `paused` — paused events stay
@@ -136,9 +145,9 @@ not open the database: they talk to the daemon over a Unix domain socket.
 
 ## Not in this slice
 
-HTTP ingress listener (#26) and the `runs` table (#28) are later T01 work.
-Slice 4 registers no event handlers yet — handlers arrive with slices 5–7 and
-T02/T03 — so events of unregistered kinds follow the dispatcher's existing
+The `runs` table (#28) is later T01 work. Slice 7 registers only the
+acknowledge-only `webhook.*` handler (channel consumption is T12);
+events of other unregistered kinds follow the dispatcher's existing
 contract (`failed` with `last_error = "no handler registered for kind …"`).
 
 ## Verification
@@ -146,6 +155,7 @@ contract (`failed` with `last_error = "no handler registered for kind …"`).
 ```sh
 cargo test --locked --test t01_daemon          # six subprocess acceptance tests
 cargo test --locked --test t01_control         # control-socket round-trip acceptance tests
+cargo test --locked --features http-ingress --test t01_ingress_daemon  # slice-7 ingress acceptance
 cargo test --locked --lib daemon::             # lock/runtime/log/daemon units
 EMBER_CI_MODE=native ./scripts/ci.sh --full
 ```
