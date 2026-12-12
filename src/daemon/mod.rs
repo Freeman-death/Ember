@@ -23,13 +23,19 @@
 //!   released. Abandoned claims keep their leases, so a later daemon
 //!   reclaims them (at-least-once + idempotent handlers, T01 D3).
 //!
-//! Not here (by design): control socket (#24), HTTP listener (#26),
-//! `runs` table (#28), or any event handler kinds — those arrive with
-//! slices 5–7 and T02/T03. The daemon runs a registry it is given, so
-//! slice 5 can add handlers without changing this process shell.
+//! The control socket is slice 5. The daemon-hosted HTTP ingress
+//! listener is slice 7 ([`ingress`], behind `--features
+//! http-ingress`): `ember daemon --http <addr>` imports any legacy
+//! ingress ledger into the event queue and serves the same
+//! authenticated routes with the event store as the recording seam.
+//! Not here: the `runs` table (#28) — the daemon runs a registry it
+//! is given, so T02/T03 can add handler kinds without changing this
+//! process shell.
 
 pub mod client;
 pub mod control;
+#[cfg(feature = "http-ingress")]
+pub mod ingress;
 pub mod lock;
 pub mod logging;
 pub mod protocol;
@@ -47,7 +53,10 @@ use lock::{InstanceLock, LockError};
 use logging::{FieldValue, JsonLogger, Level, LogConfig};
 use runtime::{EngineHandle, EngineTurnRunner, DEFAULT_ENGINE_STOP_TIMEOUT};
 use std::fmt;
+#[cfg(feature = "http-ingress")]
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{signal, Signal, SignalKind};
@@ -66,9 +75,12 @@ pub struct DaemonConfig {
     pub dispatcher: DispatcherConfig,
     pub log: LogConfig,
     pub control: ControlConfig,
-    /// Parsed but not bound: the HTTP ingress listener is #26's concern.
-    /// Stored so `ember daemon --http` is accepted and reported, never
-    /// silently ignored.
+    /// Requested HTTP ingress bind (`ember daemon --http <addr>` /
+    /// `EMBER_DAEMON_HTTP`). Binding it requires the `http-ingress`
+    /// feature plus a valid ingress token (T01 slice 7); without the
+    /// feature a requested bind fails closed (see
+    /// [`validate_http_request`]) instead of being silently ignored.
+    /// `None` never opens a port, whatever the build features.
     pub http_bind: Option<String>,
 }
 
@@ -117,7 +129,9 @@ fn setting_u64(value: Option<String>, fallback: u64) -> u64 {
 
 #[derive(Debug)]
 pub enum DaemonError {
-    AlreadyRunning { pid: Option<i32> },
+    AlreadyRunning {
+        pid: Option<i32>,
+    },
     Lock,
     Store(SqliteStoreError),
     Log,
@@ -125,6 +139,15 @@ pub enum DaemonError {
     Runtime,
     Signals,
     Control(ControlError),
+    /// `--http` was requested in a build without `--features
+    /// http-ingress`: refusing to start rather than silently running
+    /// without the requested listener (T01 slice 7).
+    HttpIngressDisabled,
+    /// The HTTP ingress listener could not be prepared (bad/missing
+    /// ingress token, bind failure, legacy-import failure/conflict).
+    /// Carries a sanitized, static-shape message: never a token or
+    /// payload.
+    HttpIngress(String),
 }
 
 impl fmt::Display for DaemonError {
@@ -144,6 +167,11 @@ impl fmt::Display for DaemonError {
             DaemonError::Runtime => f.write_str("cannot start the daemon I/O runtime"),
             DaemonError::Signals => f.write_str("cannot install the daemon signal handlers"),
             DaemonError::Control(e) => write!(f, "{e}"),
+            DaemonError::HttpIngressDisabled => f.write_str(
+                "--http was requested but this build lacks the http-ingress feature \
+                 (rebuild with --features http-ingress)",
+            ),
+            DaemonError::HttpIngress(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -196,6 +224,39 @@ impl DaemonExit {
     }
 }
 
+/// Fail closed when `--http` was requested in a build without the
+/// `http-ingress` feature (T01 slice 7 step 5): the flag must never
+/// be silently ignored, and enabling the feature alone never opens a
+/// port. Checked before the lock/DB/engine are touched.
+fn validate_http_request(http_bind: &Option<String>) -> Result<(), DaemonError> {
+    if http_bind.is_some() && !cfg!(feature = "http-ingress") {
+        return Err(DaemonError::HttpIngressDisabled);
+    }
+    Ok(())
+}
+
+/// Resolve the ingress config (fail-closed token rules from
+/// [`crate::ingress::IngressConfig::from_env`]) and bind the HTTP
+/// listener socket, when `--http` was requested. Binding happens
+/// before the engine/control bring-up so a failure refuses to start
+/// instead of running half-configured; the listener is dropped
+/// (port released) if a later bring-up step fails.
+#[cfg(feature = "http-ingress")]
+fn bind_http_ingress(
+    config: &DaemonConfig,
+) -> Result<Option<(TcpListener, Arc<crate::ingress::IngressConfig>)>, DaemonError> {
+    let Some(addr) = &config.http_bind else {
+        return Ok(None);
+    };
+    let ingress_config = crate::ingress::IngressConfig::from_env().map_err(|e| {
+        DaemonError::HttpIngress(format!("cannot start HTTP ingress listener: {e}"))
+    })?;
+    let listener = TcpListener::bind(addr).map_err(|_| {
+        DaemonError::HttpIngress(format!("cannot bind HTTP ingress listener at {addr}"))
+    })?;
+    Ok(Some((listener, Arc::new(ingress_config))))
+}
+
 /// One running daemon: lock + log + database + engine + control socket
 /// + dispatcher.
 pub struct Daemon {
@@ -203,10 +264,17 @@ pub struct Daemon {
     db: Db,
     registry: HandlerRegistry,
     logger: JsonLogger,
-    engine: EngineHandle,
+    /// `Option` so `run` can move the handle out despite the `Drop`
+    /// impl below (which only stops the HTTP thread).
+    engine: Option<EngineHandle>,
     /// The bound control socket; served for the daemon's lifetime and
     /// unlinked when the daemon is dropped ([`ControlServer::drop`]).
     control: Option<ControlServer>,
+    /// HTTP ingress stop flag + serve thread (slice 7; thread is
+    /// `None` unless `--http` bound a listener). Joining is bounded
+    /// by the ingress header timeout.
+    http_stop: Arc<AtomicBool>,
+    http_thread: Option<std::thread::JoinHandle<()>>,
     /// Released when the daemon is dropped (flock closes with the fd).
     _lock: InstanceLock,
 }
@@ -250,6 +318,9 @@ impl Daemon {
         runner: Option<Arc<dyn TurnRunner>>,
         hub: Option<Arc<session::SessionHub>>,
     ) -> Result<Daemon, DaemonError> {
+        validate_http_request(&config.http_bind)?;
+        #[cfg(feature = "http-ingress")]
+        let http_bound = bind_http_ingress(&config)?;
         // Flock *before* the database is opened and before the control
         // socket's stale-cleanup runs (T01 D1): a second instance fails
         // here and never touches a live daemon's socket or DB.
@@ -260,6 +331,37 @@ impl Daemon {
         let started_at = now_unix();
         db.set_daemon_state("instance_pid", &pid.to_string())?;
         db.set_daemon_state("instance_started_at", &started_at.to_string())?;
+        // Slice 7: with `--http`, move any legacy ingress ledger rows
+        // into the event queue (original keys/timestamps) before the
+        // listener serves its first request. Replay is a no-op; a
+        // cross-tenant conflict refuses to start rather than serving
+        // a queue that disagrees with the legacy ledger.
+        #[cfg(feature = "http-ingress")]
+        if http_bound.is_some() {
+            let report = ingress::import_legacy_callbacks(
+                &db,
+                &ingress::legacy_ledger_path(&config.data_dir),
+            )
+            .map_err(|e| {
+                DaemonError::HttpIngress(format!("legacy ingress ledger import failed: {e}"))
+            })?;
+            logger.log(
+                Level::Info,
+                "daemon.http.import",
+                &[
+                    ("imported", FieldValue::Number(report.imported as i64)),
+                    ("duplicates", FieldValue::Number(report.duplicates as i64)),
+                    ("conflicts", FieldValue::Number(report.conflicts as i64)),
+                ],
+            );
+            if report.conflicts > 0 {
+                return Err(DaemonError::HttpIngress(format!(
+                    "legacy ingress ledger import: {} key(s) conflict with existing events \
+                     under another tenant; refusing to start",
+                    report.conflicts
+                )));
+            }
+        }
         logger.log(
             Level::Info,
             "daemon.open",
@@ -291,13 +393,46 @@ impl Daemon {
             "daemon.control.listen",
             &[("socket", FieldValue::Text(&socket))],
         );
+        // Slice 7: serve the already-bound HTTP listener on its own
+        // thread (the ingress accept loop owns a current-thread tokio
+        // runtime inside `serve`, the standalone binary's pattern).
+        // The thread shares the stop flag so daemon shutdown drains
+        // it exactly like the control socket.
+        #[cfg(feature = "http-ingress")]
+        let (http_stop, http_thread) = match http_bound {
+            Some((listener, ingress_config)) => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_thread = Arc::clone(&stop);
+                let recorder = ingress::EventCallbackRecorder::new(db.clone());
+                let thread = std::thread::spawn(move || {
+                    crate::ingress::serve(
+                        listener,
+                        Arc::new(recorder),
+                        ingress_config,
+                        stop_thread,
+                    );
+                });
+                let bind = config.http_bind.clone().unwrap_or_default();
+                logger.log(
+                    Level::Info,
+                    "daemon.http.listen",
+                    &[("bind", FieldValue::Text(&bind))],
+                );
+                (stop, Some(thread))
+            }
+            None => (Arc::new(AtomicBool::new(false)), None),
+        };
+        #[cfg(not(feature = "http-ingress"))]
+        let (http_stop, http_thread) = (Arc::new(AtomicBool::new(false)), None);
         Ok(Daemon {
             config,
             db,
             registry,
             logger,
-            engine,
+            engine: Some(engine),
             control: Some(control),
+            http_stop,
+            http_thread,
             _lock: lock,
         })
     }
@@ -317,6 +452,16 @@ impl Daemon {
         &self.config.control.socket_path
     }
 
+    /// Stop and join the HTTP ingress thread, if one is running.
+    /// Idempotent; also called from `Drop` so an `open`ed daemon that
+    /// never reaches `run` cannot leak the listener thread.
+    fn stop_http(&mut self) {
+        self.http_stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.http_thread.take() {
+            let _ = thread.join();
+        }
+    }
+
     /// Run until SIGTERM/SIGINT (or an engine/store failure). Blocks;
     /// the caller's process is the foreground daemon.
     pub fn run(mut self) -> Result<DaemonExit, DaemonError> {
@@ -328,12 +473,13 @@ impl Daemon {
             .map_err(|_| DaemonError::Runtime)?;
         let registry = std::mem::take(&mut self.registry);
         let control = self.control.take();
+        let engine = self.engine.take().ok_or(DaemonError::Runtime)?;
         let exit = runtime.block_on(run_loop(
             &self.config,
             &self.db,
             registry,
             &mut self.logger,
-            self.engine,
+            engine,
             control,
         ))?;
         self.logger.log(
@@ -341,7 +487,14 @@ impl Daemon {
             "daemon.exit",
             &[("exit", FieldValue::Text(exit.as_str()))],
         );
+        self.stop_http();
         Ok(exit)
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.stop_http();
     }
 }
 
@@ -626,6 +779,21 @@ mod tests {
         assert_eq!(config.drain_timeout, Duration::from_secs(30));
         assert_eq!(config.log.max_bytes, 4 * 1024 * 1024);
         assert_eq!(config.log.backups, 3);
+    }
+
+    #[test]
+    fn http_bind_requires_http_ingress_feature() {
+        // No --http: always fine, whatever the build features.
+        assert!(validate_http_request(&None).is_ok());
+        let bind = Some("127.0.0.1:8787".to_string());
+        if cfg!(feature = "http-ingress") {
+            assert!(validate_http_request(&bind).is_ok());
+        } else {
+            assert!(matches!(
+                validate_http_request(&bind),
+                Err(DaemonError::HttpIngressDisabled)
+            ));
+        }
     }
 
     #[test]
