@@ -21,6 +21,7 @@
 //!   `daemon_state` tables (plain `CREATE TABLE/INDEX IF NOT
 //!   EXISTS`; no `ADD COLUMN`).
 //! * `0005` (T02 step 1) adds versioned workflow definitions, nodes and edges.
+//! * `0006` rebuilds edges with integer traversal limits for both PR #39 histories.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -82,7 +83,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "workflow_definitions",
         sql: include_str!("migrations/0005_workflow_definitions.sql"),
     },
+    Migration {
+        version: 6,
+        name: "workflow_edge_limits",
+        sql: include_str!("migrations/0006_workflow_edge_limits.sql"),
+    },
 ];
+
+// PR #39 created two real 0005 histories. Verify the original bytes too,
+// but only install the current 0005 on fresh databases. Never restamp either.
+const ORIGINAL_0005: &str = include_str!("migrations/history/c4995be.sql");
 
 #[derive(Debug, thiserror::Error)]
 pub enum MigrateError {
@@ -169,7 +179,8 @@ fn run_with_migrations(
         match migrations.iter().find(|m| m.version == *version) {
             Some(m) => {
                 let computed = checksum(m.sql);
-                if *stored != computed {
+                let original = *version == 5 && *stored == checksum(ORIGINAL_0005);
+                if *stored != computed && !original {
                     return Err(MigrateError::ChecksumMismatch {
                         version: *version,
                         stored: stored.clone(),
@@ -193,7 +204,8 @@ fn run_with_migrations(
         if CONDITIONAL_ADD_COLUMN_VERSIONS.contains(&m.version) {
             apply_conditional_columns(&tx, m.sql)?;
         } else {
-            tx.execute_batch(m.sql)?;
+            tx.execute_batch(m.sql)
+                .map_err(|err| migration_error(m.version, err))?;
         }
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (?1, ?2, ?3)",
@@ -202,6 +214,21 @@ fn run_with_migrations(
         tx.commit()?;
     }
     Ok(())
+}
+
+fn migration_error(version: i64, err: rusqlite::Error) -> MigrateError {
+    if version == 6 {
+        match err.sqlite_error().map(|e| e.extended_code) {
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK) => return MigrateError::Db(
+                "back up the database and repair workflow_edges.max_traversals to NULL or a positive integer before retrying migration 6",
+            ),
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY) => return MigrateError::Db(
+                "back up the database and repair missing workflow edge endpoints before retrying migration 6",
+            ),
+            _ => {}
+        }
+    }
+    err.into()
 }
 
 /// Guardrail (B6): only allowlisted versions may contain
@@ -345,7 +372,7 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 5);
+        assert_eq!(applied, 6);
         // Data + rerun: rows survive a second run (idempotence).
         conn.execute(
             "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -673,13 +700,13 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 5);
+        assert_eq!(applied, 6);
         // Re-running open is idempotent.
         run(&mut conn).expect("rerun migrations");
         let applied2: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count after rerun");
-        assert_eq!(applied2, 5);
+        assert_eq!(applied2, 6);
     }
 
     #[test]
@@ -732,3 +759,6 @@ mod tests {
         assert!(acts.iter().any(|c| c == "body_hash"), "{acts:?}");
     }
 }
+
+#[cfg(test)]
+mod workflow_upgrade_tests;
