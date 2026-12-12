@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS workflow_edges (
     from_node TEXT NOT NULL,
     from_port TEXT NOT NULL DEFAULT 'ok',
     to_node TEXT NOT NULL,
-    max_traversals INTEGER CHECK (max_traversals > 0),
+    max_traversals INTEGER CHECK (max_traversals IS NULL OR
+        (typeof(max_traversals) = 'integer' AND max_traversals > 0)),
     on_exhausted TEXT,
     PRIMARY KEY (def_id, version, edge_id),
     FOREIGN KEY (def_id, version, from_node) REFERENCES workflow_nodes(def_id, version, node_key),
