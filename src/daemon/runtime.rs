@@ -38,7 +38,7 @@ pub struct EngineStatus {
     pub root_thread_id: Option<String>,
 }
 
-enum EngineCommand {
+pub(crate) enum EngineCommand {
     Status {
         reply: oneshot::Sender<EngineStatus>,
     },
@@ -51,6 +51,33 @@ enum EngineCommand {
     },
     Shutdown {
         reply: oneshot::Sender<()>,
+    },
+    // --- TUI session driving (slice 6, handled by `session::run_actor`)
+    SessionInit {
+        reply: oneshot::Sender<Result<super::session::InitInfo, String>>,
+    },
+    SessionAttach {
+        client_id: String,
+        attach_id: String,
+        stream: super::session::DriverStream,
+        reply:
+            oneshot::Sender<Result<super::protocol::SessionSnapshot, super::session::AttachError>>,
+    },
+    SessionDetach {
+        client_id: String,
+        attach_id: Option<String>,
+    },
+    SessionPrompt {
+        client_id: String,
+        prompt: String,
+        reply: oneshot::Sender<Result<(), super::session::AttachError>>,
+    },
+    SessionInterrupt {
+        client_id: String,
+    },
+    SessionEffect {
+        client_id: String,
+        effect: crate::tui::Effect,
     },
 }
 
@@ -114,6 +141,92 @@ impl EngineControl {
     fn send_shutdown(&self) {
         let _ = self.tx.send(EngineCommand::Shutdown {
             reply: oneshot::channel().0,
+        });
+    }
+
+    /// Handshake probe (slice 6): no driver ownership claimed.
+    pub async fn session_init(&self) -> Result<super::session::InitInfo, EngineError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCommand::SessionInit { reply })
+            .map_err(|_| EngineError::Unavailable)?;
+        rx.await
+            .map_err(|_| EngineError::Unavailable)?
+            .map_err(|_| EngineError::Unavailable)
+    }
+
+    /// Claim turn-driving ownership for `client_id`; `stream`
+    /// receives every frame for `attach_id`.
+    pub async fn session_attach(
+        &self,
+        client_id: &str,
+        attach_id: &str,
+        stream: super::session::DriverStream,
+    ) -> Result<super::protocol::SessionSnapshot, super::session::AttachError> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(EngineCommand::SessionAttach {
+                client_id: client_id.to_string(),
+                attach_id: attach_id.to_string(),
+                stream,
+                reply,
+            })
+            .is_err()
+        {
+            return Err(super::session::AttachError::Unavailable);
+        }
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(super::session::AttachError::Unavailable),
+        }
+    }
+
+    pub fn session_detach(&self, client_id: &str, attach_id: Option<&str>) {
+        let _ = self.tx.send(EngineCommand::SessionDetach {
+            client_id: client_id.to_string(),
+            attach_id: attach_id.map(str::to_string),
+        });
+    }
+
+    /// Queue a prompt and wait for the actor's verdict. A rejected
+    /// prompt (stale/non-driver) returns `Err` so the connection can
+    /// fail closed with an error reply instead of the actor silently
+    /// dropping it (the QA #36 reconnect flake: a stale detach cleared
+    /// the fresh driver registration before the first prompt arrived).
+    pub async fn session_prompt(
+        &self,
+        client_id: &str,
+        prompt: &str,
+    ) -> Result<(), super::session::AttachError> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(EngineCommand::SessionPrompt {
+                client_id: client_id.to_string(),
+                prompt: prompt.to_string(),
+                reply,
+            })
+            .is_err()
+        {
+            return Err(super::session::AttachError::Unavailable);
+        }
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(super::session::AttachError::Unavailable),
+        }
+    }
+
+    pub fn session_interrupt(&self, client_id: &str) {
+        let _ = self.tx.send(EngineCommand::SessionInterrupt {
+            client_id: client_id.to_string(),
+        });
+    }
+
+    pub fn session_effect(&self, client_id: &str, effect: crate::tui::Effect) {
+        let _ = self.tx.send(EngineCommand::SessionEffect {
+            client_id: client_id.to_string(),
+            effect,
         });
     }
 }
@@ -186,20 +299,36 @@ impl Drop for EngineHandle {
 /// interrupt crosses the same `mpsc` boundary as status/shutdown.
 pub struct EngineTurnRunner {
     control: EngineControl,
+    active: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl EngineTurnRunner {
     pub fn new(control: EngineControl) -> Self {
-        EngineTurnRunner { control }
+        EngineTurnRunner {
+            control,
+            active: None,
+        }
+    }
+
+    /// Runner whose `turn_active` reads the session actor's flag.
+    pub fn new_with_flag(
+        control: EngineControl,
+        active: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        EngineTurnRunner {
+            control,
+            active: Some(active),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl super::control::TurnRunner for EngineTurnRunner {
     fn turn_active(&self) -> bool {
-        // The T02/T03 turn executor is what makes a turn observable; the
-        // slice-5 shell never has one running.
-        false
+        self.active
+            .as_ref()
+            .map(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+            .unwrap_or(false)
     }
 
     async fn interrupt_soft(&self) -> Result<(), String> {
@@ -222,11 +351,25 @@ pub fn spawn_engine(
     config: AppConfig,
     approver: Arc<dyn Approver>,
 ) -> Result<EngineHandle, EngineError> {
+    spawn_engine_with_hub(
+        config,
+        approver,
+        Arc::new(super::session::SessionHub::new()),
+    )
+}
+
+/// As [`spawn_engine`], but the caller supplies the [`super::session::SessionHub`]
+/// its approver and control socket share.
+pub fn spawn_engine_with_hub(
+    config: AppConfig,
+    approver: Arc<dyn Approver>,
+    hub: Arc<super::session::SessionHub>,
+) -> Result<EngineHandle, EngineError> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
     let join = std::thread::Builder::new()
         .name(ENGINE_THREAD_NAME.to_string())
-        .spawn(move || engine_main(config, approver, cmd_rx, ready_tx))
+        .spawn(move || engine_main(config, approver, cmd_rx, ready_tx, hub))
         .map_err(|_| EngineError::Spawn)?;
     match ready_rx.recv_timeout(ENGINE_READY_TIMEOUT) {
         Ok(Ok(root_thread_id)) => Ok(EngineHandle {
@@ -255,8 +398,9 @@ pub fn spawn_engine(
 fn engine_main(
     config: AppConfig,
     approver: Arc<dyn Approver>,
-    mut commands: mpsc::UnboundedReceiver<EngineCommand>,
+    commands: mpsc::UnboundedReceiver<EngineCommand>,
     ready: std::sync::mpsc::Sender<Result<String, String>>,
+    hub: Arc<super::session::SessionHub>,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -274,31 +418,9 @@ fn engine_main(
                 return Err(message);
             }
         };
-        let root_thread_id = session.thread_id().to_string();
-        let _ = ready.send(Ok(root_thread_id.clone()));
-        while let Some(command) = commands.recv().await {
-            match command {
-                EngineCommand::Status { reply } => {
-                    let _ = reply.send(EngineStatus {
-                        root_thread_id: Some(root_thread_id.clone()),
-                    });
-                }
-                EngineCommand::Interrupt { now, reply } => {
-                    // Both strengths go through the D2 actor, which owns
-                    // the `!Send` session; `now` selects the hard strength
-                    // at the control layer (see `EngineControl`).
-                    let _ = now;
-                    session.request_interrupt();
-                    let _ = reply.send(());
-                }
-                EngineCommand::Shutdown { reply } => {
-                    session.shutdown().await;
-                    let _ = reply.send(());
-                    return Ok(());
-                }
-            }
-        }
-        session.shutdown().await;
+        let root_thread_id = session.thread_id();
+        let _ = ready.send(Ok(root_thread_id));
+        super::session::run_actor(session, hub, commands).await;
         Ok(())
     })
 }

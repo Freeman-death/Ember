@@ -97,6 +97,52 @@ pub enum Request {
     /// Ask the daemon to stop (clean drain).
     #[serde(rename = "shutdown")]
     Shutdown,
+    // --- TUI session driving (T01 slice 6). A TUI client attaches as
+    // the single turn-driving owner, sends prompts/idle effects, and
+    // receives `Ui`/`Snapshot`/`ApprovalRequest` frames on the attach
+    // request id. Disconnecting never stops the daemon or its root
+    // session; re-attaching resumes the same session.
+    /// Handshake/probe only: reports the daemon can drive a session
+    /// (and its protocol version) without claiming driver ownership.
+    #[serde(rename = "session.init")]
+    SessionInit { client_id: String },
+    /// Claim turn-driving ownership and stream `UiEvent`s.
+    #[serde(rename = "session.attach")]
+    SessionAttach { client_id: String },
+    /// Release ownership (the session itself survives). Carries the
+    /// attach id from the attach reply so a stale detach (queued
+    /// before a reconnect reused the same client id) can never clear
+    /// the newer attach's ownership. `#[serde(default)]` keeps the
+    /// older field-less frame decodable; the daemon treats a missing
+    /// id as never-matching (fail closed, no clear).
+    #[serde(rename = "session.detach")]
+    SessionDetach {
+        client_id: String,
+        #[serde(default)]
+        attach_id: Option<String>,
+    },
+    /// Queue/send one user prompt (serialized server-side).
+    #[serde(rename = "session.prompt")]
+    SessionPrompt { client_id: String, prompt: String },
+    /// Interrupt the streaming turn (between events, as in-process).
+    #[serde(rename = "session.interrupt")]
+    SessionInterrupt { client_id: String },
+    /// A non-turn `Effect` (persist model, stop child, …) to apply
+    /// against the daemon session while it is idle.
+    #[serde(rename = "session.effect")]
+    SessionEffect {
+        client_id: String,
+        effect: EffectWire,
+    },
+    /// Answer a correlated approval request. Carries the request id
+    /// and bound hash, never a bare boolean alone.
+    #[serde(rename = "approval.decide")]
+    ApprovalDecide {
+        client_id: String,
+        request_id: String,
+        bound_hash: String,
+        allow: bool,
+    },
 }
 
 /// A response frame: version + echoed `id` + a body whose `kind`
@@ -148,6 +194,30 @@ impl ResponseEnvelope {
     pub fn is_end(&self) -> bool {
         matches!(self.body, Response::End)
     }
+
+    pub fn ui(id: impl Into<String>, event: UiEventWire) -> Self {
+        ResponseEnvelope {
+            v: PROTOCOL_VERSION,
+            id: id.into(),
+            body: Response::Ui { event },
+        }
+    }
+
+    pub fn approval_request(id: impl Into<String>, request: ApprovalRequestView) -> Self {
+        ResponseEnvelope {
+            v: PROTOCOL_VERSION,
+            id: id.into(),
+            body: Response::ApprovalRequest { request },
+        }
+    }
+
+    pub fn snapshot(id: impl Into<String>, snapshot: SessionSnapshot) -> Self {
+        ResponseEnvelope {
+            v: PROTOCOL_VERSION,
+            id: id.into(),
+            body: Response::Snapshot { snapshot },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +232,14 @@ pub enum Response {
     Stream { event: EventView },
     /// Terminal frame of a stream (same `id`).
     End,
+    /// One streamed `UiEvent` for an attached TUI driver (same `id`
+    /// as the `session.attach` request).
+    Ui { event: UiEventWire },
+    /// A correlated approval request for the attached driver only.
+    ApprovalRequest { request: ApprovalRequestView },
+    /// Fresh session snapshot (attach reply is a `Reply`; after each
+    /// turn the actor pushes one of these so overlays stay current).
+    Snapshot { snapshot: SessionSnapshot },
 }
 
 /// Machine-readable failure codes.
@@ -178,6 +256,12 @@ pub enum ErrorCode {
     Internal,
     /// The daemon is shutting down and is not accepting commands.
     ShuttingDown,
+    /// A TUI driver already owns the session (slice 6): a second
+    /// active turn-driving owner is rejected, never queued silently.
+    SessionBusy,
+    /// The caller does not own the session (never attached, or its
+    /// ownership was released).
+    NotAttached,
 }
 
 /// Stable JSON view of one `events` row for `events.tail`.
@@ -244,6 +328,313 @@ impl RunsListResult {
     pub fn empty() -> Self {
         RunsListResult { runs: Vec::new() }
     }
+}
+
+// ------------------------------------------------------- TUI session wire
+
+use crate::tui::{Effect, UiEvent, UsageExtra};
+use std::time::Duration;
+
+/// Wire form of [`UsageExtra`] (plain counts, exactly as reported).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageWire {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_input_tokens: u64,
+}
+
+impl From<UsageExtra> for UsageWire {
+    fn from(u: UsageExtra) -> Self {
+        UsageWire {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+            total_tokens: u.total_tokens,
+            cached_input_tokens: u.cached_input_tokens,
+        }
+    }
+}
+
+impl From<UsageWire> for UsageExtra {
+    fn from(u: UsageWire) -> Self {
+        UsageExtra {
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+            total_tokens: u.total_tokens,
+            cached_input_tokens: u.cached_input_tokens,
+        }
+    }
+}
+
+/// Wire form of one [`UiEvent`]. Durations ride as whole milliseconds
+/// (the only precision the TUI displays); every other field is exact,
+/// so a daemon-streamed turn and an in-process turn produce identical
+/// client-side `UiEvent` sequences (modulo those display durations).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum UiEventWire {
+    TextDelta {
+        text: String,
+    },
+    ToolCall {
+        name: String,
+        summary: String,
+    },
+    ToolResult {
+        name: String,
+        summary: String,
+        ok: bool,
+    },
+    ThinkingDelta {
+        text: String,
+    },
+    Notice {
+        text: String,
+    },
+    SubscriptionNotice {
+        name: String,
+        text: String,
+    },
+    CompactionApplied,
+    UserChoiceRequired {
+        prompt: String,
+    },
+    OAuthRequired {
+        url: String,
+    },
+    RoundFinished {
+        usage: Option<UsageWire>,
+        ttft_ms: u64,
+        stream_ms: u64,
+    },
+    TurnFinished,
+}
+
+impl UiEventWire {
+    pub fn from_event(ev: &UiEvent) -> Self {
+        match ev {
+            UiEvent::TextDelta(t) => UiEventWire::TextDelta { text: t.clone() },
+            UiEvent::ToolCall { name, summary } => UiEventWire::ToolCall {
+                name: name.clone(),
+                summary: summary.clone(),
+            },
+            UiEvent::ToolResult { name, summary, ok } => UiEventWire::ToolResult {
+                name: name.clone(),
+                summary: summary.clone(),
+                ok: *ok,
+            },
+            UiEvent::ThinkingDelta(t) => UiEventWire::ThinkingDelta { text: t.clone() },
+            UiEvent::Notice(t) => UiEventWire::Notice { text: t.clone() },
+            UiEvent::SubscriptionNotice { name, text } => UiEventWire::SubscriptionNotice {
+                name: name.clone(),
+                text: text.clone(),
+            },
+            UiEvent::CompactionApplied => UiEventWire::CompactionApplied,
+            UiEvent::UserChoiceRequired { prompt } => UiEventWire::UserChoiceRequired {
+                prompt: prompt.clone(),
+            },
+            UiEvent::OAuthRequired { url } => UiEventWire::OAuthRequired { url: url.clone() },
+            UiEvent::RoundFinished {
+                usage,
+                ttft,
+                stream,
+            } => UiEventWire::RoundFinished {
+                usage: usage.map(UsageWire::from),
+                ttft_ms: ttft.as_millis() as u64,
+                stream_ms: stream.as_millis() as u64,
+            },
+            UiEvent::TurnFinished => UiEventWire::TurnFinished,
+        }
+    }
+
+    pub fn to_event(self) -> UiEvent {
+        match self {
+            UiEventWire::TextDelta { text } => UiEvent::TextDelta(text),
+            UiEventWire::ToolCall { name, summary } => UiEvent::ToolCall { name, summary },
+            UiEventWire::ToolResult { name, summary, ok } => {
+                UiEvent::ToolResult { name, summary, ok }
+            }
+            UiEventWire::ThinkingDelta { text } => UiEvent::ThinkingDelta(text),
+            UiEventWire::Notice { text } => UiEvent::Notice(text),
+            UiEventWire::SubscriptionNotice { name, text } => {
+                UiEvent::SubscriptionNotice { name, text }
+            }
+            UiEventWire::CompactionApplied => UiEvent::CompactionApplied,
+            UiEventWire::UserChoiceRequired { prompt } => UiEvent::UserChoiceRequired { prompt },
+            UiEventWire::OAuthRequired { url } => UiEvent::OAuthRequired { url },
+            UiEventWire::RoundFinished {
+                usage,
+                ttft_ms,
+                stream_ms,
+            } => UiEvent::RoundFinished {
+                usage: usage.map(UsageExtra::from),
+                ttft: Duration::from_millis(ttft_ms),
+                stream: Duration::from_millis(stream_ms),
+            },
+            UiEventWire::TurnFinished => UiEvent::TurnFinished,
+        }
+    }
+}
+
+/// Wire form of a TUI [`Effect`] a client asks the daemon to apply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "effect", rename_all = "snake_case")]
+pub enum EffectWire {
+    SendPrompt {
+        prompt: String,
+    },
+    PersistModel {
+        provider_id: String,
+        model_id: String,
+        #[serde(default)]
+        context_limit: Option<usize>,
+    },
+    Quit,
+    Interrupt,
+    ApprovalDecision {
+        allow: bool,
+    },
+    ResumeSession {
+        id: String,
+    },
+    NewThread,
+    StopChild {
+        id: String,
+    },
+    PurgeThread {
+        id: String,
+    },
+    ActivateSkill {
+        name: String,
+    },
+    PurgeMemory {
+        id: i64,
+    },
+}
+
+impl From<&Effect> for EffectWire {
+    fn from(eff: &Effect) -> Self {
+        match eff {
+            Effect::SendPrompt(p) => EffectWire::SendPrompt { prompt: p.clone() },
+            Effect::PersistModel {
+                provider_id,
+                model_id,
+                context_limit,
+            } => EffectWire::PersistModel {
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+                context_limit: *context_limit,
+            },
+            Effect::Quit => EffectWire::Quit,
+            Effect::Interrupt => EffectWire::Interrupt,
+            Effect::ApprovalDecision(allow) => EffectWire::ApprovalDecision { allow: *allow },
+            Effect::ResumeSession(id) => EffectWire::ResumeSession { id: id.clone() },
+            Effect::NewThread => EffectWire::NewThread,
+            Effect::StopChild(id) => EffectWire::StopChild { id: id.clone() },
+            Effect::PurgeThread(id) => EffectWire::PurgeThread { id: id.clone() },
+            Effect::ActivateSkill(name) => EffectWire::ActivateSkill { name: name.clone() },
+            Effect::PurgeMemory(id) => EffectWire::PurgeMemory { id: *id },
+        }
+    }
+}
+
+impl From<EffectWire> for Effect {
+    fn from(w: EffectWire) -> Self {
+        match w {
+            EffectWire::SendPrompt { prompt } => Effect::SendPrompt(prompt),
+            EffectWire::PersistModel {
+                provider_id,
+                model_id,
+                context_limit,
+            } => Effect::PersistModel {
+                provider_id,
+                model_id,
+                context_limit,
+            },
+            EffectWire::Quit => Effect::Quit,
+            EffectWire::Interrupt => Effect::Interrupt,
+            EffectWire::ApprovalDecision { allow } => Effect::ApprovalDecision(allow),
+            EffectWire::ResumeSession { id } => Effect::ResumeSession(id),
+            EffectWire::NewThread => Effect::NewThread,
+            EffectWire::StopChild { id } => Effect::StopChild(id),
+            EffectWire::PurgeThread { id } => Effect::PurgeThread(id),
+            EffectWire::ActivateSkill { name } => Effect::ActivateSkill(name),
+            EffectWire::PurgeMemory { id } => Effect::PurgeMemory(id),
+        }
+    }
+}
+
+/// One `/model` row in a [`SessionSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelItemView {
+    pub provider_id: String,
+    pub model_id: String,
+    pub meta: String,
+    #[serde(default)]
+    pub context_limit: Option<usize>,
+}
+
+/// One `/sessions` row in a [`SessionSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionItemView {
+    pub id: String,
+    pub title: String,
+    pub updated_label: String,
+    pub msg_count: usize,
+    pub is_current: bool,
+}
+
+/// One `/memory` row in a [`SessionSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryItemView {
+    pub id: i64,
+    pub key: String,
+    pub value: String,
+    pub age_label: String,
+}
+
+/// Everything the TUI host needs to (re)build its overlays, built by
+/// the daemon from the live session (measured data only — the same
+/// sources `refresh_tui_snapshots` reads in-process).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub root_thread_id: String,
+    pub model_label: String,
+    #[serde(default)]
+    pub context_limit: Option<usize>,
+    pub suppress_tps: bool,
+    pub turn_active: bool,
+    #[serde(default)]
+    pub model_items: Vec<ModelItemView>,
+    /// `(label, bytes)` measured `/context` sections.
+    #[serde(default)]
+    pub context_segments: Vec<(String, usize)>,
+    #[serde(default)]
+    pub compacted_away_bytes: usize,
+    #[serde(default)]
+    pub usage_lines: Vec<String>,
+    #[serde(default)]
+    pub sessions: Vec<SessionItemView>,
+    #[serde(default)]
+    pub memory_items: Vec<MemoryItemView>,
+    #[serde(default)]
+    pub tools_lines: Vec<String>,
+    #[serde(default)]
+    pub skills_lines: Vec<String>,
+}
+
+/// A correlated approval request. `request_id` is daemon-minted per
+/// prompt; the decision must echo it together with `bound_hash`
+/// (the exact-call bound hash over tool+args+thread+call-id).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequestView {
+    pub request_id: String,
+    pub tool: String,
+    pub summary: String,
+    pub thread_id: String,
+    pub tool_call_id: String,
+    pub bound_hash: String,
+    pub bound: bool,
 }
 
 /// Serialise any frame to one JSON line (with trailing `\n`).
