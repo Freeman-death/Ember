@@ -1,13 +1,15 @@
-# Ember daemon (T01 slice 4)
+# Ember daemon (T01 slices 4–7)
 
 `ember daemon` runs Ember's durable event queue as a long-lived process. It
 owns the database, the Infinity agent system and the queue; every "something
 happened" is a row in `events`, and a dispatcher tick is the only thing that
 advances work (`docs/tasks/T01-daemon-event-queue.md`).
 
-Slices 1–3 shipped the migrations, the event store and the dispatcher. This
-slice ships the process around them: single-instance lock, runtime split,
-structured logs, foreground CLI loop, graceful shutdown, and the deploy units.
+Slices 1–3 shipped the migrations, the event store and the dispatcher. Slices
+4–7 ship the process around them: single-instance lock, runtime split,
+structured logs, foreground CLI loop, graceful shutdown and deploy units (4);
+the control socket and operational CLI (5); TUI client mode over that socket
+(6); and the daemon-hosted HTTP ingress listener (7).
 
 ## Running it
 
@@ -117,16 +119,6 @@ not open the database: they talk to the daemon over a Unix domain socket.
   `shutdown`.
 * CLI: `ember status`, `ember pause [<run>|--all] [--now]`,
   `ember resume [<run>|--all]`, `ember events [--run <id>] [--follow]`.
-  `ember daemon --http <host:port>` binds the daemon-hosted ingress
-  listener (T01 slice 7, #26; requires a `--features http-ingress`
-  build plus `EMBER_INGRESS_TOKEN`, and fails closed without the
-  feature). Authenticated `POST /v1/callbacks` / `POST
-  /v1/telegram/webhook` deliveries enqueue `webhook.callback` /
-  `webhook.telegram` events (dedup key = the legacy idempotency key,
-  tenant in the payload); `GET /v1/callbacks` lists them; any legacy
-  `ingress.db` is imported into the event queue at startup. The
-  standalone `ember-ingress` binary is a wrapper that delegates
-  serve mode to `ember daemon --http` for one compatibility release.
   First-token dispatch means
   `ember --once "status of this repo"` still treats the text as a prompt.
 * Pause semantics (D5): pause is queue filtering (`run_paused:<run_id>` /
@@ -143,9 +135,56 @@ not open the database: they talk to the daemon over a Unix domain socket.
   an unsupported protocol version reports the mismatch and asks for an
   upgrade of one side — the two are never conflated.
 
-## Not in this slice
+## TUI client mode (T01 slice 6)
 
-The `runs` table (#28) is later T01 work. Slice 7 registers only the
+On the interactive TTY path only, the TUI prefers driving a live daemon
+session over the control socket; non-TTY output, `--once`, `--resume` and
+the REPL never touch the socket and stay byte-identical (T7, `p4_parity`).
+
+* The turn-driving logic extracted from the in-process TUI host into a
+  `TuiDriver` seam: the same driver runs in-process (fallback) and behind
+  the socket, so both paths render the same `UiEvent`s.
+* The daemon owns exactly one session driver: a second TUI attach while a
+  driver is live is rejected, approvals are bound-hash correlated and routed
+  only to the requesting client, and detach is scoped to its own attach —
+  a stale detach or prompt fails closed (`NotAttached` / `Unavailable`)
+  and never evicts a newer attach. Reconnecting with the same client id
+  resumes the same session.
+* Attach policy: no daemon (or a stale socket) falls back to in-process
+  mode with a notice; a live daemon speaking an incompatible protocol
+  version fails closed instead of silently downgrading.
+* Evidence: `tests/t01_tui_client.rs` (wire parity, reconnect, stale/mismatch
+  probe, bound approval, second-driver rejection, stale-detach regression)
+  and `scripts/p4-shots.sh --mode daemon|in-process` (the 24-shot suite
+  through both paths; `ci.sh --full` runs both).
+
+## HTTP ingress listener (T01 slice 7)
+
+`ember daemon --http <host:port>` binds the daemon-hosted ingress listener
+(D7, #26). It requires a `--features http-ingress` build plus
+`EMBER_INGRESS_TOKEN`, and `--http` in a build without the feature fails
+closed with a clear error — enabling the feature never opens a port by
+itself.
+
+* Authenticated `POST /v1/callbacks` / `POST /v1/telegram/webhook`
+  deliveries enqueue `webhook.callback` / `webhook.telegram` events
+  (dedup key = the legacy idempotency key, tenant in the payload; a key
+  reused under another tenant conflicts instead of duplicating);
+  `GET /v1/callbacks` lists them.
+* At startup, before the listener serves its first request, any legacy
+  `ingress.db` ledger is imported into the event queue with its original
+  keys/timestamps (idempotent replay); cross-tenant conflicts refuse
+  startup rather than serving a queue that disagrees with the ledger.
+* The standalone `ember-ingress` binary remains for one compatibility
+  release as a wrapper that delegates serve mode to `ember daemon --http`.
+* Evidence: `tests/t01_ingress_daemon.rs` under `--features http-ingress`
+  (callback enqueue, cross-tenant conflict, telegram enqueue, dispatcher
+  claim, replay/restart idempotence, legacy import, wrapper delegation);
+  `ci.sh --full` runs its clippy + tests as a named tier.
+
+## Boundaries
+
+The `runs` table is T03 work (#28), not T01. Slice 7 registers only the
 acknowledge-only `webhook.*` handler (channel consumption is T12);
 events of other unregistered kinds follow the dispatcher's existing
 contract (`failed` with `last_error = "no handler registered for kind …"`).
@@ -155,6 +194,7 @@ contract (`failed` with `last_error = "no handler registered for kind …"`).
 ```sh
 cargo test --locked --test t01_daemon          # six subprocess acceptance tests
 cargo test --locked --test t01_control         # control-socket round-trip acceptance tests
+cargo test --locked --test t01_tui_client      # slice-6 TUI client acceptance tests
 cargo test --locked --features http-ingress --test t01_ingress_daemon  # slice-7 ingress acceptance
 cargo test --locked --lib daemon::             # lock/runtime/log/daemon units
 EMBER_CI_MODE=native ./scripts/ci.sh --full
