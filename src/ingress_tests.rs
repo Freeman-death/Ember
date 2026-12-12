@@ -321,7 +321,11 @@ fn record_conflict_for_other_tenant_errors_and_keeps_one_row() {
     let e = store
         .record("k1", "other-tenant", "callback", "{}")
         .expect_err("tenant conflict must error");
-    let msg = expect_db_msg(&e);
+    assert!(
+        matches!(e, IngressError::KeyConflict),
+        "expected KeyConflict, got {e:?}"
+    );
+    let msg = e.to_string();
     assert!(
         msg.contains("idempotency key already recorded for another tenant"),
         "{msg}"
