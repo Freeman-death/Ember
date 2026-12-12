@@ -254,6 +254,71 @@ fn bind_http_ingress(
     Ok(Some((listener, Arc::new(ingress_config))))
 }
 
+/// Slice 7: move any legacy ingress ledger rows into the event
+/// queue before the listener serves its first request. Replay is a
+/// no-op; a cross-tenant conflict refuses to start rather than
+/// serving a queue that disagrees with the legacy ledger.
+#[cfg(feature = "http-ingress")]
+fn import_legacy_ledger(
+    db: &Db,
+    logger: &mut JsonLogger,
+    data_dir: &Path,
+) -> Result<(), DaemonError> {
+    let report = ingress::import_legacy_callbacks(db, &ingress::legacy_ledger_path(data_dir))
+        .map_err(|e| {
+            DaemonError::HttpIngress(format!("legacy ingress ledger import failed: {e}"))
+        })?;
+    logger.log(
+        Level::Info,
+        "daemon.http.import",
+        &[
+            ("imported", FieldValue::Number(report.imported as i64)),
+            ("duplicates", FieldValue::Number(report.duplicates as i64)),
+            ("conflicts", FieldValue::Number(report.conflicts as i64)),
+        ],
+    );
+    if report.conflicts > 0 {
+        return Err(DaemonError::HttpIngress(format!(
+            "legacy ingress ledger import: {} key(s) conflict with existing events \
+             under another tenant; refusing to start",
+            report.conflicts
+        )));
+    }
+    Ok(())
+}
+
+/// Slice 7: serve the already-bound HTTP listener on its own thread
+/// (the ingress accept loop owns a current-thread tokio runtime
+/// inside `serve`, the standalone binary's pattern; see
+/// [`import_legacy_ledger`] for the pre-serve import). Returns the
+/// stop flag + thread handle stored on the daemon.
+#[cfg(feature = "http-ingress")]
+fn spawn_http_ingress(
+    http_bound: Option<(TcpListener, Arc<crate::ingress::IngressConfig>)>,
+    db: &Db,
+    config: &DaemonConfig,
+    logger: &mut JsonLogger,
+) -> (Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>) {
+    match http_bound {
+        Some((listener, ingress_config)) => {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let recorder = ingress::EventCallbackRecorder::new(db.clone());
+            let thread = std::thread::spawn(move || {
+                crate::ingress::serve(listener, Arc::new(recorder), ingress_config, stop_thread);
+            });
+            let bind = config.http_bind.clone().unwrap_or_default();
+            logger.log(
+                Level::Info,
+                "daemon.http.listen",
+                &[("bind", FieldValue::Text(&bind))],
+            );
+            (stop, Some(thread))
+        }
+        None => (Arc::new(AtomicBool::new(false)), None),
+    }
+}
+
 /// One running daemon: lock + log + database + engine + control socket
 /// + dispatcher.
 pub struct Daemon {
@@ -314,36 +379,9 @@ impl Daemon {
         let started_at = now_unix();
         db.set_daemon_state("instance_pid", &pid.to_string())?;
         db.set_daemon_state("instance_started_at", &started_at.to_string())?;
-        // Slice 7: with `--http`, move any legacy ingress ledger rows
-        // into the event queue (original keys/timestamps) before the
-        // listener serves its first request. Replay is a no-op; a
-        // cross-tenant conflict refuses to start rather than serving
-        // a queue that disagrees with the legacy ledger.
         #[cfg(feature = "http-ingress")]
         if http_bound.is_some() {
-            let report = ingress::import_legacy_callbacks(
-                &db,
-                &ingress::legacy_ledger_path(&config.data_dir),
-            )
-            .map_err(|e| {
-                DaemonError::HttpIngress(format!("legacy ingress ledger import failed: {e}"))
-            })?;
-            logger.log(
-                Level::Info,
-                "daemon.http.import",
-                &[
-                    ("imported", FieldValue::Number(report.imported as i64)),
-                    ("duplicates", FieldValue::Number(report.duplicates as i64)),
-                    ("conflicts", FieldValue::Number(report.conflicts as i64)),
-                ],
-            );
-            if report.conflicts > 0 {
-                return Err(DaemonError::HttpIngress(format!(
-                    "legacy ingress ledger import: {} key(s) conflict with existing events \
-                     under another tenant; refusing to start",
-                    report.conflicts
-                )));
-            }
+            import_legacy_ledger(&db, &mut logger, &config.data_dir)?;
         }
         logger.log(
             Level::Info,
@@ -368,35 +406,8 @@ impl Daemon {
             "daemon.control.listen",
             &[("socket", FieldValue::Text(&socket))],
         );
-        // Slice 7: serve the already-bound HTTP listener on its own
-        // thread (the ingress accept loop owns a current-thread tokio
-        // runtime inside `serve`, the standalone binary's pattern).
-        // The thread shares the stop flag so daemon shutdown drains
-        // it exactly like the control socket.
         #[cfg(feature = "http-ingress")]
-        let (http_stop, http_thread) = match http_bound {
-            Some((listener, ingress_config)) => {
-                let stop = Arc::new(AtomicBool::new(false));
-                let stop_thread = Arc::clone(&stop);
-                let recorder = ingress::EventCallbackRecorder::new(db.clone());
-                let thread = std::thread::spawn(move || {
-                    crate::ingress::serve(
-                        listener,
-                        Arc::new(recorder),
-                        ingress_config,
-                        stop_thread,
-                    );
-                });
-                let bind = config.http_bind.clone().unwrap_or_default();
-                logger.log(
-                    Level::Info,
-                    "daemon.http.listen",
-                    &[("bind", FieldValue::Text(&bind))],
-                );
-                (stop, Some(thread))
-            }
-            None => (Arc::new(AtomicBool::new(false)), None),
-        };
+        let (http_stop, http_thread) = spawn_http_ingress(http_bound, &db, &config, &mut logger);
         #[cfg(not(feature = "http-ingress"))]
         let (http_stop, http_thread) = (Arc::new(AtomicBool::new(false)), None);
         Ok(Daemon {
