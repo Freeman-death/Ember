@@ -20,6 +20,7 @@
 //! * `0004` (T01 slice 2) adds the daemon `events` queue and
 //!   `daemon_state` tables (plain `CREATE TABLE/INDEX IF NOT
 //!   EXISTS`; no `ADD COLUMN`).
+//! * `0005` (T02 step 1) adds versioned workflow definitions, nodes and edges.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -75,6 +76,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "daemon_event_queue",
         sql: include_str!("migrations/0004_daemon_event_queue.sql"),
+    },
+    Migration {
+        version: 5,
+        name: "workflow_definitions",
+        sql: include_str!("migrations/0005_workflow_definitions.sql"),
     },
 ];
 
@@ -339,7 +345,7 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 4);
+        assert_eq!(applied, 5);
         // Data + rerun: rows survive a second run (idempotence).
         conn.execute(
             "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -645,7 +651,7 @@ mod tests {
             [],
         )
         .expect("insert pre-0004 memory");
-        run(&mut conn).expect("migrate pre-0004 db through 0004");
+        run(&mut conn).expect("migrate pre-0004 db to current schema");
         let thread: String = conn
             .query_row(
                 "SELECT thread_id FROM threads WHERE thread_id='root'",
@@ -667,13 +673,39 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 4);
+        assert_eq!(applied, 5);
         // Re-running open is idempotent.
         run(&mut conn).expect("rerun migrations");
         let applied2: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count after rerun");
-        assert_eq!(applied2, 4);
+        assert_eq!(applied2, 5);
+    }
+
+    #[test]
+    fn pre_0005_workflow_run_survives_upgrade() {
+        let mut conn = mem();
+        run_with_migrations(&mut conn, &MIGRATIONS[..4]).expect("pre-0005 fixture");
+        assert!(table_columns(&conn, "workflow_defs").is_empty());
+        conn.execute_batch(
+            "INSERT INTO workflow_runs
+             (run_id, kind, status, current_stage, created_at, updated_at)
+             VALUES ('pilot', 'app', 'running', 'review', 7, 9);",
+        )
+        .expect("existing run");
+        run(&mut conn).expect("upgrade");
+        let state: (String, i64) = conn
+            .query_row(
+                "SELECT current_stage, updated_at FROM workflow_runs WHERE run_id='pilot'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("existing run survives");
+        assert_eq!(state, ("review".into(), 9));
+        let defs: i64 = conn
+            .query_row("SELECT count(*) FROM workflow_defs", [], |r| r.get(0))
+            .expect("new definitions table");
+        assert_eq!(defs, 0);
     }
 
     #[test]
