@@ -7,6 +7,8 @@ pub(crate) mod once;
 pub(crate) mod repl;
 pub(crate) mod security_cmd;
 pub(crate) mod snapshots;
+pub(crate) mod tui_client;
+pub(crate) mod tui_driver;
 pub(crate) mod tui_host;
 pub(crate) mod workflow_cmd;
 
@@ -118,6 +120,36 @@ pub(crate) async fn run_async(cli: Cli) -> i32 {
     // ratatui UI, identical bound audit); every other path keeps
     // PolicyApprover on /dev/tty, fail-closed, exactly as before.
     let tui_path = cli.once.is_none() && !cli.resume && tui_tty_available();
+
+    // T01 slice 6 attach policy — interactive TTY path ONLY.
+    // Probe = connect + `session.init` handshake. A stale/refused
+    // socket falls back to in-process with a notice; a live but
+    // incompatible daemon fails (no split-brain). `--once`,
+    // `--resume`, and the non-TTY REPL never reach this branch and
+    // keep their current construction and byte paths exactly.
+    if tui_path {
+        let socket = ember::daemon::control::ControlConfig::resolve(&config.data_dir).socket_path;
+        if socket.exists() {
+            match ember::daemon::client::probe_session(&socket).await {
+                Ok(_) => {
+                    return tui_client::run_tui_client(&socket).await;
+                }
+                Err(ember::daemon::client::ClientError::NotRunning)
+                | Err(ember::daemon::client::ClientError::Connect) => {
+                    eprintln!(
+                        "ember: daemon control socket is stale or refused; \
+                         running in-process (start `ember daemon` to attach)"
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "ember: the running daemon is incompatible with this TUI client: {e}"
+                    );
+                    return 1;
+                }
+            }
+        }
+    }
     let approval_slot: Option<Arc<ember::tui::ApprovalSlot>> =
         tui_path.then(|| Arc::new(ember::tui::ApprovalSlot::new()));
     let approver: Arc<dyn ember::approver::Approver> = match &approval_slot {

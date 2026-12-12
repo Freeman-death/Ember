@@ -13,7 +13,7 @@
 //! the control socket and print what the daemon says.
 
 use super::args::Cli;
-use ember::approver::{Approver, PolicyApprover};
+use ember::approver::Approver;
 use ember::config::resolve_data_dir;
 use ember::daemon::client::{self, ClientError};
 use ember::daemon::control::ControlConfig;
@@ -73,12 +73,21 @@ pub(crate) fn run_daemon_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let approver: Arc<dyn Approver> = Arc::new(PolicyApprover {
+    let hub = std::sync::Arc::new(ember::daemon::session::SessionHub::new());
+    let approver: Arc<dyn Approver> = Arc::new(ember::daemon::session::DaemonApprover {
         mode: app.permission_mode.clone(),
         audit_path: Some(app.data_dir.join("approvals.log")),
+        hub: hub.clone(),
     });
     let config = DaemonConfig::from_env(app.data_dir.clone(), DispatcherConfig::from_env());
-    let daemon = match Daemon::open(config, app, HandlerRegistry::new(), approver) {
+    let daemon = match Daemon::open_with_runner_and_hub(
+        config,
+        app,
+        HandlerRegistry::new(),
+        approver,
+        None,
+        Some(hub),
+    ) {
         Ok(daemon) => daemon,
         Err(e) => {
             eprintln!("ember daemon: {e}");
