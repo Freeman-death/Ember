@@ -28,6 +28,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY docs/design/p4-showcases ./docs/design/p4-showcases
+
+# Socket permission tests need the same permission checks as a normal user.
+RUN groupadd --system --gid 10001 ember-test \
+    && useradd --uid 10001 --gid 10001 --create-home ember-test \
+    && chown -R ember-test:ember-test /app /usr/local/cargo
+ENV HOME=/home/ember-test
+USER ember-test
 RUN cargo test --locked
 
 CMD ["cargo", "test", "--locked"]
