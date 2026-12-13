@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub const SYSTEM_PROMPT: &str = "\
+#[cfg(test)]
+pub(crate) const LEGACY_SYSTEM_PROMPT: &str = "\
 You are Ember, a local-first coding agent running in the user's project workspace. \
 Be direct and precise. Use the available tools to inspect and modify code instead of guessing \
 about file contents. Read-only tools (read, list, search) are safe to use freely. \
@@ -36,15 +37,16 @@ evidence blocks them, and send/publish/dns each need separate approval. \
 You cannot record test or review evidence with a tool — tests run via the \
 CLI test command and review must come from a distinct reviewer.";
 
-pub const WORKER_PREAMBLE: &str = "\
+#[cfg(test)]
+pub(crate) const LEGACY_WORKER_PREAMBLE: &str = "\
 You are a worker thread spawned by a parent Ember thread. You are read-only: \
 use read/list/search to inspect the workspace, but do not modify files, run \
 commands, or spawn further threads. Finish by reporting your findings to your \
 parent with close_thread (report_to_parent: ...) or report_to_parent.";
 
 /// Per-thread tools/prompt resolution (upstream `ThreadConfigSource`):
-/// root and unknown threads get the full Ember toolset plus
-/// `SYSTEM_PROMPT`; threads with a parent in the store get the read-only
+/// root and unknown threads get the full Ember toolset plus the default
+/// profile's system prompt; threads with a parent in the store get the read-only
 /// worker toolset plus a worker preamble. Scope is derived from the
 /// persisted `threads` table (`Db::thread_parent`), so it survives
 /// restart and re-resolves on every thread load. Built-in tools
@@ -87,12 +89,17 @@ pub fn is_worker_thread(db: &Db, thread_id: &str) -> bool {
 /// `EmberThreadConfigSource::resolve` injects), returning it with the
 /// byte length of each appended section. Single source of truth for
 /// both injection and `/context` measurement.
-pub fn assemble_prompt(db: &Db, thread_id: &str, is_worker: bool) -> (String, PromptSectionBytes) {
+pub fn assemble_prompt(
+    db: &Db,
+    thread_id: &str,
+    is_worker: bool,
+) -> Result<(String, PromptSectionBytes), crate::store::SqliteStoreError> {
+    let profile = db.agent_profile(crate::store::DEFAULT_AGENT_PROFILE_ID)?;
     let mut sections = PromptSectionBytes::default();
     let mut prompt = if is_worker {
-        format!("{SYSTEM_PROMPT}\n\n{WORKER_PREAMBLE}")
+        format!("{}\n\n{}", profile.system_prompt, profile.worker_preamble)
     } else {
-        SYSTEM_PROMPT.to_string()
+        profile.system_prompt
     };
     sections.system = prompt.len();
     // Root catalogue: names/descriptions only, never bodies (slice 6).
@@ -142,7 +149,7 @@ pub fn assemble_prompt(db: &Db, thread_id: &str, is_worker: bool) -> (String, Pr
             sections.memory = prompt.len() - start;
         }
     }
-    (prompt, sections)
+    Ok((prompt, sections))
 }
 
 #[async_trait::async_trait(?Send)]
@@ -153,7 +160,7 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
     ) -> Result<ThreadConfig<ChannelSender, NoRapHttp>, Box<dyn std::error::Error + Send + Sync>>
     {
         let is_worker = is_worker_thread(&self.db, thread_id.as_str());
-        let (prompt, _sections) = assemble_prompt(&self.db, thread_id.as_str(), is_worker);
+        let (prompt, _sections) = assemble_prompt(&self.db, thread_id.as_str(), is_worker)?;
         if is_worker {
             let tools = tools::worker_tools(
                 &self.workspace,
@@ -181,5 +188,54 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
                 rap_notifier: None,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_assembly_reads_root_and_worker_text_from_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("prompt.db")).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE agent_profiles
+                 SET system_prompt='database root', worker_preamble='database worker'
+                 WHERE profile_id=?1",
+                [crate::store::DEFAULT_AGENT_PROFILE_ID],
+            )
+            .unwrap();
+
+        let (root_prompt, root_sections) = assemble_prompt(&db, "root", false).unwrap();
+        let (worker_prompt, worker_sections) = assemble_prompt(&db, "worker", true).unwrap();
+
+        assert_eq!(root_prompt, "database root");
+        assert_eq!(worker_prompt, "database root\n\ndatabase worker");
+        assert_eq!(root_sections.system, "database root".len());
+        assert_eq!(
+            worker_sections.system,
+            "database root\n\ndatabase worker".len()
+        );
+    }
+
+    #[test]
+    fn prompt_assembly_propagates_a_missing_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("prompt.db")).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM agent_profiles WHERE profile_id=?1",
+                [crate::store::DEFAULT_AGENT_PROFILE_ID],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            assemble_prompt(&db, "root", false),
+            Err(crate::store::SqliteStoreError::AgentProfileUnavailable)
+        ));
     }
 }

@@ -22,6 +22,7 @@
 //!   EXISTS`; no `ADD COLUMN`).
 //! * `0005` (T02 step 1) adds versioned workflow definitions, nodes and edges.
 //! * `0006` rebuilds edges with integer traversal limits for both PR #39 histories.
+//! * `0007` stores root and worker system prompt text in the default agent profile.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -87,6 +88,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 6,
         name: "workflow_edge_limits",
         sql: include_str!("migrations/0006_workflow_edge_limits.sql"),
+    },
+    Migration {
+        version: 7,
+        name: "agent_profiles",
+        sql: include_str!("migrations/0007_agent_profiles.sql"),
     },
 ];
 
@@ -372,7 +378,7 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 6);
+        assert_eq!(applied, 7);
         // Data + rerun: rows survive a second run (idempotence).
         conn.execute(
             "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -700,13 +706,13 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 6);
+        assert_eq!(applied, 7);
         // Re-running open is idempotent.
         run(&mut conn).expect("rerun migrations");
         let applied2: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count after rerun");
-        assert_eq!(applied2, 6);
+        assert_eq!(applied2, 7);
     }
 
     #[test]

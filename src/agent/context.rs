@@ -88,12 +88,11 @@ impl Session {
         let mut prompt_bytes = if sources.worker_thread {
             format!(
                 "{}\n\n{}",
-                super::prompt::SYSTEM_PROMPT,
-                super::prompt::WORKER_PREAMBLE
+                sources.agent_profile.system_prompt, sources.agent_profile.worker_preamble
             )
             .len()
         } else {
-            super::prompt::SYSTEM_PROMPT.len()
+            sources.agent_profile.system_prompt.len()
         };
         sections.system = prompt_bytes;
         if !sources.worker_thread && !sources.skills.is_empty() {
@@ -190,7 +189,18 @@ impl Session {
         let thread_id = self.thread_id();
         let tid = ThreadId::from(thread_id.clone());
         let is_worker = is_worker_thread(&self.db, &thread_id);
-        let (_prompt, sections) = assemble_prompt(&self.db, &thread_id, is_worker);
+        let sections = match assemble_prompt(&self.db, &thread_id, is_worker) {
+            Ok((_, sections)) => sections,
+            Err(_) => {
+                return ContextSnapshot {
+                    segments: vec![ContextSegment {
+                        label: "System prompt unavailable".into(),
+                        bytes: 0,
+                    }],
+                    compacted_away_bytes: 0,
+                };
+            }
+        };
         let tool_bytes = measure_tool_schema_bytes(self, is_worker);
         let (history_len, history_bytes, compacted_away) = measure_history_bytes(self, &tid).await;
         ContextSnapshot {
