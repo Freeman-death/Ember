@@ -1,7 +1,7 @@
 # Ember — multi-stage build
 # Stages: base -> test | build (native) | build-x86_64 (cross) -> service (P3 ingress) | runtime (last, default)
 
-FROM rust:1-slim AS base
+FROM rust:1-slim-bookworm AS base
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config \
@@ -17,7 +17,7 @@ COPY scripts ./scripts
 
 FROM base AS test
 
-# rust:1-slim uses the minimal rustup profile; fmt/clippy are not included by default.
+# rust:1-slim-bookworm uses the minimal rustup profile; fmt/clippy are not included by default.
 RUN rustup component add rustfmt clippy
 
 RUN cargo fmt --all --check
