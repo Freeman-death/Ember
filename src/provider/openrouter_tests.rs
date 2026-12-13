@@ -362,3 +362,41 @@ async fn chunked_sse_with_usage_persists_exact_row() {
         )
     );
 }
+
+/// A real HTTP EOF after a complete SSE line can leave incomplete inner
+/// JSON. No call from this batch may be dispatched, including earlier ones.
+#[tokio::test]
+async fn chunked_sse_eof_rejects_mixed_tool_batch() {
+    use futures_util::StreamExt;
+    let delta = serde_json::json!({
+        "choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "first", "function": {"name": "list", "arguments": "{}"}},
+            {"index": 1, "id": "second", "function": {
+                "name": "read", "arguments": r#"{"path":"private-fragment"#
+            }}
+        ]}}],
+        "usage": {"total_tokens": 12}
+    });
+    let payload = format!("data: {delta}\n\n");
+    let boundary = payload.find("fragment").expect("cut inside argument");
+    let base = serve_sse_once(split_sse(&payload, &[boundary])).await;
+    let provider = OpenRouterProvider::with_base_url(Some("test-key".into()), &base);
+    let sink = provider.usage_sink();
+    let cp = sink.checkpoint();
+    let mut stream = provider
+        .invoke_model("model-x", sse_request())
+        .await
+        .expect("invoke");
+    let error = stream
+        .next()
+        .await
+        .expect("expected provider error at EOF")
+        .expect_err("no call may precede the error");
+    assert!(error.to_string().contains("malformed tool arguments"));
+    assert!(!error.to_string().contains("private-fragment"));
+    assert!(
+        stream.next().await.is_none(),
+        "no subsequent calls or Final"
+    );
+    assert_eq!(sink.take_since("model-x", cp), None);
+}
