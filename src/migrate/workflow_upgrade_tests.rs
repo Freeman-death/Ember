@@ -120,14 +120,11 @@ fn both_preview_databases_reopen_through_store() {
         populate_branch_database(&mut conn, sql);
         let mut history = rows(&conn, HISTORY);
         drop(conn);
-
         for reopen in [false, true] {
             let db = Db::open(&path).unwrap();
             let definition = db.get_workflow_def("a").unwrap().unwrap();
-            assert_eq!(
-                (definition.def_id.as_str(), definition.name.as_str()),
-                ("a", "A")
-            );
+            assert_eq!(definition.def_id, "a");
+            assert_eq!(definition.name, "A");
             for (status, node_keys, edge) in &expected {
                 let version = db
                     .get_workflow_def_version("a", edge.version)
@@ -149,10 +146,9 @@ fn both_preview_databases_reopen_through_store() {
                     std::slice::from_ref(edge)
                 );
             }
-
             let conn = db.lock().unwrap();
             let current = rows(&conn, HISTORY);
-            assert_eq!(current.len(), 6);
+            assert_eq!(current.len(), MIGRATIONS.len());
             assert_eq!(current[5][0], Value::Integer(6));
             if reopen {
                 assert_eq!(current, history);
