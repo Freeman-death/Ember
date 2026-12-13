@@ -171,6 +171,7 @@ fn render_prompt_block(
     pal: Palette,
     block_top: u16,
     layout: &PromptLayout,
+    waiting: Option<&str>,
 ) {
     let input_rows = layout.height() as u16;
     // Prompt block: hairline, input lines, hairline, bottom line.
@@ -208,12 +209,17 @@ fn render_prompt_block(
         area.x,
         area.y + area.height - 1,
         area.width,
-        &bottom_line(app, pal),
+        &bottom_line(app, pal, waiting),
     );
 }
 
 /// Render the whole frame. Pure: same `(&App, Rect)` ⇒ same buffer.
 pub fn render(app: &App, area: Rect) -> Buffer {
+    render_with_waiting_label(app, area, waiting_label(app).as_deref())
+}
+
+/// Render with a waiting label sampled by the terminal driver.
+pub fn render_with_waiting_label(app: &App, area: Rect, waiting: Option<&str>) -> Buffer {
     let mut buf = Buffer::empty(area);
     if area.width == 0 || area.height == 0 {
         return buf;
@@ -245,6 +251,6 @@ pub fn render(app: &App, area: Rect) -> Buffer {
     if app.approval.is_some() {
         render_approval(&mut buf, area, pal, app, transcript_h);
     }
-    render_prompt_block(&mut buf, app, area, pal, block_top, &layout);
+    render_prompt_block(&mut buf, app, area, pal, block_top, &layout, waiting);
     buf
 }

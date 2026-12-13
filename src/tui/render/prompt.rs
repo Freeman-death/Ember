@@ -101,7 +101,7 @@ pub(super) fn fmt_num(n: usize) -> String {
     out
 }
 
-pub(super) fn bottom_line(app: &App, pal: Palette) -> Line<'static> {
+pub(super) fn bottom_line(app: &App, pal: Palette, waiting: Option<&str>) -> Line<'static> {
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if !app.model_label.is_empty() {
         segments.push(vec![Span::styled(
@@ -110,7 +110,7 @@ pub(super) fn bottom_line(app: &App, pal: Palette) -> Line<'static> {
         )]);
     }
     // §4 waiting TTFT timer (absent once first content arrives).
-    if let Some(wait) = waiting_label(app) {
+    if let Some(wait) = waiting {
         segments.push(vec![Span::styled(format!("thinking {wait}"), pal.muted())]);
     }
     // §4 TPS: provider-reported only; absent otherwise (never filler).

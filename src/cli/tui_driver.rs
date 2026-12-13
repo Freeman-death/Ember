@@ -79,29 +79,37 @@ impl DrawState {
         shared: &SharedApp,
     ) -> std::io::Result<bool> {
         let size = terminal.size()?;
-        let mut app = lock_app(shared);
-        let waiting_label = ember::tui::render::waiting_label(&app.app);
-        if !app.dirty
-            && self
-                .last
-                .as_ref()
-                .is_some_and(|(previous_size, previous_label)| {
-                    *previous_size == size && previous_label == &waiting_label
-                })
         {
-            return Ok(false);
+            let app = lock_app(shared);
+            if !app.dirty
+                && self
+                    .last
+                    .as_ref()
+                    .is_some_and(|(previous_size, previous_label)| {
+                        *previous_size == size
+                            && *previous_label == ember::tui::render::waiting_label(&app.app)
+                    })
+            {
+                return Ok(false);
+            }
         }
 
-        let result = terminal.draw(move |f| {
+        let mut waiting_label = None;
+        // The terminal may clear on resize before invoking this callback
+        // and flushes afterward. Hold the app lock only during composition.
+        let result = terminal.draw(|f| {
+            let mut app = lock_app(shared);
             let area = f.area();
-            *f.buffer_mut() = ember::tui::render::render(&app.app, area);
+            waiting_label = ember::tui::render::waiting_label(&app.app);
+            *f.buffer_mut() = ember::tui::render::render_with_waiting_label(
+                &app.app,
+                area,
+                waiting_label.as_deref(),
+            );
             if let Some(pos) = ember::tui::render::cursor_position(&app.app, area) {
                 f.set_cursor_position(pos);
             }
             app.dirty = false;
-            // Terminal flushing can block. Let snapshot writers proceed once
-            // the frame has been composed.
-            drop(app);
         });
         match result {
             Ok(frame) => {
@@ -525,6 +533,94 @@ mod redraw_tests {
 
     fn paint(draw: &mut DrawState, terminal: &mut Terminal<TestBackend>, app: &SharedApp) -> bool {
         draw.draw(terminal, app).expect("draw succeeds")
+    }
+
+    struct ResizeBackend {
+        backend: TestBackend,
+        app: SharedApp,
+        clock: Arc<FakeClock>,
+        clears: usize,
+        flushes: usize,
+    }
+
+    impl Backend for ResizeBackend {
+        fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            self.backend.draw(content)
+        }
+
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            self.backend.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            self.backend.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+            self.backend.get_cursor_position()
+        }
+
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            position: P,
+        ) -> std::io::Result<()> {
+            self.backend.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> std::io::Result<()> {
+            let _app = self.app.try_lock().expect("app is unlocked during clear");
+            self.clock.advance(Duration::from_millis(200));
+            self.clears += 1;
+            self.backend.clear()
+        }
+
+        fn size(&self) -> std::io::Result<Size> {
+            self.backend.size()
+        }
+
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            self.backend.window_size()
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _app = self.app.try_lock().expect("app is unlocked during flush");
+            self.flushes += 1;
+            self.backend.flush()
+        }
+    }
+
+    #[test]
+    fn resize_clear_and_flush_leave_app_unlocked() {
+        let (_, app, clock) = fixture();
+        let mut terminal = Terminal::new(ResizeBackend {
+            backend: TestBackend::new(100, 30),
+            app: Arc::clone(&app),
+            clock,
+            clears: 0,
+            flushes: 0,
+        })
+        .expect("test terminal");
+        lock_app(&app)
+            .edit()
+            .update(AppInput::Paste("hello".into()));
+        key(&app, KeyCode::Enter);
+        let mut draw = DrawState::default();
+        assert!(draw.draw(&mut terminal, &app).unwrap());
+        terminal.backend_mut().backend.resize(60, 18);
+        assert!(draw.draw(&mut terminal, &app).unwrap());
+        assert_eq!(terminal.backend().clears, 1);
+        assert_eq!(terminal.backend().flushes, 2);
+        let buffer = terminal.backend().backend.buffer();
+        let status = (0..60)
+            .map(|column| buffer[(column, 17)].symbol())
+            .collect::<String>();
+        assert!(status.contains("thinking 0:00.2"), "{status}");
+        // Clearing advanced the clock before composition. Cache the label
+        // actually rendered, so the next unchanged poll can skip the draw.
+        assert!(!draw.draw(&mut terminal, &app).unwrap());
     }
 
     #[test]
