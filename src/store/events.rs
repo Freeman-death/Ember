@@ -578,7 +578,22 @@ impl Db {
         run_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<EventRecord>, SqliteStoreError> {
-        self.list_events_after(run_id, i64::MIN, limit)
+        let conn = self.lock()?;
+        let filter = if run_id.is_some() {
+            "WHERE run_id = ?2"
+        } else {
+            ""
+        };
+        let sql = format!("SELECT {EVENT_COLUMNS} FROM events {filter} ORDER BY id DESC LIMIT ?1");
+        let mut stmt = conn.prepare(&sql)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = match run_id {
+            Some(run) => stmt.query_map(params![limit, run], event_from_row)?,
+            None => stmt.query_map(params![limit], event_from_row)?,
+        };
+        let mut events = rows.collect::<Result<Vec<_>, _>>()?;
+        events.reverse();
+        Ok(events)
     }
 
     /// Events with `id > after_id` (optionally scoped to one run),

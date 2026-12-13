@@ -129,7 +129,7 @@ not open the database: they talk to the daemon over a Unix domain socket.
 * `events --follow`: streams `stream` frames under one request `id` as new
   rows appear, then an `end` frame on daemon shutdown. Disconnecting the
   client ends that stream only; the daemon keeps serving. A non-`--follow`
-  tail is a single `events.tail` reply.
+  tail returns the newest 200 matching events in ascending ID order.
 * Errors: no daemon listening (missing/refused socket) reports
   `no daemon is running (start one with 'ember daemon')`; a daemon speaking
   an unsupported protocol version reports the mismatch and asks for an

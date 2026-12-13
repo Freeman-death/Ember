@@ -1049,3 +1049,34 @@ fn event_pause_flags_default_off_and_are_per_run() {
     db.set_global_paused(false).expect("resume global");
     assert!(!db.is_global_paused().expect("global resumed"));
 }
+
+#[test]
+fn newest_event_window_is_scoped_before_limit_and_follow_pages_forward() {
+    let (_dir, db) = open_test_db();
+    let tail = |run, limit| {
+        db.list_events(run, limit)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>()
+    };
+    assert!(tail(None, 2).is_empty());
+    for i in 1..=5 {
+        let mut event = new_test_event(&format!("tail{i}"), 100);
+        event.run_id = Some(if i % 2 == 1 { "a" } else { "b" }.into());
+        enqueue_inserted(&db, &event);
+    }
+    assert!(tail(None, 0).is_empty());
+    assert_eq!(tail(None, 5), [1, 2, 3, 4, 5]);
+    assert_eq!(tail(None, 4), [2, 3, 4, 5]);
+    assert_eq!(tail(Some("a"), 2), [3, 5]);
+    assert_eq!(tail(Some("b"), 2), [2, 4]);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let page = db
+            .list_events_after(None, ids.last().copied().unwrap_or(0), 2)
+            .unwrap();
+        ids.extend(page.into_iter().map(|e| e.id));
+    }
+    assert_eq!(ids, [1, 2, 3, 4, 5]);
+}
