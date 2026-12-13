@@ -129,7 +129,7 @@ pub(crate) async fn build_snapshot(
         .clone()
         .unwrap_or_else(|| selection.provider_id.clone());
     let (model_items, context_limit) = collect_model_items(session).await;
-    let breakdown = session.context_breakdown_from_sources(&sources);
+    let breakdown = session.context_breakdown_from_sources(&sources)?;
     let usage_lines = sources.usage_lines.clone();
     let sessions: Vec<SessionItemView> = sources
         .sessions

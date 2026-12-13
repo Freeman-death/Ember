@@ -83,7 +83,7 @@ async fn measure_history_bytes(session: &Session, tid: &ThreadId<String>) -> (us
 impl Session {
     fn prompt_sections_from_snapshot(
         sources: &crate::store::SnapshotDbSources,
-    ) -> super::prompt::PromptSectionBytes {
+    ) -> Result<super::prompt::PromptSectionBytes, crate::store::SqliteStoreError> {
         let mut sections = super::prompt::PromptSectionBytes::default();
         let mut prompt_bytes = if sources.worker_thread {
             format!(
@@ -105,11 +105,18 @@ impl Session {
             sections.catalogue = prompt_bytes - start;
         }
         let start = prompt_bytes;
+        let mut available_skill_bytes = sources.activated_skill_budget;
         for record in &sources.activations {
-            if let Some((name, body)) = crate::skills::verified_skill_body(
+            let (verified, bytes_read) = crate::skills::verified_skill_body_bounded(
                 std::path::Path::new(&record.path),
                 &record.body_hash,
-            ) {
+                available_skill_bytes,
+            )
+            .map_err(|_| crate::store::SqliteStoreError::ResponseTooLarge)?;
+            available_skill_bytes = available_skill_bytes
+                .checked_sub(bytes_read)
+                .ok_or(crate::store::SqliteStoreError::ResponseTooLarge)?;
+            if let Some((name, body)) = verified {
                 sections.activated_names.push(name.clone());
                 prompt_bytes += format!(
                     "\n\n<activated_skill name=\"{name}\">\n{}\n</activated_skill>",
@@ -128,17 +135,17 @@ impl Session {
             }
             sections.memory = prompt_bytes - start;
         }
-        sections
+        Ok(sections)
     }
 
     pub(crate) fn context_breakdown_from_sources(
         &self,
         sources: &crate::store::SnapshotDbSources,
-    ) -> crate::tui::app::ContextSnapshot {
+    ) -> Result<crate::tui::app::ContextSnapshot, crate::store::SqliteStoreError> {
         use crate::tui::app::{ContextSegment, ContextSnapshot};
-        let sections = Self::prompt_sections_from_snapshot(sources);
+        let sections = Self::prompt_sections_from_snapshot(sources)?;
         let tool_bytes = measure_tool_schema_bytes(self, sources.worker_thread);
-        ContextSnapshot {
+        Ok(ContextSnapshot {
             segments: vec![
                 ContextSegment {
                     label: "System prompt".into(),
@@ -166,7 +173,7 @@ impl Session {
                 },
             ],
             compacted_away_bytes: sources.compacted_away_bytes,
-        }
+        })
     }
 
     /// Measured `/context` breakdown (P4 §3) from the actual

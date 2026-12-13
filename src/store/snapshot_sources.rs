@@ -11,6 +11,7 @@ pub(crate) struct SnapshotDbSources {
     pub(crate) skills: Vec<SkillRecord>,
     pub(crate) activations: Vec<SkillRecord>,
     pub(crate) usage_lines: Vec<String>,
+    pub(crate) activated_skill_budget: usize,
     pub(crate) worker_thread: bool,
     pub(crate) history_messages: usize,
     pub(crate) history_bytes: usize,
@@ -40,7 +41,7 @@ fn collect_snapshot_sources(
     budget: usize,
     after_preflight: impl FnOnce(),
 ) -> Result<SnapshotDbSources, SqliteStoreError> {
-    check_snapshot_sources(conn, thread_id, budget)?;
+    let activated_skill_budget = check_snapshot_sources(conn, thread_id, budget)?;
     after_preflight();
 
     let worker_thread = conn.query_row(
@@ -61,6 +62,7 @@ fn collect_snapshot_sources(
         skills,
         activations,
         usage_lines,
+        activated_skill_budget,
         worker_thread,
         history_messages,
         history_bytes,
@@ -72,8 +74,10 @@ fn check_snapshot_sources(
     conn: &Connection,
     thread_id: &str,
     remaining: usize,
-) -> Result<(), SqliteStoreError> {
-    // A source byte can expand to six escaped bytes in a JSON string.
+) -> Result<usize, SqliteStoreError> {
+    // A source byte can expand to six escaped bytes in a JSON string. Row
+    // scaffolding is charged at 512 bytes so fixed JSON fields, numbers,
+    // labels, and delimiters remain covered after applying that factor.
     let mut remaining = remaining / 6;
     charge(conn, ROOT_SUMMARIES, [], &mut remaining)?;
     charge(conn, SCOPED_MEMORY, [thread_id], &mut remaining)?;
@@ -81,7 +85,8 @@ fn check_snapshot_sources(
     charge(conn, ACTIVATIONS, [thread_id], &mut remaining)?;
     charge(conn, CONTEXT_MESSAGES, [thread_id], &mut remaining)?;
     charge(conn, COMPACTIONS, [thread_id], &mut remaining)?;
-    charge(conn, USAGE_MODELS, [], &mut remaining)
+    charge(conn, USAGE_MODELS, [], &mut remaining)?;
+    Ok(remaining)
 }
 
 fn charge(
@@ -282,39 +287,39 @@ fn root_history(
 }
 
 const ROOT_SUMMARIES: &str = "
-    SELECT coalesce(sum(64 + length(CAST(t.thread_id AS BLOB)) + coalesce(
+    SELECT coalesce(sum(512 + length(CAST(t.thread_id AS BLOB)) + coalesce(
         (SELECT length(CAST(message_json AS BLOB)) FROM messages
          WHERE thread_id=t.thread_id ORDER BY ord ASC LIMIT 1), 0)), 0)
     FROM threads t
     WHERE t.parent_thread_id IS NULL AND t.deleted_at IS NULL AND t.is_compaction=0";
 
 const SCOPED_MEMORY: &str = "
-    SELECT coalesce(sum(64 + length(CAST(scope_thread_id AS BLOB)) +
+    SELECT coalesce(sum(512 + length(CAST(scope_thread_id AS BLOB)) +
         length(CAST(key AS BLOB)) + length(CAST(value AS BLOB))), 0)
     FROM memory WHERE deleted_at IS NULL AND root_thread_id=coalesce(
         (SELECT root_thread_id FROM threads WHERE thread_id=?1), ?1)";
 
 const SKILLS: &str = "
-    SELECT coalesce(sum(64 + length(CAST(name AS BLOB)) +
+    SELECT coalesce(sum(512 + length(CAST(name AS BLOB)) +
         length(CAST(path AS BLOB)) + length(CAST(description AS BLOB)) +
         length(CAST(body_hash AS BLOB))), 0)
     FROM skills";
 
 const ACTIVATIONS: &str = "
-    SELECT coalesce(sum(64 + length(CAST(skill_name AS BLOB)) +
+    SELECT coalesce(sum(512 + length(CAST(skill_name AS BLOB)) +
         length(CAST(path AS BLOB)) + length(CAST(body_hash AS BLOB))), 0)
     FROM skill_activations WHERE thread_id=?1";
 
 const CONTEXT_MESSAGES: &str = "
-    SELECT coalesce(sum(64 + length(CAST(message_json AS BLOB))), 0)
+    SELECT coalesce(sum(512 + length(CAST(message_json AS BLOB))), 0)
     FROM messages WHERE thread_id=?1";
 
 const COMPACTIONS: &str = "
-    SELECT coalesce(sum(64 + length(CAST(summary AS BLOB))), 0)
+    SELECT coalesce(sum(512 + length(CAST(summary AS BLOB))), 0)
     FROM compactions WHERE thread_id=?1";
 
 const USAGE_MODELS: &str = "
-    SELECT coalesce(sum(64 + coalesce(length(CAST(model AS BLOB)), 0)), 0)
+    SELECT coalesce(sum(512 + coalesce(length(CAST(model AS BLOB)), 0)), 0)
     FROM (SELECT DISTINCT model FROM message_usage)";
 
 #[cfg(test)]
@@ -330,6 +335,27 @@ mod tests {
 
         assert!(matches!(
             db.session_snapshot_sources("root", 1024),
+            Err(SqliteStoreError::ResponseTooLarge)
+        ));
+    }
+
+    #[test]
+    fn snapshot_source_preflight_charges_short_rows_for_serialized_overhead() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("snapshot.db")).unwrap();
+        let conn = db.lock().unwrap();
+        for index in 0..16 {
+            let thread_id = format!("r{index}");
+            conn.execute(
+                "INSERT INTO threads (thread_id, root_thread_id) VALUES (?1, ?1)",
+                [&thread_id],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        assert!(matches!(
+            db.session_snapshot_sources("r0", 8 * 1024),
             Err(SqliteStoreError::ResponseTooLarge)
         ));
     }

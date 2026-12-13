@@ -132,6 +132,45 @@ pub fn verified_skill_body(path: &Path, expected_hash: &str) -> Option<(String, 
     Some((name, body))
 }
 
+#[derive(Debug)]
+pub(crate) struct SkillBodyTooLarge;
+
+/// Snapshot-only variant that bounds bytes read even if the file grows
+/// between metadata checks. Unreadable or stale skills remain omitted.
+pub(crate) fn verified_skill_body_bounded(
+    path: &Path,
+    expected_hash: &str,
+    max_bytes: usize,
+) -> Result<(Option<(String, String)>, usize), SkillBodyTooLarge> {
+    use std::io::Read;
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return Ok((None, 0));
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Ok((None, 0));
+    }
+    if bytes.len() > max_bytes {
+        return Err(SkillBodyTooLarge);
+    }
+    let bytes_read = bytes.len();
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok((None, bytes_read));
+    };
+    let Some((name, _description, body)) = split_skill_frontmatter(&text) else {
+        return Ok((None, bytes_read));
+    };
+    if body_hash(&body) != expected_hash {
+        return Ok((None, bytes_read));
+    }
+    Ok((Some((name, body)), bytes_read))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +191,19 @@ mod tests {
         assert!(split_skill_frontmatter("---\nname: x\nbody").is_none());
         assert!(split_skill_frontmatter("name: x\n---\nbody").is_none());
         assert!(split_skill_frontmatter("---\nname:\n---\nbody").is_none());
+    }
+
+    #[test]
+    fn bounded_verified_skill_read_refuses_oversized_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("SKILL.md");
+        std::fs::write(
+            &path,
+            format!("---\nname: alpha\n---\n{}", "x".repeat(4096)),
+        )
+        .expect("write skill");
+
+        assert!(verified_skill_body_bounded(&path, "unused", 128).is_err());
     }
 
     #[test]
