@@ -30,6 +30,7 @@ use crate::store::{
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub mod def;
 pub mod errors;
 pub mod manifest;
 mod test_log;

@@ -114,6 +114,24 @@ CREATE TABLE workflow_edges (
 | `notify` | send a message through channels (T12) | `ok` |
 | `end` | terminal: `succeeded`, `failed` or `escalated` | — |
 
+### Node configuration (v1)
+
+Each node uses a JSON object in `config_json`. The typed definition model
+rejects missing required fields, unknown fields, and incorrect field types
+with an error identifying the node. Optional fields are marked below.
+
+| kind | config fields |
+|---|---|
+| `start`, `split` | empty object |
+| `agent` | role name `role`, optional `brief_template`, `output_schema`, positive `timeout_secs` and custom port list `ports` |
+| `command` | command text `command` |
+| `gate` | approval message `prompt` |
+| `condition` | object `expression` with `op` and template reference `left`. Operators `==` and `!=` take a JSON `right` value, `in` takes a `right` array, and `exists` takes only `left` |
+| `foreach` | list template reference `items` |
+| `join` | object `wait_for` with `mode` of `all`, `any` or `n`. Mode `n` requires a positive integer `count` |
+| `notify` | message template `message` |
+| `end` | `outcome` of `succeeded`, `failed` or `escalated` |
+
 ### Validation rules
 
 Exactly one `start`; every node reachable; at least one `end`; every port
