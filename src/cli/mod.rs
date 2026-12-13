@@ -12,7 +12,7 @@ pub(crate) mod tui_driver;
 pub(crate) mod tui_host;
 pub(crate) mod workflow_cmd;
 
-use ember::agent::Session;
+use ember::agent::{model::initial_provider_id, Session};
 use ember::approver::PolicyApprover;
 use ember::config::{
     env_flag, resolve_data_dir, resolve_db_path, resolve_openrouter_key, resolve_user_skills_dir,
@@ -121,48 +121,17 @@ pub(crate) async fn run_async(cli: Cli) -> i32 {
     // PolicyApprover on /dev/tty, fail-closed, exactly as before.
     let tui_path = cli.once.is_none() && !cli.resume && tui_tty_available();
 
-    // T01 slice 6 attach policy — interactive TTY path ONLY.
-    // Probe = connect + `session.init` handshake. A stale/refused
-    // socket falls back to in-process with a notice; a live but
-    // incompatible daemon fails (no split-brain). `--once`,
-    // `--resume`, and the non-TTY REPL never reach this branch and
-    // keep their current construction and byte paths exactly.
     if tui_path {
-        let socket = ember::daemon::control::ControlConfig::resolve(&config.data_dir).socket_path;
-        if socket.exists() {
-            match ember::daemon::client::probe_session(&socket).await {
-                Ok(_) => {
-                    return tui_client::run_tui_client(&socket).await;
-                }
-                Err(ember::daemon::client::ClientError::NotRunning)
-                | Err(ember::daemon::client::ClientError::Connect) => {
-                    eprintln!(
-                        "ember: daemon control socket is stale or refused; \
-                         running in-process (start `ember daemon` to attach)"
-                    );
-                }
-                Err(e) => {
-                    eprintln!(
-                        "ember: the running daemon is incompatible with this TUI client: {e}"
-                    );
-                    return 1;
-                }
-            }
+        if let Some(code) = try_attach_tui(&config).await {
+            return code;
+        }
+        if report_missing_tui_credentials(&config, cli.provider.as_deref()) {
+            return 1;
         }
     }
     let approval_slot: Option<Arc<ember::tui::ApprovalSlot>> =
         tui_path.then(|| Arc::new(ember::tui::ApprovalSlot::new()));
-    let approver: Arc<dyn ember::approver::Approver> = match &approval_slot {
-        Some(slot) => Arc::new(ember::tui::TuiApprover {
-            mode: config.permission_mode.clone(),
-            audit_path: Some(config.data_dir.join("approvals.log")),
-            slot: slot.clone(),
-        }),
-        None => Arc::new(PolicyApprover {
-            mode: config.permission_mode.clone(),
-            audit_path: Some(config.data_dir.join("approvals.log")),
-        }),
-    };
+    let approver = personal_approver(&config, approval_slot.as_ref());
 
     let was_fake = config.fake_model;
     let session = Session::start(config, approver, cli.provider.clone(), cli.model.clone()).await;
@@ -198,4 +167,63 @@ pub(crate) async fn run_async(cli: Cli) -> i32 {
 
     session.shutdown().await;
     code
+}
+
+fn personal_approver(
+    config: &AppConfig,
+    approval_slot: Option<&Arc<ember::tui::ApprovalSlot>>,
+) -> Arc<dyn ember::approver::Approver> {
+    match approval_slot {
+        Some(slot) => Arc::new(ember::tui::TuiApprover {
+            mode: config.permission_mode.clone(),
+            audit_path: Some(config.data_dir.join("approvals.log")),
+            slot: slot.clone(),
+        }),
+        None => Arc::new(PolicyApprover {
+            mode: config.permission_mode.clone(),
+            audit_path: Some(config.data_dir.join("approvals.log")),
+        }),
+    }
+}
+
+/// Only the interactive TTY path reaches this probe. A stale socket falls
+/// back locally, while a live incompatible daemon fails closed.
+async fn try_attach_tui(config: &AppConfig) -> Option<i32> {
+    let socket = ember::daemon::control::ControlConfig::resolve(&config.data_dir).socket_path;
+    if !socket.exists() {
+        return None;
+    }
+    match ember::daemon::client::probe_session(&socket).await {
+        Ok(_) => Some(tui_client::run_tui_client(&socket).await),
+        Err(ember::daemon::client::ClientError::NotRunning)
+        | Err(ember::daemon::client::ClientError::Connect) => {
+            eprintln!(
+                "ember: daemon control socket is stale or refused; \
+                 running in-process (start `ember daemon` to attach)"
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("ember: the running daemon is incompatible with this TUI client: {e}");
+            Some(1)
+        }
+    }
+}
+
+fn report_missing_tui_credentials(config: &AppConfig, cli_provider: Option<&str>) -> bool {
+    let settings = config.current_settings();
+    let provider = initial_provider_id(
+        config.fake_model,
+        cli_provider,
+        settings.provider_id.as_deref(),
+    );
+    if provider != ember::provider::OPENROUTER_PROVIDER_ID || resolve_openrouter_key().is_some() {
+        return false;
+    }
+    eprintln!(
+        "OpenRouter configuration needed.\n\
+         Set OPENROUTER_API_KEY and restart Ember.\n\
+         For offline use, run ember --fake --provider scripted."
+    );
+    true
 }

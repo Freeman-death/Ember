@@ -59,6 +59,12 @@ cargo build
 ./target/debug/ember --models     # live tool-capable model catalog
 ```
 
+When starting the TUI locally with OpenRouter selected, Ember checks for
+credentials before loading the model catalog. If the key is missing, set
+`OPENROUTER_API_KEY` and restart, or run `ember --fake --provider scripted` to
+work offline. When the TUI attaches to a daemon, the daemon owns provider
+configuration.
+
 In terminals that support bracketed paste, pasting inserts text at the TUI
 cursor. The prompt scrolls to keep the cursor visible across line breaks and
 wrapped words. Sent messages retain their muted color across rows.
