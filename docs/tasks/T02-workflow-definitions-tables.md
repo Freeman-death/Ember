@@ -132,6 +132,24 @@ with an error identifying the node. Optional fields are marked below.
 | `notify` | message template `message` |
 | `end` | `outcome` of `succeeded`, `failed` or `escalated` |
 
+### Canonical JSON and checksum
+
+Canonical definitions encode the definition ID, name, description, version,
+input schema when present, settings, nodes, and edges in compact UTF-8 JSON
+with one trailing LF. An omitted input schema field represents an absent
+schema. Each node's `kind` and `config` are sibling fields. Lifecycle
+metadata (timestamps, status, and the stored checksum) is excluded.
+
+Object keys are sorted recursively by their string ordering. The node and
+edge arrays are sorted by node key and edge ID respectively. All other
+arrays preserve their order. Duplicate node keys, duplicate edge IDs,
+a mismatched definition ID, and non-finite editor coordinates are errors.
+Workflow definition JSON reads preserve floating-point round-trip
+precision and reject duplicate JSON object keys. Zero editor coordinates
+encode as `0.0` so a SQLite REAL readback preserves the canonical bytes.
+The checksum is lowercase hexadecimal SHA-256 of the canonical bytes,
+including the trailing LF.
+
 ### Validation rules
 
 Exactly one `start`; every node reachable; at least one `end`; every port
