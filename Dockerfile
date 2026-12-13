@@ -22,6 +22,11 @@ RUN rustup component add rustfmt clippy
 
 RUN cargo fmt --all --check
 RUN cargo clippy --all-targets --locked -- -D warnings
+# Daemon integration tests invoke the external kill command.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends procps \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY docs/design/p4-showcases ./docs/design/p4-showcases
 RUN cargo test --locked
 
