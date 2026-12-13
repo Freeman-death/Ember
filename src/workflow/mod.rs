@@ -35,6 +35,7 @@ pub mod def;
 pub mod errors;
 pub mod manifest;
 mod test_log;
+pub mod validate;
 use errors::io_with;
 pub use errors::WorkflowError;
 use manifest::copy_tree;
