@@ -739,7 +739,8 @@ mod control_window_tests {
     fn escaped_payload_is_rejected_before_event_materialization_budget() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("events.db")).unwrap();
-        let payload = serde_json::to_string(&"\"".repeat(2 * 1024 * 1024)).unwrap();
+        let payload = serde_json::to_string(&"\"".repeat(5 * 1024 * 1024)).unwrap();
+        assert!(serde_json::to_vec(&payload).unwrap().len() > 16 * 1024 * 1024);
         let event = NewEvent::new(None, "oversized", payload, "large", now_unix());
         db.enqueue_event(&event).unwrap();
 
