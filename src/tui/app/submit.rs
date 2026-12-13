@@ -30,16 +30,26 @@ impl super::App {
     }
 
     pub(super) fn submit(&mut self) -> Vec<Effect> {
-        let text = self.input.trim().to_string();
-        if text.is_empty() {
+        if self.input.trim().is_empty() {
             return Vec::new();
         }
+        // Multiline drafts may be code, including leading // comments.
+        let multiline = self.input.contains('\n');
+        let text = if multiline {
+            std::mem::take(&mut self.input)
+        } else {
+            self.input.trim().to_string()
+        };
         self.history.push(text.clone());
         self.history_idx = None;
         self.input.clear();
         self.cursor = 0;
         self.scroll = 0;
-        self.dispatch_submitted_text(text)
+        if multiline {
+            self.send_prompt(text)
+        } else {
+            self.dispatch_submitted_text(text)
+        }
     }
 
     fn dispatch_submitted_text(&mut self, text: String) -> Vec<Effect> {

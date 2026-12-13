@@ -1,6 +1,6 @@
 //! Pure TUI state machine (P4 M2): no I/O, no printing.
 //!
-//! `App::update` consumes key / UI events and returns [`Effect`]s for
+//! `App::update` consumes keys, pastes and UI events and returns [`Effect`]s for
 //! the embedding loop (in `main.rs`) to perform. Time comes through
 //! the [`Clock`] trait so tests inject a [`FakeClock`].
 //!
@@ -250,6 +250,18 @@ impl App {
     pub fn update(&mut self, input: AppInput) -> Vec<Effect> {
         match input {
             AppInput::Key(k) => self.update_key(k),
+            AppInput::Paste(text) => {
+                if !self.busy && self.overlay.is_none() && self.approval.is_none() {
+                    let mut draft = text.replace("\r\n", "\n").replace('\r', "\n");
+                    draft.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+                    if !draft.is_empty() {
+                        self.insert_str(&draft);
+                        self.menu_selected = 0;
+                        self.menu_dismissed = false;
+                    }
+                }
+                Vec::new()
+            }
             AppInput::Ui(e) => self.update_ui(e),
         }
     }

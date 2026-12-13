@@ -935,3 +935,63 @@ fn t11_harness_contract_and_classic_removed() {
         "expected unknown-argument rejection, got: {combined}"
     );
 }
+
+#[test]
+fn paste_multiline_unicode_waits_for_enter_and_sends_once() {
+    use ember::tui::AppInput;
+    let (mut app, _) = fixture_app(false);
+    let block = "  café\n東京\n🦀 end\n";
+    assert!(app
+        .update(AppInput::Paste("  café\r\n東京\r🦀 end\n".into()))
+        .is_empty());
+    assert_eq!(app.input(), block);
+    let screen = rows(&render(&app, 60, 18)).join("\n");
+    for marker in ["café", "東", "京", "end"] {
+        assert!(screen.contains(marker), "{screen}");
+    }
+    let effects = app.update_key(key(KeyCode::Enter));
+    assert!(matches!(effects.as_slice(), [Effect::SendPrompt(text)] if text == block));
+    let transcript = rows(&render(&app, 60, 18));
+    assert!(
+        transcript.windows(3).any(|lines| lines[0].contains("café")
+            && lines[1].contains('東')
+            && lines[2].contains("end")),
+        "{transcript:?}"
+    );
+    assert_eq!(app.input(), "");
+    assert!(app.update(AppInput::Paste("busy".into())).is_empty());
+    assert_eq!(app.input(), "");
+}
+
+#[test]
+fn paste_edits_at_cursor_and_cannot_answer_approval() {
+    use ember::tui::AppInput;
+    let (mut app, _) = fixture_app(false);
+    app.update_key(key(KeyCode::Char('界')));
+    app.update_key(key(KeyCode::Left));
+    assert!(app.update(AppInput::Paste("?é\n".into())).is_empty());
+    app.update_key(key(KeyCode::Char('!')));
+    assert_eq!(app.input(), "?é\n!界");
+    app.show_approval(approval_fixture());
+    assert!(app.update(AppInput::Paste("y\n".into())).is_empty());
+    assert!(app.approval_active());
+    assert!(matches!(
+        app.update_key(key(KeyCode::Esc)).as_slice(),
+        [Effect::ApprovalDecision(false)]
+    ));
+    app.update_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+    assert!(app.overlay_is_model());
+    assert!(app.update(AppInput::Paste("overlay".into())).is_empty());
+    assert_eq!(app.input(), "?é\n!界");
+}
+
+#[test]
+fn paste_multiline_slash_text_is_literal_and_control_codes_are_inert() {
+    use ember::tui::AppInput;
+    let (mut app, _) = fixture_app(false);
+    assert!(app
+        .update(AppInput::Paste("/quit\n\tcode\x03\x1b".into()))
+        .is_empty());
+    let effects = app.update_key(key(KeyCode::Enter));
+    assert!(matches!(effects.as_slice(), [Effect::SendPrompt(text)] if text == "/quit\n\tcode"));
+}

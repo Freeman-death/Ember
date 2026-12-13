@@ -59,7 +59,13 @@ cargo build
 ./target/debug/ember --models     # live tool-capable model catalog
 ```
 
-In the TUI: just type to chat. Slash commands: `/model` (fuzzy picker
+In terminals that support bracketed paste, pasting inserts text at the TUI
+cursor. Press Enter to send the draft once. Multiline drafts are sent as
+chat text even when they start with `/`. Ember preserves indentation and
+line breaks, normalizes CRLF and CR to LF, and strips other control
+characters except tabs. Paste is ignored during turns, overlays and approvals.
+
+Slash commands include `/model` (fuzzy picker
 overlay), `/context`, `/usage`, `/sessions`, `/memory`, `/status`,
 `/tools`, `/skills`, `/skill
 <name>`, `/stop <id>`, `/purge <id>`, `/new`, `/help`, `/exit`.

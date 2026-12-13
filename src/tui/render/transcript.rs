@@ -16,11 +16,11 @@ pub(super) fn transcript_display_lines(
     for entry in &app.transcript {
         match entry {
             TranscriptLine::User(text) => {
-                let line = Line::from(vec![
-                    Span::styled("› ".to_string(), pal.muted()),
-                    Span::styled(text.clone(), pal.muted()),
-                ]);
-                out.extend(wrap_styled(vec![line], width));
+                let lines = text.split('\n').enumerate().map(|(i, line)| {
+                    let prefix = if i == 0 { "› " } else { "  " };
+                    Line::styled(format!("{prefix}{line}"), pal.muted())
+                });
+                out.extend(wrap_styled(lines.collect(), width));
                 prev_was_user = true;
             }
             TranscriptLine::Assistant(raw) => {
