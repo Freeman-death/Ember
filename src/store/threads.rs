@@ -1,7 +1,9 @@
 //! Thread listing/lifecycle (moved verbatim from store.rs, T00 Q5).
 
 use super::{Db, SqliteStoreError, ThreadSummary};
+use infinity_agent_core::message::InfinityMessage;
 use rusqlite::{params, OptionalExtension};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 impl Db {
     /// Root-thread summaries for the TUI `/sessions` overlay: every
@@ -77,32 +79,72 @@ impl Db {
         Ok(out)
     }
 
-    /// True when `parent_thread_id`'s persisted history already carries a
-    /// report for `child_thread_id` — either the genuine close report
-    /// ("Child thread with ID <id> has shut down. Report from child
-    /// thread: ...") or Ember's synthesized stop report ("... was
-    /// stopped by Ember ..."). Startup reconciliation uses this to stay
-    /// exactly-once: a delivered report is never re-synthesized.
+    /// Filter a closed-child snapshot against persisted report history,
+    /// retaining spawn order and reading each parent history once.
+    pub(crate) fn closed_children_missing_report(
+        &self,
+        closed: Vec<(String, String)>,
+    ) -> Result<Vec<(String, String)>, SqliteStoreError> {
+        let mut deliveries = HashMap::new();
+        let mut missing = Vec::new();
+        for (child_id, parent_id) in closed {
+            let children = match deliveries.entry(parent_id.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(self.parent_report_children(&parent_id)?),
+            };
+            if !children.contains(&child_id) {
+                missing.push((child_id, parent_id));
+            }
+        }
+        Ok(missing)
+    }
+
+    /// True when the parent's persisted history carries a report for this child.
     pub fn parent_report_delivered(
         &self,
         parent_thread_id: &str,
         child_thread_id: &str,
     ) -> Result<bool, SqliteStoreError> {
+        Ok(self
+            .parent_report_children(parent_thread_id)?
+            .contains(child_thread_id))
+    }
+
+    fn parent_report_children(
+        &self,
+        parent_thread_id: &str,
+    ) -> Result<HashSet<String>, SqliteStoreError> {
         let conn = self.lock()?;
-        let genuine = format!("Child thread with ID {child_thread_id} has shut down");
-        let stopped = format!("Child thread with ID {child_thread_id} was stopped by Ember");
-        let n: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE thread_id=?1 AND (message_json LIKE ?2 OR message_json LIKE ?3)",
-                params![
-                    parent_thread_id,
-                    format!("%{genuine}%"),
-                    format!("%{stopped}%")
-                ],
-                |r| r.get(0),
-            )
-            ?;
-        Ok(n > 0)
+        let mut stmt =
+            conn.prepare("SELECT dedup_id, message_json FROM messages WHERE thread_id=?1")?;
+        let mut rows = stmt.query(params![parent_thread_id])?;
+        let mut children = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(1)?;
+            match serde_json::from_str::<InfinityMessage>(&json)? {
+                InfinityMessage::SubscriptionEvent {
+                    child_thread_id: Some(child_id),
+                    ..
+                } => {
+                    children.insert(child_id.as_str().to_owned());
+                }
+                InfinityMessage::ToolResult { result, .. }
+                    if result.id.is_empty() && result.call_id.is_none() =>
+                {
+                    // Ember's untagged fallback has no associated call.
+                    // Ordinary results can use their tool call ID for dedup.
+                    let dedup_id: String = row.get(0)?;
+                    if let Some(child_id) = dedup_id
+                        .strip_prefix("stop-")
+                        .or_else(|| dedup_id.strip_prefix("restart-report-"))
+                    {
+                        children.insert(child_id.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(children)
     }
 
     pub fn record_stop(&self, thread_id: &str, reason: &str) -> Result<bool, SqliteStoreError> {
@@ -159,5 +201,71 @@ impl Db {
             )
             .optional()?;
         Ok(v.flatten().is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infinity_provider_protocol::message::{ToolResult, UserContent};
+    use infinity_provider_protocol::Message;
+    use std::time::Instant;
+
+    #[test]
+    fn closed_report_scan_matches_legacy_replay_ids_across_large_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("reports.db")).unwrap();
+        let closed: Vec<_> = (0..100)
+            .map(|i| (format!("child-{i}"), "parent".to_owned()))
+            .collect();
+        let quoted = InfinityMessage::from_message(Message::user(format!(
+            "Child thread with ID child-0 has shut down {}",
+            "x".repeat(512)
+        )));
+        let legacy = InfinityMessage::from_message(Message::User {
+            content: vec![UserContent::ToolResult(ToolResult {
+                id: String::new(),
+                call_id: None,
+                content: Vec::new(),
+            })],
+        });
+        let ordinary = InfinityMessage::from_message(Message::User {
+            content: vec![UserContent::ToolResult(ToolResult {
+                id: "ordinary-call".to_owned(),
+                call_id: Some("provider-call".to_owned()),
+                content: Vec::new(),
+            })],
+        });
+        let ordinary_json = serde_json::to_string(&ordinary).unwrap();
+        let quoted_json = serde_json::to_string(&quoted).unwrap();
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "WITH RECURSIVE seq(n) AS (
+                VALUES (0) UNION ALL SELECT n + 1 FROM seq WHERE n < 9996
+             )
+             INSERT INTO messages (thread_id, ord, dedup_id, message_json)
+             SELECT 'parent', n, 'quote-' || n, ?1 FROM seq",
+            [&quoted_json],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (thread_id, ord, dedup_id, message_json) VALUES
+             ('parent', 9997, 'stop-child-0', ?2),
+             ('parent', 9998, 'stop-child-1', ?1),
+             ('parent', 9999, 'restart-report-child-2', ?1),
+             ('other-parent', 0, 'restart-report-child-0', ?1)",
+            [&legacy_json, &ordinary_json],
+        )
+        .unwrap();
+        drop(conn);
+
+        let start = Instant::now();
+        let missing = db.closed_children_missing_report(closed.clone()).unwrap();
+        eprintln!(
+            "100 closed children, 10,000 parent messages: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(missing, [&closed[..1], &closed[3..]].concat());
     }
 }
