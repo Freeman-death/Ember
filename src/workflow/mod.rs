@@ -28,11 +28,11 @@ use crate::store::{
     WorkflowEvidenceRecord, WorkflowRunRecord,
 };
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 pub mod errors;
 pub mod manifest;
+mod test_log;
 use errors::io_with;
 pub use errors::WorkflowError;
 use manifest::copy_tree;
@@ -274,39 +274,15 @@ pub fn run_test_evidence(
         });
     }
     let revision = current_revision(&run)?;
-    let timeout = test_command_timeout();
-    let mut test_cmd = Command::new("sh");
-    test_cmd.arg("-c").arg(command).current_dir(work_dir);
-    // T00 Q6: workflow test commands get the same allowlisted env
-    // (PATH/HOME/LC_* plus EMBER_SHELL_ENV_ALLOW) as the shell tool.
-    crate::sys::env::apply_allowlisted_env(&mut test_cmd);
-    // T00b A4: a hanging test must not block the workflow forever. The
-    // command runs in its own process group; on timeout the whole group
-    // is terminated and failed evidence is recorded with exit code -1.
-    let (exit_code, log_bytes) = match crate::sys::process::output_with_timeout(test_cmd, timeout)?
-    {
-        Some(output) => {
-            let exit_code = output.status.code().unwrap_or(-1);
-            let mut bytes = output.stdout;
-            bytes.extend_from_slice(b"\n--- stderr ---\n");
-            bytes.extend_from_slice(&output.stderr);
-            (exit_code, bytes)
-        }
-        None => {
-            let secs = timeout.as_secs();
-            let mut bytes = format!("timed out after {secs}s\n").into_bytes();
-            bytes.extend_from_slice(b"\n--- stderr ---\n");
-            bytes.extend_from_slice(
-                format!("timed out after {secs}s (process group was terminated)").as_bytes(),
-            );
-            (-1, bytes)
-        }
-    };
     let log_dir = log_root.join(run_id);
-    std::fs::create_dir_all(&log_dir).map_err(|e| io_with("create evidence log directory", &e))?;
     let existing = db.list_workflow_evidence(run_id)?.len();
-    let log_path = log_dir.join(format!("test-{}.log", existing + 1));
-    std::fs::write(&log_path, &log_bytes).map_err(|e| io_with("write evidence log", &e))?;
+    let (exit_code, log_path, log_hash) = test_log::capture(
+        command,
+        work_dir,
+        &log_dir,
+        existing + 1,
+        test_command_timeout(),
+    )?;
     let status = if exit_code == 0 { "pass" } else { "fail" };
     let ev = WorkflowEvidenceRecord {
         id: 0,
@@ -319,7 +295,7 @@ pub fn run_test_evidence(
         command: command.to_string(),
         exit_code: Some(exit_code as i64),
         log_path: Some(log_path.to_string_lossy().to_string()),
-        log_hash: Some(sha256_hex(&log_bytes)),
+        log_hash: Some(log_hash),
         summary: format!("exit {exit_code}"),
         created_at: now_unix(),
     };

@@ -980,3 +980,59 @@ fn test_command_timeout_kills_group_and_records_failure() {
         "timeout line missing from log: {log:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn noisy_workflow_keeps_complete_ordered_log_and_revision_hash() {
+    let (_tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "noisy output", "builder-1").unwrap();
+    let revision = workflow::snapshot_artifact(&db, &run, &app, &store).unwrap();
+    let log_root = store.join("evidence");
+    let ev = workflow::run_test_evidence(
+        &db,
+        &run,
+        "head -c 1048576 /dev/zero & { head -c 1048576 /dev/zero; printf tail; } >&2 & wait",
+        &app,
+        &log_root,
+        &WorkflowConfig::default(),
+    )
+    .unwrap();
+
+    let mut expected = vec![0; 1048576];
+    expected.extend_from_slice(b"\n--- stderr ---\n");
+    expected.extend_from_slice(&vec![0; 1048576]);
+    expected.extend_from_slice(b"tail");
+    assert_eq!(std::fs::read(ev.log_path.unwrap()).unwrap(), expected);
+    assert_eq!(ev.log_hash.unwrap(), workflow::sha256_hex(&expected));
+    assert_eq!(ev.revision_hash, revision);
+    assert_eq!(ev.status, "pass");
+    assert_eq!(std::fs::read_dir(log_root.join(run)).unwrap().count(), 1);
+}
+
+#[test]
+fn failed_capture_removes_spool_and_leaves_no_evidence() {
+    let (_tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "spawn error", "builder-1").unwrap();
+    workflow::snapshot_artifact(&db, &run, &app, &store).unwrap();
+    let log_root = store.join("evidence");
+    let result = workflow::run_test_evidence(
+        &db,
+        &run,
+        "exit 0",
+        &app.join("does-not-exist"),
+        &log_root,
+        &WorkflowConfig::default(),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(workflow::WorkflowError::Io {
+                operation: "capture evidence log",
+                kind: "not found",
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(db.list_workflow_evidence(&run).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(log_root.join(run)).unwrap().count(), 0);
+}

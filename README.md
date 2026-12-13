@@ -313,6 +313,19 @@ Recorded as implemented and exercised during the P0 build (re-run
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.
 
+### Tool output and workflow logs
+
+`read` validates UTF-8 and counts omitted lines while streaming. It retains
+up to 60,000 characters of formatted output before its truncation notice.
+`search` takes at most 1,000,001 bytes from each file and skips files that
+exceed the 1,000,000-byte limit. `shell` consumes both streams concurrently
+and retains up to 30,000 characters per stream with exact truncation counts.
+
+Workflow test logs keep complete stdout and stderr on disk, in that order,
+with the existing separator. Ember streams and hashes the log before recording
+its revision-bound evidence. Allow enough disk space for the output and its
+staging files. On timeout, the evidence log contains the timeout diagnostic.
+
 ### Child-process environment (allowlist)
 
 **Behaviour change (T00):** shell commands, background-job workers,
