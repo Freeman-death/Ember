@@ -258,7 +258,7 @@ pub fn output_with_timeout(
             // Reap with a bounded wait; if the kill could not be
             // delivered, drop the worker rather than block past the
             // deadline (same contract as the shell tool).
-            reap_after_timeout(rx, handle, std::time::Duration::from_secs(2));
+            reap_after_timeout(&rx, handle, std::time::Duration::from_secs(2));
             Ok(None)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -271,7 +271,7 @@ pub fn output_with_timeout(
 }
 
 fn reap_after_timeout<T>(
-    rx: std::sync::mpsc::Receiver<T>,
+    rx: &std::sync::mpsc::Receiver<T>,
     handle: std::thread::JoinHandle<()>,
     budget: std::time::Duration,
 ) {
@@ -366,7 +366,7 @@ mod tests {
         });
         let (returned, observed) = channel();
         let caller = std::thread::spawn(move || {
-            reap_after_timeout(rx, worker, Duration::from_millis(10));
+            reap_after_timeout(&rx, worker, Duration::from_millis(10));
             returned.send(()).unwrap();
         });
         let result = observed.recv_timeout(Duration::from_secs(1));
