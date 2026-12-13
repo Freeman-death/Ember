@@ -17,14 +17,15 @@ use ember::tui::{App, AppConfig as TuiAppConfig, ApprovalSlot, Effect};
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 
-use super::tui_driver::{lock_app, spawn_ui_thread, UiFrameCtx};
+use super::tui_driver::{lock_app, spawn_ui_thread, FrameApp, SharedApp, UiFrameCtx};
 
-fn apply_snapshot(app: &Arc<Mutex<App>>, snap: &SessionSnapshot) {
+fn apply_snapshot(app: &SharedApp, snap: &SessionSnapshot) {
     use ember::tui::{ContextSegment, ContextSnapshot, MemoryItem, ModelItem, SessionItem};
-    let mut guard = lock_app(app);
+    let mut frame = lock_app(app);
+    let guard = frame.edit();
     guard.set_model(snap.model_label.clone(), snap.context_limit);
     guard.set_model_items(
         snap.model_items
@@ -150,7 +151,7 @@ pub(crate) async fn run_tui_client(socket_path: &Path) -> i32 {
     0
 }
 
-fn build_app(snapshot: &SessionSnapshot) -> Arc<Mutex<App>> {
+fn build_app(snapshot: &SessionSnapshot) -> SharedApp {
     let no_color = std::env::var_os("NO_COLOR").is_some();
     let mut app = App::with_real_clock(
         TuiAppConfig {
@@ -174,12 +175,12 @@ fn build_app(snapshot: &SessionSnapshot) -> Arc<Mutex<App>> {
             })
             .collect(),
     );
-    Arc::new(Mutex::new(app))
+    FrameApp::shared(app)
 }
 
 fn spawn_event_bridge(
     mut client: SessionClient,
-    app: Arc<Mutex<App>>,
+    app: SharedApp,
     slot: Arc<ApprovalSlot>,
     ui_tx: std::sync::mpsc::Sender<ember::tui::UiEvent>,
     command_handle: ember::daemon::client::SessionClientHandle,

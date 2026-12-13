@@ -260,6 +260,10 @@ check (`flock` on `<data-dir>/ember.lock`), structured logs to
 5. **Control socket + CLI commands — ✅ DONE (slice 5).**
 6. **TUI client mode — ✅ DONE (slice 6).** Move session driving behind the
    socket; TUI renders the same `UiEvent`s streamed from the daemon.
+   The shared terminal driver skips drawing when the app, terminal size and
+   displayed waiting timer are unchanged. Inputs, streamed events, host
+   snapshots and approval prompts still trigger a draw. Input and approval
+   polling continue between draws.
 7. **Ingress merge — ✅ DONE (slice 7).** Route handlers enqueue `webhook.*`
    events; keep the idempotency semantics (dedup key = old idempotency key).
 8. **Docs + deploy units — ✅ DONE.** Slice 4 shipped the systemd/Docker

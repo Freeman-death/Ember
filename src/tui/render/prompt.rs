@@ -58,6 +58,11 @@ pub fn cursor_position(app: &App, area: Rect) -> Option<(u16, u16)> {
     Some((x, y))
 }
 
+/// Displayed clock-dependent text used to invalidate an otherwise unchanged frame.
+pub fn waiting_label(app: &App) -> Option<String> {
+    app.waiting_elapsed().map(fmt_waiting)
+}
+
 pub(super) fn fmt_waiting(d: std::time::Duration) -> String {
     let secs = d.as_secs_f64();
     if secs < 10.0 {
@@ -96,7 +101,7 @@ pub(super) fn fmt_num(n: usize) -> String {
     out
 }
 
-pub(super) fn bottom_line(app: &App, pal: Palette) -> Line<'static> {
+pub(super) fn bottom_line(app: &App, pal: Palette, waiting: Option<&str>) -> Line<'static> {
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if !app.model_label.is_empty() {
         segments.push(vec![Span::styled(
@@ -105,11 +110,8 @@ pub(super) fn bottom_line(app: &App, pal: Palette) -> Line<'static> {
         )]);
     }
     // §4 waiting TTFT timer (absent once first content arrives).
-    if let Some(wait) = app.waiting_elapsed() {
-        segments.push(vec![Span::styled(
-            format!("thinking {}", fmt_waiting(wait)),
-            pal.muted(),
-        )]);
+    if let Some(wait) = waiting {
+        segments.push(vec![Span::styled(format!("thinking {wait}"), pal.muted())]);
     }
     // §4 TPS: provider-reported only; absent otherwise (never filler).
     if let Some(tps) = app.last_tps {
