@@ -24,6 +24,7 @@
 //! * `0006` rebuilds edges with integer traversal limits for both PR #39 histories.
 //! * `0007` stores root and worker system prompt text in the default agent profile.
 //! * `0008` adds the published legacy workflow definitions.
+//! * `0009` adds version-pinned workflow runs, node attempts, and edge counters.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -99,6 +100,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "legacy_workflow_seeds",
         sql: include_str!("migrations/0008_legacy_workflow_seeds.sql"),
+    },
+    Migration {
+        version: 9,
+        name: "workflow_runs",
+        sql: include_str!("migrations/0009_workflow_runs.sql"),
     },
 ];
 

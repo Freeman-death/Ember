@@ -1,5 +1,8 @@
 use super::{run, run_with_migrations, MIGRATIONS};
-use crate::store::Db;
+use crate::store::{
+    runs::{NodeRunStatus, RunMode, RunStatus},
+    Db,
+};
 use rusqlite::{params, Connection};
 
 fn fixture(path: &std::path::Path) -> Connection {
@@ -167,6 +170,42 @@ fn workflow_run_state_rejects_invalid_modes_statuses_and_counters() {
     .is_err());
     let run = db.get_run("r").unwrap().unwrap();
     assert_eq!(run.cost_usd, None);
+}
+
+#[test]
+fn workflow_run_reads_decode_persisted_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ember.db");
+    let db = Db::open(&path).unwrap();
+    let conn = fixture(&path);
+    add_run(&conn, "r", "legacy-app", 1).unwrap();
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 1).unwrap();
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 2).unwrap();
+
+    conn.execute(
+        "UPDATE runs SET mode = 'step', status = 'waiting_input', cost_usd = 0 WHERE run_id = 'r'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE node_runs SET status = 'awaiting_continue', prompt_override = 'revision', role_version = 2
+         WHERE run_id = 'r' AND attempt = 2",
+        [],
+    )
+    .unwrap();
+
+    let run = db.get_run("r").unwrap().unwrap();
+    assert_eq!(run.mode, RunMode::Step);
+    assert_eq!(run.status, RunStatus::WaitingInput);
+    assert_eq!(run.cost_usd, Some(0.0));
+
+    let attempts = db.list_node_runs("r").unwrap();
+    assert_eq!(attempts[0].status, NodeRunStatus::Ready);
+    assert_eq!(attempts[0].prompt_override, None);
+    assert_eq!(attempts[0].role_version, None);
+    assert_eq!(attempts[1].status, NodeRunStatus::AwaitingContinue);
+    assert_eq!(attempts[1].prompt_override.as_deref(), Some("revision"));
+    assert_eq!(attempts[1].role_version, Some(2));
 }
 
 fn add_run(conn: &Connection, run: &str, def_id: &str, version: i64) -> rusqlite::Result<usize> {
