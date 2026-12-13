@@ -123,11 +123,19 @@ pub(crate) fn drive_sse_stream(
                     return;
                 }
             };
-            for value in parser.push(&chunk) {
+            let values = match parser.push(&chunk) {
+                Ok(values) => values,
+                Err(error) => { yield Err(error); return; }
+            };
+            for value in values {
                 for item in acc.apply(&value) {
                     yield item;
                 }
             }
+        }
+        if let Err(error) = parser.finish() {
+            yield Err(error);
+            return;
         }
         for item in assemble_final(acc, &usage_sink, &model_id) {
             yield item;
