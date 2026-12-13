@@ -3,6 +3,8 @@
 //! Conversion checks the shape of a node's configuration. Graph topology
 //! and references across nodes are checked separately at publication.
 
+mod json;
+
 use crate::store::{
     WorkflowDefRecord, WorkflowDefVersionRecord, WorkflowEdgeRecord, WorkflowNodeRecord,
 };
@@ -86,7 +88,7 @@ impl TryFrom<WorkflowDefVersionRecord> for WorkflowVersion {
             }
         };
         let parse = |field, json| {
-            serde_json::from_str(json).map_err(|_| DefinitionError::InvalidVersionJson {
+            json::parse(json).map_err(|_| DefinitionError::InvalidVersionJson {
                 def_id: record.def_id.clone(),
                 version: record.version,
                 field,
@@ -252,17 +254,18 @@ impl NodeConfig {
             return Err(bad_config("expected a JSON object"));
         }
 
+        let parsed = json::parse(config_json).map_err(|_| bad_config("invalid JSON object"))?;
         let config = match kind {
-            NodeKind::Start => serde_json::from_str(config_json).map(Self::Start),
-            NodeKind::Agent => serde_json::from_str(config_json).map(Self::Agent),
-            NodeKind::Command => serde_json::from_str(config_json).map(Self::Command),
-            NodeKind::Gate => serde_json::from_str(config_json).map(Self::Gate),
-            NodeKind::Condition => serde_json::from_str(config_json).map(Self::Condition),
-            NodeKind::Split => serde_json::from_str(config_json).map(Self::Split),
-            NodeKind::Foreach => serde_json::from_str(config_json).map(Self::Foreach),
-            NodeKind::Join => serde_json::from_str(config_json).map(Self::Join),
-            NodeKind::Notify => serde_json::from_str(config_json).map(Self::Notify),
-            NodeKind::End => serde_json::from_str(config_json).map(Self::End),
+            NodeKind::Start => serde_json::from_value(parsed).map(Self::Start),
+            NodeKind::Agent => serde_json::from_value(parsed).map(Self::Agent),
+            NodeKind::Command => serde_json::from_value(parsed).map(Self::Command),
+            NodeKind::Gate => serde_json::from_value(parsed).map(Self::Gate),
+            NodeKind::Condition => serde_json::from_value(parsed).map(Self::Condition),
+            NodeKind::Split => serde_json::from_value(parsed).map(Self::Split),
+            NodeKind::Foreach => serde_json::from_value(parsed).map(Self::Foreach),
+            NodeKind::Join => serde_json::from_value(parsed).map(Self::Join),
+            NodeKind::Notify => serde_json::from_value(parsed).map(Self::Notify),
+            NodeKind::End => serde_json::from_value(parsed).map(Self::End),
         }
         .map_err(|_| bad_config("invalid fields for this kind"))?;
 
