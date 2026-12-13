@@ -128,9 +128,11 @@ impl Db {
                 } => {
                     children.insert(child_id.as_str().to_owned());
                 }
-                InfinityMessage::ToolResult { .. } => {
-                    // Older reports with no spawn call ID were persisted as
-                    // ordinary tool results using Ember's stable replay ID.
+                InfinityMessage::ToolResult { result, .. }
+                    if result.id.is_empty() && result.call_id.is_none() =>
+                {
+                    // Ember's untagged fallback has no associated call.
+                    // Ordinary results can use their tool call ID for dedup.
                     let dedup_id: String = row.get(0)?;
                     if let Some(child_id) = dedup_id
                         .strip_prefix("stop-")
@@ -227,12 +229,20 @@ mod tests {
                 content: Vec::new(),
             })],
         });
+        let ordinary = InfinityMessage::from_message(Message::User {
+            content: vec![UserContent::ToolResult(ToolResult {
+                id: "ordinary-call".to_owned(),
+                call_id: Some("provider-call".to_owned()),
+                content: Vec::new(),
+            })],
+        });
+        let ordinary_json = serde_json::to_string(&ordinary).unwrap();
         let quoted_json = serde_json::to_string(&quoted).unwrap();
         let legacy_json = serde_json::to_string(&legacy).unwrap();
         let conn = db.lock().unwrap();
         conn.execute(
             "WITH RECURSIVE seq(n) AS (
-                VALUES (0) UNION ALL SELECT n + 1 FROM seq WHERE n < 9997
+                VALUES (0) UNION ALL SELECT n + 1 FROM seq WHERE n < 9996
              )
              INSERT INTO messages (thread_id, ord, dedup_id, message_json)
              SELECT 'parent', n, 'quote-' || n, ?1 FROM seq",
@@ -241,10 +251,11 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO messages (thread_id, ord, dedup_id, message_json) VALUES
+             ('parent', 9997, 'stop-child-0', ?2),
              ('parent', 9998, 'stop-child-1', ?1),
              ('parent', 9999, 'restart-report-child-2', ?1),
              ('other-parent', 0, 'restart-report-child-0', ?1)",
-            [&legacy_json],
+            [&legacy_json, &ordinary_json],
         )
         .unwrap();
         drop(conn);
