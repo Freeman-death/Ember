@@ -12,7 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ember::backup::{backup_db, restore_db};
-use ember::ingress::{handle, serve, CallbackStore, HttpRequest, IngressConfig};
+#[cfg(feature = "http-ingress")]
+use ember::daemon::ingress::EventCallbackRecorder;
+use ember::ingress::{handle, serve, CallbackRecorder, CallbackStore, HttpRequest, IngressConfig};
+#[cfg(feature = "http-ingress")]
+use ember::store::Db;
 
 const TOKEN: &str = "test-ingress-token-0123456789";
 const TENANT: &str = "staging";
@@ -54,13 +58,34 @@ fn authed(method: &str, path: &str, body: &str) -> HttpRequest {
 }
 
 fn store(dir: &Path) -> CallbackStore {
-    CallbackStore::open(&dir.join("ingress.db")).expect("open store")
+    open_legacy_recorder(&dir.join("ingress.db"))
+}
+
+fn open_legacy_recorder(db: &Path) -> CallbackStore {
+    CallbackStore::open(db).expect("open legacy recorder")
+}
+
+#[cfg(feature = "http-ingress")]
+fn open_event_recorder(db: &Path) -> EventCallbackRecorder {
+    EventCallbackRecorder::new(Db::open(db).expect("open event recorder"))
 }
 
 #[test]
 fn ingress_auth_rejects_missing_wrong_token_and_tenant() {
+    assert_ingress_auth_rejects_missing_wrong_token_and_tenant(open_legacy_recorder);
+}
+
+#[cfg(feature = "http-ingress")]
+#[test]
+fn daemon_ingress_auth_rejects_missing_wrong_token_and_tenant() {
+    assert_ingress_auth_rejects_missing_wrong_token_and_tenant(open_event_recorder);
+}
+
+fn assert_ingress_auth_rejects_missing_wrong_token_and_tenant<R: CallbackRecorder + 'static>(
+    open_recorder: impl Fn(&Path) -> R,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let s = store(dir.path());
+    let s = open_recorder(&dir.path().join("callbacks.db"));
     let body = r#"{"idempotency_key":"k1"}"#;
 
     // No credentials at all.
@@ -263,6 +288,18 @@ fn raw_http(addr: &str, request: &str) -> String {
 
 #[test]
 fn tcp_fixture_auth_replay_and_restart_persistence() {
+    assert_tcp_auth_replay_and_restart_persistence(open_legacy_recorder);
+}
+
+#[cfg(feature = "http-ingress")]
+#[test]
+fn daemon_tcp_fixture_auth_replay_and_restart_persistence() {
+    assert_tcp_auth_replay_and_restart_persistence(open_event_recorder);
+}
+
+fn assert_tcp_auth_replay_and_restart_persistence<R: CallbackRecorder + 'static>(
+    open_recorder: impl Fn(&Path) -> R,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("ingress.db");
     let stop = Arc::new(AtomicBool::new(false));
@@ -270,7 +307,7 @@ fn tcp_fixture_auth_replay_and_restart_persistence() {
     let spawn = |db: &std::path::Path, stop: Arc<AtomicBool>| {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr").to_string();
-        let store = Arc::new(CallbackStore::open(db).expect("store"));
+        let store = Arc::new(open_recorder(db));
         let cfg = Arc::new(config());
         let handle_thread = std::thread::spawn(move || {
             serve(listener, store, cfg, stop);
@@ -378,13 +415,14 @@ fn backup_restore_roundtrip_on_disposable_data() {
 
 // ---- T00 Q8: axum stack protocol tests (real TCP) ----
 
-fn spawn_with_timeout(
+fn spawn_with_timeout<R: CallbackRecorder + 'static>(
     db: &Path,
     timeout: Duration,
+    open_recorder: impl FnOnce(&Path) -> R,
 ) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr").to_string();
-    let store = Arc::new(CallbackStore::open(db).expect("store"));
+    let store = Arc::new(open_recorder(db));
     let cfg = Arc::new(config());
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -398,7 +436,8 @@ fn spawn_with_timeout(
 fn axum_chunked_body_accepted() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("ingress.db");
-    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(10));
+    let (addr, stop, thread) =
+        spawn_with_timeout(&db, Duration::from_secs(10), open_legacy_recorder);
     let body = r#"{"idempotency_key":"chunked-1"}"#;
     let (a, b) = body.split_at(10);
     let framed = format!("{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n", a.len(), b.len());
@@ -416,9 +455,21 @@ fn axum_chunked_body_accepted() {
 
 #[test]
 fn axum_oversized_body_rejected_413() {
+    assert_oversized_body_rejected_413(open_legacy_recorder);
+}
+
+#[cfg(feature = "http-ingress")]
+#[test]
+fn daemon_axum_oversized_body_rejected_413() {
+    assert_oversized_body_rejected_413(open_event_recorder);
+}
+
+fn assert_oversized_body_rejected_413<R: CallbackRecorder + 'static>(
+    open_recorder: impl Fn(&Path) -> R,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("ingress.db");
-    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(10));
+    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(10), open_recorder);
     let body = format!(
         "{{\"idempotency_key\":\"big-1\",\"pad\":\"{}\"}}",
         "x".repeat(70_000)
@@ -441,7 +492,8 @@ fn axum_oversized_body_rejected_413() {
 fn axum_header_names_case_insensitive() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("ingress.db");
-    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(10));
+    let (addr, stop, thread) =
+        spawn_with_timeout(&db, Duration::from_secs(10), open_legacy_recorder);
     let body = r#"{"idempotency_key":"case-1"}"#;
     let raw = format!(
         "POST /v1/callbacks HTTP/1.1\r\nHOST: localhost\r\nAUTHORIZATION: Bearer {TOKEN}\r\nX-EMBER-TENANT: staging\r\nContent-Length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -458,11 +510,23 @@ fn axum_header_names_case_insensitive() {
 
 #[test]
 fn axum_slow_body_trickle_times_out() {
+    assert_slow_body_trickle_times_out(open_legacy_recorder);
+}
+
+#[cfg(feature = "http-ingress")]
+#[test]
+fn daemon_axum_slow_body_trickle_times_out() {
+    assert_slow_body_trickle_times_out(open_event_recorder);
+}
+
+fn assert_slow_body_trickle_times_out<R: CallbackRecorder + 'static>(
+    open_recorder: impl Fn(&Path) -> R,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join("ingress.db");
     // 1s request timeout: a body that never finishes must be cut off
     // well inside the client's 5s read timeout (slowloris-style).
-    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(1));
+    let (addr, stop, thread) = spawn_with_timeout(&db, Duration::from_secs(1), open_recorder);
     let mut stream = TcpStream::connect(&addr).expect("connect");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))

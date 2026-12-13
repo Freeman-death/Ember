@@ -190,8 +190,10 @@ itself.
   release as a wrapper that delegates serve mode to `ember daemon --http`.
 * Evidence: `tests/t01_ingress_daemon.rs` under `--features http-ingress`
   (callback enqueue, cross-tenant conflict, telegram enqueue, dispatcher
-  claim, replay/restart idempotence, legacy import, wrapper delegation);
-  `ci.sh --full` runs its clippy + tests as a named tier.
+  claim, replay/restart idempotence, legacy import, wrapper delegation).
+  With `http-ingress`, `tests/p3_service.rs` runs the same auth, replay,
+  timeout, and body-limit checks against the legacy ledger and the daemon's
+  event-backed recorder. `ci.sh --full` runs both suites in the ingress tier.
 
 ## Boundaries
 
