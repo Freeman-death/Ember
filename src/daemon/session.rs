@@ -144,7 +144,7 @@ impl SessionHub {
         let _ = tx.send(ResponseEnvelope::ui(attach_id, wire));
     }
 
-    pub fn send_snapshot(&self, snapshot: SessionSnapshot) {
+    pub(crate) fn send_snapshot(&self, snapshot: Result<SessionSnapshot, AttachError>) {
         let attach_id = {
             let g = self.lock();
             match &g.driver {
@@ -152,7 +152,10 @@ impl SessionHub {
                 None => return,
             }
         };
-        self.send(ResponseEnvelope::snapshot(attach_id, snapshot));
+        self.send(match snapshot {
+            Ok(snapshot) => ResponseEnvelope::snapshot(attach_id, snapshot),
+            Err(err) => ResponseEnvelope::error(attach_id, attach_error_code(err), err.to_string()),
+        });
     }
 
     fn ask(&self, mut view: ApprovalRequestView) -> bool {
@@ -231,6 +234,7 @@ impl Default for SessionHub {
 pub enum AttachError {
     Busy,
     Unavailable,
+    SnapshotTooLarge,
     /// Not the current `(client_id, attach_id)` driver.
     NotAttached,
 }
@@ -240,6 +244,7 @@ impl fmt::Display for AttachError {
         match self {
             AttachError::Busy => f.write_str("another TUI client is already driving this session"),
             AttachError::Unavailable => f.write_str("the daemon session engine is not running"),
+            AttachError::SnapshotTooLarge => f.write_str("response exceeds the maximum size"),
             AttachError::NotAttached => f.write_str("this client does not drive the session"),
         }
     }
@@ -456,7 +461,7 @@ impl Actor {
                     }
                     if let Some(s) = &self.session {
                         let snap = build_snapshot(s, false).await;
-                        hub.send_snapshot(snap);
+                        hub.send_snapshot(snap.map_err(|error| snapshot_error(&error)));
                     }
                     if self.shutting_down && self.session.is_some() {
                         if let Some(s) = self.session.take() { s.shutdown().await; }
@@ -635,12 +640,15 @@ impl Actor {
             Ok(()) => {
                 let snap = match &self.session {
                     Some(s) => build_snapshot(s, self.turn.is_some()).await,
-                    None => SessionSnapshot {
+                    None => Ok(SessionSnapshot {
                         root_thread_id: self.root_thread_id.clone(),
                         ..Default::default()
-                    },
+                    }),
                 };
-                let _ = reply.send(Ok(snap));
+                if snap.is_err() {
+                    hub.clear_driver_attach(&client_id, &attach_id);
+                }
+                let _ = reply.send(snap.map_err(|error| snapshot_error(&error)));
             }
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -770,6 +778,7 @@ pub fn attach_error_code(e: AttachError) -> ErrorCode {
     match e {
         AttachError::Busy => ErrorCode::SessionBusy,
         AttachError::Unavailable => ErrorCode::Internal,
+        AttachError::SnapshotTooLarge => ErrorCode::PayloadTooLarge,
         AttachError::NotAttached => ErrorCode::NotAttached,
     }
 }
@@ -782,4 +791,4 @@ pub use super::session_conn::{
     detach_on_disconnect, dispatch_session, handle_session_request, Attached, ConnWriter,
     DispatchOutcome,
 };
-use super::snapshot::build_snapshot;
+use super::snapshot::{build_snapshot, snapshot_error};

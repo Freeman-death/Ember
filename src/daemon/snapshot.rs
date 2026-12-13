@@ -4,7 +4,10 @@
 
 use crate::agent::Session;
 use crate::daemon::protocol::{MemoryItemView, ModelItemView, SessionItemView, SessionSnapshot};
+use crate::store::SqliteStoreError;
 use std::time::Duration;
+
+use super::transport::MAX_RESPONSE_BYTES;
 
 // ------------------------------------------------------------ snapshots
 
@@ -42,49 +45,6 @@ async fn collect_model_items(session: &Session) -> (Vec<ModelItemView>, Option<u
         }
     }
     (items, context_limit)
-}
-
-fn collect_usage_lines(session: &Session, thread_id: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    if let Ok(t) = session.db.usage_for_thread(thread_id) {
-        lines.push(format!(
-            "this thread: {} calls · in {} tok · out {} tok · cache-read {} · reasoning {} · cost {}",
-            t.api_calls,
-            t.input_tokens,
-            t.output_tokens,
-            t.cache_read_tokens,
-            t.reasoning_tokens,
-            t.cost_usd.map(|c| format!("${c:.4}")).unwrap_or_else(|| "—".into())
-        ));
-    }
-    if let Ok(models) = session.db.usage_by_model() {
-        for m in models.iter().take(10) {
-            lines.push(format!(
-                "{}: {} calls · in {} tok · out {} tok · cost {}",
-                if m.model.is_empty() {
-                    "(unknown)"
-                } else {
-                    &m.model
-                },
-                m.api_calls,
-                m.input_tokens,
-                m.output_tokens,
-                m.cost_usd
-                    .map(|c| format!("${c:.4}"))
-                    .unwrap_or_else(|| "—".into())
-            ));
-        }
-    }
-    let since = crate::store::now_unix() as f64 - 90.0 * 86400.0;
-    if let Ok(days) = session.db.usage_by_day(since) {
-        for d in days.iter().take(14) {
-            lines.push(format!(
-                "day {}: {} calls · in {} tok · out {} tok",
-                d.day, d.api_calls, d.input_tokens, d.output_tokens
-            ));
-        }
-    }
-    lines
 }
 
 fn collect_tools_lines() -> Vec<String> {
@@ -154,21 +114,27 @@ fn snippet_from_message_json(json: &str) -> String {
 
 /// Build the full overlay snapshot from the live session (the same
 /// measured sources the in-process host reads).
-pub(crate) async fn build_snapshot(session: &Session, turn_active: bool) -> SessionSnapshot {
+pub(crate) async fn build_snapshot(
+    session: &Session,
+    turn_active: bool,
+) -> Result<SessionSnapshot, SqliteStoreError> {
+    let thread_id = session.thread_id();
+    let _ = session.refresh_skill_registry();
+    let sources = session
+        .db
+        .session_snapshot_sources(&thread_id, MAX_RESPONSE_BYTES)?;
     let selection = session.current_selection();
     let model_label = selection
         .model_id
         .clone()
         .unwrap_or_else(|| selection.provider_id.clone());
     let (model_items, context_limit) = collect_model_items(session).await;
-    let breakdown = session.context_breakdown().await;
-    let thread_id = session.thread_id();
-    let usage_lines = collect_usage_lines(session, &thread_id);
-    let sessions: Vec<SessionItemView> = session
-        .db
-        .list_root_threads()
-        .unwrap_or_default()
-        .into_iter()
+    let breakdown = session.context_breakdown_from_sources(&sources)?;
+    let usage_lines = sources.usage_lines.clone();
+    let sessions: Vec<SessionItemView> = sources
+        .sessions
+        .iter()
+        .cloned()
         .map(|r| SessionItemView {
             is_current: r.thread_id == thread_id,
             id: r.thread_id,
@@ -178,11 +144,10 @@ pub(crate) async fn build_snapshot(session: &Session, turn_active: bool) -> Sess
         })
         .collect();
     let now = crate::store::now_unix();
-    let memory_items: Vec<MemoryItemView> = session
-        .db
-        .recall_memory(&thread_id)
-        .unwrap_or_default()
-        .into_iter()
+    let memory_items: Vec<MemoryItemView> = sources
+        .memory
+        .iter()
+        .cloned()
         .map(|row| MemoryItemView {
             id: row.id,
             key: row.key,
@@ -190,15 +155,12 @@ pub(crate) async fn build_snapshot(session: &Session, turn_active: bool) -> Sess
             age_label: age_label(now - row.created_at),
         })
         .collect();
-    let _ = session.refresh_skill_registry();
-    let skills_lines: Vec<String> = session
-        .db
-        .list_skills()
-        .unwrap_or_default()
-        .into_iter()
+    let skills_lines: Vec<String> = sources
+        .skills
+        .iter()
         .map(|s| format!("{}: {} ({})", s.name, s.description, s.path))
         .collect();
-    SessionSnapshot {
+    Ok(SessionSnapshot {
         root_thread_id: thread_id,
         model_label,
         context_limit,
@@ -216,5 +178,13 @@ pub(crate) async fn build_snapshot(session: &Session, turn_active: bool) -> Sess
         memory_items,
         tools_lines: collect_tools_lines(),
         skills_lines,
+    })
+}
+
+pub(super) fn snapshot_error(error: &SqliteStoreError) -> super::session::AttachError {
+    use super::session::AttachError;
+    match error {
+        SqliteStoreError::ResponseTooLarge => AttachError::SnapshotTooLarge,
+        _ => AttachError::Unavailable,
     }
 }

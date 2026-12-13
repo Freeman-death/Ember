@@ -52,6 +52,8 @@ pub enum SqliteStoreError {
     },
     #[error("sqlite store: cannot activate unknown skill '{skill_name}'")]
     UnknownSkill { skill_name: String },
+    #[error("response exceeds the maximum size")]
+    ResponseTooLarge,
     #[error("sqlite store: bad flag column")]
     BadFlagColumn,
 }

@@ -105,14 +105,25 @@ not open the database: they talk to the daemon over a Unix domain socket.
   bound only after the instance flock is held, so any pre-existing socket
   file is stale and safe to replace; only the socket this process bound
   (matched by device + inode) is removed on exit.
-* Framing: JSON Lines — one JSON object per `\n`-terminated line, e.g.
-  `printf '{"v":1,"id":"a1","cmd":"status"}\n' | nc -U <data-dir>/ember.sock`.
-  Every request carries `v` (protocol version, currently 1) and a
-  caller-supplied `id`, echoed verbatim on every response/stream frame for
-  that request. Request lines are bounded (64 KiB) and connections are
-  capped; malformed, oversized and version-mismatched lines get typed
-  `error` frames (`bad_request`, `payload_too_large`, `version_mismatch`)
-  and the connection stays usable.
+* Framing uses JSON Lines, one JSON object per newline-terminated line.
+  For example, `printf '{"v":2,"id":"a1","cmd":"status"}\n' | nc -U <data-dir>/ember.sock`.
+  Protocol version 2 requires upgrading the client and daemon together.
+  The caller's `id` is echoed in every response frame. Requests are limited
+  to 64 KiB per line and response lines to 128 KiB, excluding the newline.
+  Missing newlines are rejected. Malformed request lines and version
+  mismatches receive typed errors. The connection closes after an oversized
+  or unterminated request because it cannot safely resume reading.
+* Large logical responses are split without changing the reply, stream or
+  session snapshot payload. Each `"kind":"chunk"` line repeats `v` and `id`
+  and carries an `offset`, `total` and `data` string. The positions count
+  UTF-8 bytes in the encoded JSON response. Chunks are contiguous and carry
+  up to 24 KiB of data before JSON escaping. The client delivers the decoded
+  response only after all `total` bytes arrive under the same version and ID.
+  A logical response exceeding 16 MiB receives `payload_too_large`. Partial
+  responses and mismatched chunks fail as unreadable responses. Event windows
+  and persisted session snapshot sources are budgeted in SQLite before their
+  rows are copied into response objects, including worst-case JSON escaping.
+  An oversized event or attach snapshot receives the same typed error.
 * Commands: `status`, `runs.list` (stable `{"runs": []}` until the `runs`
   table lands in #28), `run.pause {run_id, now}`, `run.resume {run_id}`,
   `global.pause`, `global.resume`, `events.tail {run_id?, follow}`,

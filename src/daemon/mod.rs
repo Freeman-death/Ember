@@ -43,6 +43,7 @@ pub mod runtime;
 pub mod session;
 pub mod session_conn;
 pub mod snapshot;
+mod transport;
 
 use crate::approver::Approver;
 use crate::config::AppConfig;

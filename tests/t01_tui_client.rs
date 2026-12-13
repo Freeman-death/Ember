@@ -1205,3 +1205,102 @@ fn once_and_repl_ignore_daemon_socket() {
         "REPL turn ran in-process, stdout: {stdout}"
     );
 }
+
+#[test]
+fn large_session_snapshot_round_trips_on_attach_and_after_turn() {
+    let dir = short_data_dir("large-snapshot");
+    let db_path = dir.path().join("ember.db");
+    ember::store::Db::open(&db_path).expect("initialize schema");
+    let expected: Vec<_> = (0..900)
+        .map(|index| format!("historical-{index:04}-{}", "x".repeat(100)))
+        .collect();
+    let mut db = rusqlite::Connection::open(&db_path).expect("open fixture database");
+    let tx = db.transaction().expect("begin fixture");
+    for id in &expected {
+        tx.execute(
+            "INSERT INTO threads (thread_id, root_thread_id) VALUES (?1, ?1)",
+            [id],
+        )
+        .expect("seed historical thread");
+    }
+    tx.commit().expect("commit fixture");
+    drop(db);
+
+    let daemon = spawn_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    let result = rt().block_on(async {
+        let (mut client, snapshot) = SessionClient::connect_attach(&path, "large-snapshot").await?;
+        let snapshot_bytes = serde_json::to_vec(&snapshot)
+            .expect("encode snapshot")
+            .len();
+        eprintln!("large session snapshot: {snapshot_bytes} encoded bytes");
+        assert!(snapshot_bytes > 128 * 1024);
+        let attached = snapshot.sessions;
+        client.prompt("hello after attaching")?;
+        let refreshed = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(event) = client.events.recv().await {
+                if let SessionEvent::Snapshot(snapshot) = event {
+                    return Some(snapshot.sessions);
+                }
+            }
+            None
+        })
+        .await;
+        Ok::<_, ClientError>((attached, refreshed))
+    });
+    stop_daemon(daemon);
+
+    let (attached, refreshed) = result.expect("attach with a large snapshot");
+    for entries in [
+        attached,
+        refreshed
+            .expect("snapshot timeout")
+            .expect("post-turn snapshot"),
+    ] {
+        let actual: Vec<_> = entries
+            .into_iter()
+            .filter(|row| row.id.starts_with("historical-"))
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn oversized_persisted_memory_fails_attach_before_snapshot_materialization() {
+    let dir = short_data_dir("oversized-snapshot");
+    let daemon = spawn_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let mut client = ControlClient::connect(&path).await.expect("connect");
+        let init = raw_command(
+            &mut client,
+            RequestEnvelope::new(
+                "snapshot-init",
+                Request::SessionInit {
+                    client_id: "oversized-snapshot".to_owned(),
+                },
+            ),
+        )
+        .await;
+        let value = ember::daemon::client::reply_value(&[init]).expect("session init reply");
+        let root_id = value["root_thread_id"].as_str().expect("root id");
+        let db = ember::store::Db::open(&dir.path().join("ember.db")).expect("open DB");
+        db.upsert_memory(root_id, root_id, "oversized", &"x".repeat(3 * 1024 * 1024))
+            .expect("seed oversized persisted snapshot source");
+        drop(db);
+
+        let attach = raw_command(
+            &mut client,
+            RequestEnvelope::new(
+                "snapshot-attach",
+                Request::SessionAttach {
+                    client_id: "oversized-snapshot".to_owned(),
+                },
+            ),
+        )
+        .await;
+        assert_raw_error(&attach, "snapshot-attach", ErrorCode::PayloadTooLarge);
+    });
+    stop_daemon(daemon);
+}
