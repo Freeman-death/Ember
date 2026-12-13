@@ -55,17 +55,18 @@ impl RequestEnvelope {
     }
 }
 
-/// The command vocabulary (T01 slice 5). `cmd` values are dotted and
-/// stable — they are the public contract `ember status|pause|resume|
-/// events` speak.
+/// Stable dotted command vocabulary (T01 slice 5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd")]
 pub enum Request {
-    /// Daemon health + pause state (read-only).
+    #[serde(rename = "workflow.defs")]
+    WorkflowDefs {
+        request: super::workflow_defs::WorkflowDefsRequest,
+    },
+    /// Daemon health and pause state.
     #[serde(rename = "status")]
     Status,
-    /// Known runs. Empty until T03/#28 lands the `runs` table; the
-    /// shape (`{"runs": []}`) is stable now so clients can ship.
+    /// Known runs. Stable empty result until T03 adds run storage.
     #[serde(rename = "runs.list")]
     RunsList,
     /// Pause one run's queue (D5 filter, not a kill). `now = true` is

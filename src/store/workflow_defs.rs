@@ -1,7 +1,9 @@
 //! SQLite storage for versioned workflow definitions.
 
+mod interchange;
 mod lifecycle;
 
+pub use interchange::{WorkflowDefinitionSnapshot, WorkflowVersionSummary};
 pub use lifecycle::WorkflowLifecycleError;
 
 use super::{

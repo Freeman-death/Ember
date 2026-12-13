@@ -17,7 +17,7 @@ a status entry.
 
 - Continue T02 follow-ups in [#27](https://github.com/Freeman-death/Ember/issues/27).
   The initial definition schema landed in [#39](https://github.com/Freeman-death/Ember/pull/39).
-  Step 5 (transactional versioning) is claimed on `codex/t02-workflow-versioning`.
+  Step 6 (interchange and CLI) is claimed on `codex/t02-workflow-interchange`.
 - Follow the release dependencies in [#31](https://github.com/Freeman-death/Ember/issues/31).
 - Check `MIGRATIONS` in `src/migrate.rs` before choosing a migration number.
   Migration 0006 is already used by the workflow edge upgrade.
@@ -77,7 +77,7 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 - [x] Versioned graph model and typed per-kind configs ([#68](https://github.com/Freeman-death/Ember/pull/68))
 - [x] Deterministic canonical serialization and graph checksum ([#69](https://github.com/Freeman-death/Ember/pull/69))
 - [x] Full validation incl. SCC cycle guards and injected `RoleCatalog` ([#70](https://github.com/Freeman-death/Ember/pull/70))
-- [ ] Transactional draft/publish/archive/edit; published versions immutable
+- [x] Transactional draft/publish/archive/edit; published versions immutable ([#71](https://github.com/Freeman-death/Ember/pull/71))
 - [ ] Canonical YAML/JSON import/export + `workflow defs` CLI (justify `serde_yaml`)
 - [ ] Idempotent `legacy-app`/`legacy-service` seeds + workflow format docs
 
