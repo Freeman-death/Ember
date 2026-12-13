@@ -384,6 +384,29 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_source_preflight_rejects_an_oversized_agent_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("snapshot.db")).unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO threads (thread_id, root_thread_id) VALUES ('root', 'root')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE agent_profiles SET system_prompt=?1 WHERE profile_id=?2",
+            params!["x".repeat(4096), DEFAULT_AGENT_PROFILE_ID],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            db.session_snapshot_sources("root", 8 * 1024),
+            Err(SqliteStoreError::ResponseTooLarge)
+        ));
+    }
+
+    #[test]
     fn snapshot_source_preflight_charges_short_rows_for_serialized_overhead() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("snapshot.db")).unwrap();

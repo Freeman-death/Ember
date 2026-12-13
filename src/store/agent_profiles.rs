@@ -84,6 +84,9 @@ mod tests {
         .unwrap();
 
         crate::migrate::run(&mut conn).unwrap();
+        // The runner skips recorded versions. Replay the SQL itself as well.
+        conn.execute_batch(include_str!("../migrations/0007_agent_profiles.sql"))
+            .unwrap();
 
         let stored: (String, String) = conn
             .query_row(
