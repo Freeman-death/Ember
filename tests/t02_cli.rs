@@ -51,7 +51,21 @@ fn offline_defs_lifecycle_preserves_canonical_bytes() {
     let file = dir.join("pilot.json");
     std::fs::write(&file, GRAPH).unwrap();
     let run = |args: &[&str]| cli(dir, &socket, &[&["workflow", "defs"][..], args].concat());
-    assert_eq!(successful(run(&["list"])), b"[]\n");
+    let seeded = serde_json::json!([
+        {
+            "def_id": "legacy-app",
+            "version": 1,
+            "status": "published",
+            "checksum": "4501b2f0496ae470fab926d0a513706cf968f0733f13bac7058715fab447801f"
+        },
+        {
+            "def_id": "legacy-service",
+            "version": 1,
+            "status": "published",
+            "checksum": "02e454be2312a642d8609415df80d4bf6872b544a8d8f0ebe1d164f08d598ae5"
+        }
+    ]);
+    assert_eq!(successful(run(&["list"])), format!("{seeded}\n").as_bytes());
     successful(run(&["import", file.to_str().unwrap()]));
     successful(run(&["validate", "pilot", "2"]));
     successful(run(&["publish", "pilot", "2"]));

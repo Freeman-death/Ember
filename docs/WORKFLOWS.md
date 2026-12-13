@@ -37,3 +37,19 @@ the database.
 
 The [T02 card](tasks/T02-workflow-definitions-tables.md) describes node
 configurations, edge fields, validation rules, and canonical JSON.
+
+
+## Legacy definitions
+
+On a fresh database or upgrade, Ember adds `legacy-app` and
+`legacy-service` as published version 1 definitions with canonical
+checksums. An existing definition with either ID keeps its name,
+description, and versions.
+
+The app graph follows `design → build → test → review → approve →
+staging_deploy`. The service graph follows `brief → build → test →
+review → approve → private_preview`. Each stage is an approval gate.
+Approval proceeds to the next stage or the success terminal, and
+rejection leads to the failure terminal. These definitions describe
+the stage order for the graph runner. The existing stage-based commands
+still use the legacy templates.
