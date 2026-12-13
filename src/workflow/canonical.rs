@@ -56,14 +56,7 @@ impl<'a> TryFrom<&'a WorkflowNode> for CanonicalNode<'a> {
     type Error = CanonicalError;
 
     fn try_from(node: &'a WorkflowNode) -> Result<Self, Self::Error> {
-        for (axis, coordinate) in [("pos_x", node.pos_x), ("pos_y", node.pos_y)] {
-            if coordinate.is_some_and(|coordinate| !coordinate.is_finite()) {
-                return Err(CanonicalError::NonFinitePosition {
-                    node_key: node.node_key.clone(),
-                    axis,
-                });
-            }
-        }
+        validate_position(node)?;
         Ok(Self {
             node_key: &node.node_key,
             label: &node.label,
@@ -73,6 +66,18 @@ impl<'a> TryFrom<&'a WorkflowNode> for CanonicalNode<'a> {
             pos_y: canonical_position(node.pos_y),
         })
     }
+}
+
+pub(crate) fn validate_position(node: &WorkflowNode) -> Result<(), CanonicalError> {
+    for (axis, coordinate) in [("pos_x", node.pos_x), ("pos_y", node.pos_y)] {
+        if coordinate.is_some_and(|coordinate| !coordinate.is_finite()) {
+            return Err(CanonicalError::NonFinitePosition {
+                node_key: node.node_key.clone(),
+                axis,
+            });
+        }
+    }
+    Ok(())
 }
 
 // SQLite REAL preserves the position's value and can drop the sign of zero.
