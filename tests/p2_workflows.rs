@@ -1036,3 +1036,29 @@ fn failed_capture_removes_spool_and_leaves_no_evidence() {
     assert!(db.list_workflow_evidence(&run).unwrap().is_empty());
     assert_eq!(std::fs::read_dir(log_root.join(run)).unwrap().count(), 0);
 }
+
+#[test]
+fn failed_evidence_insert_removes_published_log() {
+    let (tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "evidence insert error", "builder-1").unwrap();
+    workflow::snapshot_artifact(&db, &run, &app, &store).unwrap();
+    let fixture_db = rusqlite::Connection::open(tmp.path().join("data/ember.db")).unwrap();
+    fixture_db
+        .execute_batch(
+            "CREATE TRIGGER reject_evidence BEFORE INSERT ON workflow_evidence
+             BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END;",
+        )
+        .unwrap();
+    let log_root = store.join("evidence");
+    let result = workflow::run_test_evidence(
+        &db,
+        &run,
+        "printf evidence",
+        &app,
+        &log_root,
+        &WorkflowConfig::default(),
+    );
+    assert!(matches!(result, Err(workflow::WorkflowError::Store(_))));
+    assert!(db.list_workflow_evidence(&run).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(log_root.join(run)).unwrap().count(), 0);
+}

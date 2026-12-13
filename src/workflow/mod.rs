@@ -299,7 +299,13 @@ pub fn run_test_evidence(
         summary: format!("exit {exit_code}"),
         created_at: now_unix(),
     };
-    let id = db.insert_workflow_evidence(&ev)?;
+    let id = match db.insert_workflow_evidence(&ev) {
+        Ok(id) => id,
+        Err(error) => {
+            let _ = std::fs::remove_file(&log_path);
+            return Err(error.into());
+        }
+    };
     if status == "pass" {
         db.set_workflow_stage_status(run_id, "test", "done")?;
         db.set_workflow_stage_status(run_id, "review", "running")?;

@@ -326,6 +326,10 @@ with the existing separator. Ember streams and hashes the log before recording
 its revision-bound evidence. Allow enough disk space for the output and its
 staging files. On timeout, the evidence log contains the timeout diagnostic.
 
+The Rust helper `sys::process::output_with_timeout` was removed. Ember's
+internal runners now stream output to a sink and keep the existing timeout
+and process-group cleanup behavior.
+
 ### Child-process environment (allowlist)
 
 **Behaviour change (T00):** shell commands, background-job workers,
