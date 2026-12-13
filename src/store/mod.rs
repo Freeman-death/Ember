@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod agent_profiles;
 pub mod errors;
 pub mod events;
 pub mod jobs;
@@ -32,6 +33,8 @@ pub mod workflow_defs;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use agent_profiles::agent_profile_on_connection;
+pub use agent_profiles::{AgentProfile, DEFAULT_AGENT_PROFILE_ID};
 pub use errors::SqliteStoreError;
 pub use events::{
     configured_event_lease_secs, configured_event_max_attempts, event_lease_secs_setting,

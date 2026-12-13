@@ -32,9 +32,9 @@ One diagram, one turn's data flow, and where state lives.
 ```
 user prompt ─▶ Session::send_and_drive (agent.rs, LocalSet task)
   ─▶ Infinity router ─▶ ThreadConfigSource::resolve
-       root thread: full toolset + SYSTEM_PROMPT (+ skills catalogue,
+       root thread: full toolset + default profile prompt (+ skills catalogue,
                     activated skill bodies, scoped memory recall)
-       worker:      read/list/search only + worker preamble
+       worker:      read/list/search only + default profile worker preamble
   ─▶ provider stream (OpenRouter SSE or ScriptedProvider)
   ─▶ tool calls: worker gate (fail-closed) ─▶ bound approval
        (mutating tools) ─▶ tool execute (workspace-confined;
@@ -56,7 +56,7 @@ else `~/.ember`):
 
 | Path | Contents |
 |---|---|
-| `ember.db` | Everything in `store.rs` (conversations, jobs, scopes, memory, skills, workflow runs/evidence/approvals, usage), schema-versioned by `schema_migrations` (see `migrate.rs`). |
+| `ember.db` | Everything in `store.rs` (conversations, jobs, scopes, memory, skills, agent prompt profiles, workflow runs/evidence/approvals, usage), schema-versioned by `schema_migrations` (see `migrate.rs`). |
 | `settings.json` | Provider/model/thread selection (not secrets). |
 | `approvals.log` | Bound-approval audit lines. |
 | `jobs/*.log` | Detached worker stdout/stderr. |

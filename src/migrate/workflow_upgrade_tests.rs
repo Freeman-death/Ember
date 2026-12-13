@@ -58,7 +58,7 @@ fn both_branch_graphs_upgrade_without_rewriting_history() {
         let history = rows(&conn, HISTORY);
         run(&mut conn).unwrap();
         assert_eq!(rows(&conn, HISTORY)[..5], history);
-        assert_eq!(rows(&conn, HISTORY).len(), 6);
+        assert_eq!(rows(&conn, HISTORY).len(), 7);
         assert_eq!(rows(&conn, EDGES), edges);
         assert_eq!(rows(&conn, SCHEMA), rows(&fresh, SCHEMA));
         assert!(rows(&conn, "PRAGMA foreign_key_check").is_empty());

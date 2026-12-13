@@ -1,11 +1,15 @@
 //! Bounded, consistent reads for the daemon's socket session snapshot.
 
-use super::{now_unix, Db, MemoryRow, SkillRecord, SqliteStoreError, ThreadSummary, UsageTotals};
+use super::{
+    agent_profile_on_connection, now_unix, AgentProfile, Db, MemoryRow, SkillRecord,
+    SqliteStoreError, ThreadSummary, UsageTotals, DEFAULT_AGENT_PROFILE_ID,
+};
 use infinity_agent_core::message::InfinityMessage;
 use infinity_provider_protocol::message::AssistantContent;
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub(crate) struct SnapshotDbSources {
+    pub(crate) agent_profile: AgentProfile,
     pub(crate) sessions: Vec<ThreadSummary>,
     pub(crate) memory: Vec<MemoryRow>,
     pub(crate) skills: Vec<SkillRecord>,
@@ -49,6 +53,7 @@ fn collect_snapshot_sources(
         [thread_id],
         |row| row.get::<_, bool>(0),
     )?;
+    let agent_profile = agent_profile_on_connection(conn, DEFAULT_AGENT_PROFILE_ID)?;
     let sessions = root_summaries(conn)?;
     let memory = Db::recall_memory_on_connection(conn, thread_id)?;
     let skills = skills(conn)?;
@@ -57,6 +62,7 @@ fn collect_snapshot_sources(
     let (history_messages, history_bytes, compacted_away_bytes) = root_history(conn, thread_id)?;
 
     Ok(SnapshotDbSources {
+        agent_profile,
         sessions,
         memory,
         skills,
@@ -80,6 +86,12 @@ fn check_snapshot_sources(
     // labels, and delimiters remain covered after applying that factor.
     let mut remaining = remaining / 6;
     charge(conn, ROOT_SUMMARIES, [], &mut remaining)?;
+    charge(
+        conn,
+        AGENT_PROFILE,
+        [DEFAULT_AGENT_PROFILE_ID],
+        &mut remaining,
+    )?;
     charge(conn, SCOPED_MEMORY, [thread_id], &mut remaining)?;
     charge(conn, SKILLS, [], &mut remaining)?;
     charge(conn, ACTIVATIONS, [thread_id], &mut remaining)?;
@@ -293,6 +305,11 @@ const ROOT_SUMMARIES: &str = "
     FROM threads t
     WHERE t.parent_thread_id IS NULL AND t.deleted_at IS NULL AND t.is_compaction=0";
 
+const AGENT_PROFILE: &str = "
+    SELECT 512 + length(CAST(system_prompt AS BLOB)) +
+        length(CAST(worker_preamble AS BLOB)) + length(CAST(name AS BLOB))
+    FROM agent_profiles WHERE profile_id=?1";
+
 const SCOPED_MEMORY: &str = "
     SELECT coalesce(sum(512 + length(CAST(scope_thread_id AS BLOB)) +
         length(CAST(key AS BLOB)) + length(CAST(value AS BLOB))), 0)
@@ -335,6 +352,56 @@ mod tests {
 
         assert!(matches!(
             db.session_snapshot_sources("root", 1024),
+            Err(SqliteStoreError::ResponseTooLarge)
+        ));
+    }
+
+    #[test]
+    fn snapshot_sources_include_the_database_agent_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("snapshot.db")).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO threads (thread_id, root_thread_id) VALUES ('root', 'root')",
+                [],
+            )
+            .unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE agent_profiles
+                 SET system_prompt='database root', worker_preamble='database worker'
+                 WHERE profile_id=?1",
+                [DEFAULT_AGENT_PROFILE_ID],
+            )
+            .unwrap();
+
+        let sources = db.session_snapshot_sources("root", 1024 * 1024).unwrap();
+
+        assert_eq!(sources.agent_profile.system_prompt, "database root");
+        assert_eq!(sources.agent_profile.worker_preamble, "database worker");
+    }
+
+    #[test]
+    fn snapshot_source_preflight_rejects_an_oversized_agent_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("snapshot.db")).unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO threads (thread_id, root_thread_id) VALUES ('root', 'root')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE agent_profiles SET system_prompt=?1 WHERE profile_id=?2",
+            params!["x".repeat(4096), DEFAULT_AGENT_PROFILE_ID],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            db.session_snapshot_sources("root", 8 * 1024),
             Err(SqliteStoreError::ResponseTooLarge)
         ));
     }

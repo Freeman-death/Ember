@@ -93,6 +93,8 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 
 ### #30 — T05: agent roles + workflow agents (before #29)
 
+Default prompt storage is tracked in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
+
 - [ ] Next available migration and versioned role store and rebuilt role/run metadata tables
 - [ ] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
 - [ ] Role-aware prompt/model resolution with explicit unknown-model failure

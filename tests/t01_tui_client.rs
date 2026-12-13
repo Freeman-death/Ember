@@ -1267,6 +1267,35 @@ fn large_session_snapshot_round_trips_on_attach_and_after_turn() {
 }
 
 #[test]
+fn attach_reports_the_database_prompt_byte_count() {
+    let dir = short_data_dir("profile-snapshot");
+    let db_path = dir.path().join("ember.db");
+    ember::store::Db::open(&db_path).expect("initialize schema");
+    let prompt = "Résumé from the database";
+    let db = rusqlite::Connection::open(&db_path).expect("open fixture database");
+    let changed = db
+        .execute(
+            "UPDATE agent_profiles SET system_prompt=?1 WHERE profile_id=?2",
+            [prompt, ember::store::DEFAULT_AGENT_PROFILE_ID],
+        )
+        .expect("edit the default profile");
+    assert_eq!(changed, 1);
+    drop(db);
+
+    let daemon = spawn_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    let result = rt().block_on(SessionClient::connect_attach(&path, "profile-snapshot"));
+    stop_daemon(daemon);
+
+    let (_, snapshot) = result.expect("attach with database prompt");
+    let system_bytes = snapshot
+        .context_segments
+        .into_iter()
+        .find_map(|(label, bytes)| (label == "System prompt").then_some(bytes));
+    assert_eq!(system_bytes, Some(prompt.len()));
+}
+
+#[test]
 fn oversized_persisted_memory_fails_attach_before_snapshot_materialization() {
     let dir = short_data_dir("oversized-snapshot");
     let daemon = spawn_daemon(dir.path(), &[]);

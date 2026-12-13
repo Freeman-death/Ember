@@ -20,6 +20,12 @@ in version order, each in its own transaction together with its
    migration is wrong, leave it alone and fix the schema forward in a
    new migration.
 
+Migration 0007 stores root and worker prompt text in the database's
+default agent profile. Infinity resolves the prompt when it loads a thread
+and caches that configuration until the thread is reloaded. Context
+measurements read the current database row. Profile selection and
+management remain a separate feature.
+
 3. **Write idempotent SQL.** A migration must be safe on every shape
    it can meet: a fresh database (which runs all migrations from
    scratch), a database at any earlier version, and a legacy database
