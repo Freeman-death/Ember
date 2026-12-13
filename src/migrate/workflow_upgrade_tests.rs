@@ -50,6 +50,8 @@ const HISTORY: &str = "SELECT * FROM schema_migrations ORDER BY version";
 
 #[test]
 fn both_branch_graphs_upgrade_without_rewriting_history() {
+    const ORIGINAL_EDGES: &str =
+        "SELECT * FROM workflow_edges WHERE def_id NOT IN ('legacy-app','legacy-service') ORDER BY version";
     let mut fresh = Connection::open_in_memory().unwrap();
     run(&mut fresh).unwrap();
     for sql in [ORIGINAL, STRICT] {
@@ -58,8 +60,8 @@ fn both_branch_graphs_upgrade_without_rewriting_history() {
         let history = rows(&conn, HISTORY);
         run(&mut conn).unwrap();
         assert_eq!(rows(&conn, HISTORY)[..5], history);
-        assert_eq!(rows(&conn, HISTORY).len(), 7);
-        assert_eq!(rows(&conn, EDGES), edges);
+        assert_eq!(rows(&conn, HISTORY).len(), 8);
+        assert_eq!(rows(&conn, ORIGINAL_EDGES), edges);
         assert_eq!(rows(&conn, SCHEMA), rows(&fresh, SCHEMA));
         assert!(rows(&conn, "PRAGMA foreign_key_check").is_empty());
         for (assignment, code) in [
@@ -68,7 +70,9 @@ fn both_branch_graphs_upgrade_without_rewriting_history() {
         ] {
             let err = conn
                 .execute(
-                    &format!("UPDATE workflow_edges SET {assignment} WHERE version=1"),
+                    &format!(
+                        "UPDATE workflow_edges SET {assignment} WHERE def_id='a' AND version=1"
+                    ),
                     [],
                 )
                 .unwrap_err();
@@ -77,7 +81,7 @@ fn both_branch_graphs_upgrade_without_rewriting_history() {
         let changes = conn.total_changes();
         run(&mut conn).unwrap();
         assert_eq!(conn.total_changes(), changes);
-        assert_eq!(rows(&conn, EDGES), edges);
+        assert_eq!(rows(&conn, ORIGINAL_EDGES), edges);
     }
 }
 
