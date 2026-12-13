@@ -322,9 +322,11 @@ exceed the 1,000,000-byte limit. `shell` consumes both streams concurrently
 and retains up to 30,000 characters per stream with exact truncation counts.
 
 Workflow test logs keep complete stdout and stderr on disk, in that order,
-with the existing separator. Ember streams and hashes the log before recording
-its revision-bound evidence. Allow enough disk space for the output and its
-staging files. On timeout, the evidence log contains the timeout diagnostic.
+with the existing separator. Ember appends stderr to the staged stdout file,
+then syncs the finished file and its directory ancestry before recording the
+revision-bound evidence. Allow enough disk space for the full output and the
+temporary stderr spool. On timeout, Ember drops the spool paths and publishes
+a diagnostic in a fresh file.
 
 The Rust helper `sys::process::output_with_timeout` was removed. Ember's
 internal runners now stream output to a sink and keep the existing timeout
