@@ -107,7 +107,7 @@ CREATE TABLE workflow_edges (
 | `agent` | run a workflow agent with a role (T05) | `ok`, `fail`, custom |
 | `command` | run a shell/native tool command, record evidence (T04) | `ok`, `fail` |
 | `gate` | wait for human approval / confirmation (channels T12) | `approved`, `rejected` |
-| `condition` | branch on an expression over outputs (`==`, `!=`, `in`, `exists`) | named |
+| `condition` | branch on an expression over outputs (`==`, `!=`, `in`, `exists`) | `true`, `false` |
 | `split` | fan out to N branches in parallel | each edge |
 | `foreach` | fan out over a list in outputs (e.g. tasks from a plan) | `item`, `done` |
 | `join` | wait for `all` / `any` / `n` inbound branches | `ok`, `fail` |
@@ -152,10 +152,35 @@ including the trailing LF.
 
 ### Validation rules
 
-Exactly one `start`; every node reachable; at least one `end`; every port
-used by a node kind has an edge or a declared default; `join` inbound count ≥
-2; cycles only via guarded edges (D4); template references resolve to nodes
-upstream; role names exist (T05) at publish time.
+A definition has exactly one `start`, at least one terminal `end`, unique
+node keys and edge IDs, and known endpoints. Every node must be reachable
+from `start` through ordinary or exhaustion routes.
+
+Port names are case-sensitive. Nodes with named ports must provide a route
+for each built-in or declared custom port, or a single fallback edge whose
+`from_port` is `default`. An explicit route takes precedence over the
+fallback. A fallback is invalid when every port already has an explicit
+route. `split` uses all outgoing edges as branches and requires at least
+one nonblank branch port. It has no fallback. `join` needs at least two
+ordinary inbound branches and its `n` cannot exceed their count. Multiple
+edges from a single predecessor count as one branch unless that
+predecessor is a `split`.
+
+A guarded edge supplies a positive `max_traversals` and a known
+`on_exhausted` node. To prove the graph has no unbounded cycle, the
+validator removes guarded ordinary routes and checks the remaining graph,
+including every exhaustion route, for cycles. The validator uses the
+limits supplied by the definition and does not read the environment.
+
+Text templates may interpolate `{{run.input.<path>}}` and
+`{{nodes.<key>.output.<path>}}`. Path segments use letters, digits,
+underscores or hyphens. A condition's left operand and a foreach list
+require a single reference. Node output sources must be strict
+predecessors on ordinary and exhaustion routes after dropping the
+guarded ordinary routes that participate in cycles. Condition right
+operands and output schemas are literal JSON. Foreach `item` scope belongs
+to the executor and agent cards (T03/T05). Agent roles are resolved through
+the caller's role catalog at publication.
 
 ### CLI
 

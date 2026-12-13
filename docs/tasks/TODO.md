@@ -17,7 +17,7 @@ a status entry.
 
 - Continue T02 follow-ups in [#27](https://github.com/Freeman-death/Ember/issues/27).
   The initial definition schema landed in [#39](https://github.com/Freeman-death/Ember/pull/39).
-  Step 3 (canonical graph format) is claimed on `codex/t02-canonical-graph`.
+  Step 4 (graph validation) is claimed on `codex/t02-workflow-validator`.
 - Follow the release dependencies in [#31](https://github.com/Freeman-death/Ember/issues/31).
 - Check `MIGRATIONS` in `src/migrate.rs` before choosing a migration number.
   Migration 0006 is already used by the workflow edge upgrade.
@@ -75,7 +75,7 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 
 - [x] Migration 0005 and definition store ([#39](https://github.com/Freeman-death/Ember/pull/39))
 - [x] Versioned graph model and typed per-kind configs ([#68](https://github.com/Freeman-death/Ember/pull/68))
-- [ ] Deterministic canonical serialization and graph checksum
+- [x] Deterministic canonical serialization and graph checksum ([#69](https://github.com/Freeman-death/Ember/pull/69))
 - [ ] Full validation incl. SCC cycle guards and injected `RoleCatalog`
 - [ ] Transactional draft/publish/archive/edit; published versions immutable
 - [ ] Canonical YAML/JSON import/export + `workflow defs` CLI (justify `serde_yaml`)
