@@ -10,12 +10,13 @@
 //! not own). "No daemon" and "incompatible daemon" are distinct so the
 //! operator knows whether to start one or upgrade it.
 
+use super::transport::{self, ReadError};
 use crate::daemon::protocol::{
-    self, ErrorCode, Request, RequestEnvelope, Response, ResponseEnvelope, MAX_REQUEST_BYTES,
+    self, ErrorCode, Request, RequestEnvelope, Response, ResponseEnvelope,
 };
 use std::fmt;
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 
@@ -106,7 +107,7 @@ impl ControlClient {
             .map_err(|_| ClientError::Transport)
     }
 
-    /// Read one response frame line (with its trailing newline).
+    /// Read one logical response, assembling transport chunks if present.
     pub async fn read_frame(&mut self) -> Result<ResponseEnvelope, ClientError> {
         read_frame_from(&mut self.reader).await
     }
@@ -116,18 +117,16 @@ impl ControlClient {
 pub async fn read_frame_from(
     reader: &mut BufReader<OwnedReadHalf>,
 ) -> Result<ResponseEnvelope, ClientError> {
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
+    transport::read_response(reader)
         .await
-        .map_err(|_| ClientError::Transport)?;
-    if n == 0 {
-        return Err(ClientError::Transport);
-    }
-    if line.len() > MAX_REQUEST_BYTES {
-        return Err(ClientError::Protocol);
-    }
-    serde_json::from_str(line.trim_end()).map_err(|_| ClientError::Protocol)
+        .map_err(|error| match error {
+            ReadError::Transport => ClientError::Transport,
+            ReadError::Protocol => ClientError::Protocol,
+            ReadError::Incompatible(daemon) => ClientError::Incompatible {
+                daemon,
+                ours: protocol::PROTOCOL_VERSION,
+            },
+        })
 }
 
 /// Send one command and read frames until a terminal one (reply, error,
@@ -143,12 +142,6 @@ pub async fn run_command(
     let mut frames = Vec::new();
     loop {
         let frame = client.read_frame().await?;
-        if frame.v != protocol::PROTOCOL_VERSION {
-            return Err(ClientError::Incompatible {
-                daemon: frame.v,
-                ours: protocol::PROTOCOL_VERSION,
-            });
-        }
         let terminal =
             frame.is_end() || matches!(frame.body, Response::Reply { .. } | Response::Error { .. });
         frames.push(frame);
@@ -443,16 +436,6 @@ async fn session_reader_loop(
                 return;
             }
         };
-        if frame.v != protocol::PROTOCOL_VERSION {
-            if let Some(hs) = handshake.take() {
-                let _ = hs.send(Err(ClientError::Incompatible {
-                    daemon: frame.v,
-                    ours: protocol::PROTOCOL_VERSION,
-                }));
-                return;
-            }
-            return;
-        }
         match frame.body {
             Response::Reply { result } => {
                 if let Some(hs) = handshake.take() {
@@ -520,12 +503,6 @@ pub async fn probe_session(path: &Path) -> Result<serde_json::Value, ClientError
     let frame = tokio::time::timeout(std::time::Duration::from_secs(10), client.read_frame())
         .await
         .map_err(|_| ClientError::Transport)??;
-    if frame.v != protocol::PROTOCOL_VERSION {
-        return Err(ClientError::Incompatible {
-            daemon: frame.v,
-            ours: protocol::PROTOCOL_VERSION,
-        });
-    }
     match frame.body {
         Response::Reply { result } => Ok(result),
         Response::Error { code, message } => {

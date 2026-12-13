@@ -1,8 +1,8 @@
 //! Control-socket wire protocol (T01 slice 5, step 1).
 //!
-//! One request or response is one JSON object on one line (`\n`
+//! Each wire frame is one JSON object on one line (`\n`
 //! terminated, no embedded newlines): plain JSON Lines, so a human can
-//! `printf '{"v":1,…}\n' | nc -U <socket>` and read the answer. Every
+//! `printf '{"v":2,…}\n' | nc -U <socket>` and read the answer. Every
 //! envelope carries:
 //!
 //! * `v` — the protocol version ([`PROTOCOL_VERSION`]); a client and a
@@ -11,7 +11,7 @@
 //! * `id` — a caller-supplied correlation id, echoed verbatim on every
 //!   frame of that request. A streaming request (`events.tail` with
 //!   `follow`) emits many frames, all sharing the one `id`, then a
-//!   terminal `end` frame; a client therefore multiplexes by `id`.
+//!   terminal `end` frame. Large responses use correlated transport chunks.
 //!
 //! Authentication is the socket file's ownership/permissions (see
 //! `control.rs`), not a token in the payload — nothing here carries or
@@ -22,7 +22,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Wire version. Bumped only for an incompatible envelope change.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest accepted request line, in bytes. Wider than any real
 /// command; bounds a client that never sends `\n`.
@@ -34,8 +34,8 @@ pub const MAX_CONNECTIONS: usize = 32;
 /// A request line: version + caller id + the command.
 ///
 /// Serialised flat, e.g.
-/// `{"v":1,"id":"a1","cmd":"status"}` or
-/// `{"v":1,"id":"a2","cmd":"run.pause","run_id":"r1","now":true}`.
+/// `{"v":2,"id":"a1","cmd":"status"}` or
+/// `{"v":2,"id":"a2","cmd":"run.pause","run_id":"r1","now":true}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestEnvelope {
     pub v: u32,
@@ -256,7 +256,7 @@ pub enum Response {
 pub enum ErrorCode {
     /// The line was not valid UTF-8 or not a well-formed request.
     BadRequest,
-    /// The request line exceeded [`MAX_REQUEST_BYTES`].
+    /// A request line or logical response exceeded its byte budget.
     PayloadTooLarge,
     /// The `v` field disagrees with [`PROTOCOL_VERSION`].
     VersionMismatch,
@@ -683,14 +683,14 @@ mod tests {
     fn request_round_trips_flat_with_version_and_id() {
         let req = RequestEnvelope::new("a1", Request::Status);
         let line = to_line(&req).expect("serialize");
-        assert_eq!(line.trim_end(), r#"{"v":1,"id":"a1","cmd":"status"}"#);
+        assert_eq!(line.trim_end(), r#"{"v":2,"id":"a1","cmd":"status"}"#);
         let back = parse_request(line.trim_end()).expect("parse");
         assert_eq!(back, req);
     }
 
     #[test]
     fn run_pause_defaults_now_false_and_keeps_run_id() {
-        let line = r#"{"v":1,"id":"p1","cmd":"run.pause","run_id":"r1"}"#;
+        let line = r#"{"v":2,"id":"p1","cmd":"run.pause","run_id":"r1"}"#;
         let back = parse_request(line).expect("parse");
         assert_eq!(
             back.cmd,
@@ -699,7 +699,7 @@ mod tests {
                 now: false
             }
         );
-        let line = r#"{"v":1,"id":"p2","cmd":"run.pause","run_id":"r1","now":true}"#;
+        let line = r#"{"v":2,"id":"p2","cmd":"run.pause","run_id":"r1","now":true}"#;
         let back = parse_request(line).expect("parse");
         assert_eq!(
             back.cmd,
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn events_tail_optional_fields_default() {
-        let back = parse_request(r#"{"v":1,"id":"e","cmd":"events.tail"}"#).expect("parse");
+        let back = parse_request(r#"{"v":2,"id":"e","cmd":"events.tail"}"#).expect("parse");
         assert_eq!(
             back.cmd,
             Request::EventsTail {
@@ -721,7 +721,7 @@ mod tests {
             }
         );
         let back =
-            parse_request(r#"{"v":1,"id":"e","cmd":"events.tail","run_id":"r","follow":true}"#)
+            parse_request(r#"{"v":2,"id":"e","cmd":"events.tail","run_id":"r","follow":true}"#)
                 .expect("parse");
         assert_eq!(
             back.cmd,
@@ -740,7 +740,7 @@ mod tests {
             "garbage is a malformed request"
         );
         assert_eq!(
-            parse_request(r#"{"v":1,"id":"x","cmd":"nope"}"#),
+            parse_request(r#"{"v":2,"id":"x","cmd":"nope"}"#),
             Err(IncomingError::Malformed),
             "unknown command is malformed"
         );

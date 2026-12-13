@@ -266,7 +266,7 @@ fn request_id_and_malformed_json_handling() {
     let path = wait_for_socket(dir.path());
 
     // A good request echoes the caller's id verbatim.
-    let good = raw_roundtrip(&path, "{\"v\":1,\"id\":\"abc-123\",\"cmd\":\"status\"}\n");
+    let good = raw_roundtrip(&path, "{\"v\":2,\"id\":\"abc-123\",\"cmd\":\"status\"}\n");
     let frame: ResponseEnvelope = serde_json::from_str(good.trim_end()).expect("frame parses");
     assert_eq!(frame.id, "abc-123");
     assert!(matches!(frame.body, protocol::Response::Reply { .. }));
@@ -278,7 +278,7 @@ fn request_id_and_malformed_json_handling() {
         bad.contains("\"code\":\"bad_request\""),
         "malformed line must answer bad_request, got {bad}"
     );
-    let unknown = raw_roundtrip(&path, "{\"v\":1,\"id\":\"u1\",\"cmd\":\"nope\"}\n");
+    let unknown = raw_roundtrip(&path, "{\"v\":2,\"id\":\"u1\",\"cmd\":\"nope\"}\n");
     assert!(
         unknown.contains("\"code\":\"bad_request\""),
         "got {unknown}"
@@ -288,16 +288,20 @@ fn request_id_and_malformed_json_handling() {
         "id recovered, got {unknown}"
     );
 
-    // Version mismatch is its own code.
-    let mismatch = raw_roundtrip(&path, "{\"v\":99,\"id\":\"v9\",\"cmd\":\"status\"}\n");
+    // An old client receives an explicit protocol-version mismatch.
+    let mismatch = raw_roundtrip(&path, "{\"v\":1,\"id\":\"v9\",\"cmd\":\"status\"}\n");
     assert!(
         mismatch.contains("\"code\":\"version_mismatch\""),
         "got {mismatch}"
     );
 
+    let frame: ResponseEnvelope = serde_json::from_str(&mismatch).expect("mismatch frame");
+    assert_eq!(frame.v, protocol::PROTOCOL_VERSION);
+    assert_eq!(frame.id, "v9");
+
     // Oversized line is rejected with payload_too_large.
     let huge = format!(
-        "{{\"v\":1,\"id\":\"big\",\"cmd\":\"{}\"}}\n",
+        "{{\"v\":2,\"id\":\"big\",\"cmd\":\"{}\"}}\n",
         "x".repeat(100_000)
     );
     let oversized = raw_roundtrip(&path, &huge);
@@ -671,7 +675,7 @@ fn non_utf8_line_gets_bad_request_and_connection_survives() {
         );
         // Same connection: a valid request is still served.
         write_half
-            .write_all(b"{\"v\":1,\"id\":\"after-utf8\",\"cmd\":\"status\"}\n")
+            .write_all(b"{\"v\":2,\"id\":\"after-utf8\",\"cmd\":\"status\"}\n")
             .await
             .expect("write valid after bad");
         write_half.flush().await.expect("flush valid");
@@ -987,4 +991,53 @@ fn events_cli_returns_latest_two_hundred_in_order() {
         })
         .collect();
     assert_eq!(ids, (2..=201).collect::<Vec<_>>());
+}
+
+#[test]
+fn large_events_reply_returns_all_rows_in_order() {
+    let dir = short_data_dir("large-events");
+    let db = open_db(dir.path());
+    db.set_global_paused(true).expect("pause dispatcher");
+    let mut expected = Vec::new();
+    for index in 0..200 {
+        let len = if index == 77 { 70_000 } else { 256 };
+        let payload = serde_json::json!({ "text": "\"\\☃".repeat(len / 4) }).to_string();
+        let event = NewEvent::new(None, "fixture", &payload, format!("large-{index}"), 1);
+        let EnqueueResult::Inserted(id) = db.enqueue_event(&event).expect("enqueue") else {
+            panic!("distinct event must be inserted");
+        };
+        expected.push((id, payload));
+    }
+    let daemon = spawn_shipped_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    let reply = rt().block_on(client::run_command(
+        &path,
+        "large-events",
+        Request::EventsTail {
+            run_id: None,
+            follow: false,
+        },
+    ));
+    stop_daemon(daemon);
+    let frames = reply.expect("receive large event reply");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].id, "large-events");
+    let reply_bytes = serde_json::to_vec(&frames[0]).expect("encode reply").len();
+    eprintln!("large event reply: {reply_bytes} encoded bytes");
+    assert!(reply_bytes > 128 * 1024);
+    let result = client::reply_value(&frames).expect("event reply");
+    let rows = result["events"].as_array().expect("event rows");
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_i64().expect("event id"),
+                row["payload_json"]
+                    .as_str()
+                    .expect("event payload")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(actual, expected);
 }

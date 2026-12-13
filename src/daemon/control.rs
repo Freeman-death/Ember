@@ -31,6 +31,7 @@
 //! turn executor arrives with T02/T03; the production implementation
 //! forwards to the D2 engine actor.
 
+use super::transport::{self, write_required_response as write_frame, LineError};
 use crate::daemon::protocol::{
     self, ErrorCode, EventView, Request, RequestEnvelope, ResponseEnvelope, RunsListResult,
     StatusResult, MAX_CONNECTIONS, MAX_REQUEST_BYTES, PROTOCOL_VERSION,
@@ -40,7 +41,7 @@ use crate::store::{now_unix, Db};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, BufWriter};
 use tokio::net::UnixStream;
 use tokio::sync::{watch, Mutex, Semaphore};
 
@@ -330,9 +331,9 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
         Arc::new(Mutex::new(BufWriter::new(write_half)));
     let mut attached: Option<crate::daemon::session::Attached> = None;
     loop {
-        let line = match read_line_bounded(&mut reader).await {
-            Ok(LineRead::Eof) => break,
-            Ok(LineRead::Line(bytes)) => bytes,
+        let line = match transport::read_line(&mut reader, MAX_REQUEST_BYTES).await {
+            Ok(None) => break,
+            Ok(Some(bytes)) => bytes,
             Err(LineError::TooLarge) => {
                 let frame = ResponseEnvelope::error(
                     "",
@@ -341,6 +342,18 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
                 );
                 let _ = write_frame(&writer, &frame).await;
                 // The stream is out of sync; close rather than guess.
+                break;
+            }
+            Err(LineError::Unterminated) => {
+                let _ = write_frame(
+                    &writer,
+                    &ResponseEnvelope::error(
+                        "",
+                        ErrorCode::BadRequest,
+                        "request line is missing its newline",
+                    ),
+                )
+                .await;
                 break;
             }
             Err(LineError::Io) => break,
@@ -646,16 +659,6 @@ where
     }
 }
 
-async fn write_frame<W: AsyncWrite + Unpin>(
-    writer: &Arc<Mutex<W>>,
-    frame: &ResponseEnvelope,
-) -> io::Result<()> {
-    let line = protocol::to_line(frame).map_err(|_| io::Error::other("encode response"))?;
-    let mut g = writer.lock().await;
-    g.write_all(line.as_bytes()).await?;
-    g.flush().await
-}
-
 fn internal<E: std::fmt::Display>(_e: E) -> io::Error {
     io::Error::other("control command failed")
 }
@@ -665,50 +668,6 @@ fn internal_msg(message: String) -> io::Error {
         io::Error::other("control command failed")
     } else {
         io::Error::other(message)
-    }
-}
-
-// ----------------------------------------------------------- line reader
-
-enum LineRead {
-    Line(Vec<u8>),
-    Eof,
-}
-
-enum LineError {
-    TooLarge,
-    Io,
-}
-
-/// Read one `\n`-terminated line, bounded to [`MAX_REQUEST_BYTES`] + 1.
-/// A line that never terminates within the bound is [`LineError::TooLarge`].
-async fn read_line_bounded<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<LineRead, LineError> {
-    let limit = MAX_REQUEST_BYTES;
-    let mut buf: Vec<u8> = Vec::with_capacity(256);
-    loop {
-        let available = match reader.fill_buf().await {
-            Ok(chunk) => chunk,
-            Err(_) => return Err(LineError::Io),
-        };
-        if available.is_empty() {
-            return Ok(if buf.is_empty() {
-                LineRead::Eof
-            } else {
-                LineRead::Line(buf)
-            });
-        }
-        if let Some(pos) = available.iter().position(|b| *b == b'\n') {
-            buf.extend_from_slice(&available[..pos]);
-            let consumed = pos + 1;
-            reader.consume(consumed);
-            return Ok(LineRead::Line(buf));
-        }
-        buf.extend_from_slice(available);
-        let consumed = available.len();
-        reader.consume(consumed);
-        if buf.len() > limit {
-            return Err(LineError::TooLarge);
-        }
     }
 }
 

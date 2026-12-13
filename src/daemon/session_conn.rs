@@ -2,13 +2,14 @@
 //! `approval.decide` requests on a real connection, where the
 //! attached driver's frames stream back over the shared writer.
 
+use super::transport;
 use crate::daemon::protocol::{ErrorCode, Request, RequestEnvelope, ResponseEnvelope};
 use crate::daemon::runtime::EngineControl;
 use crate::daemon::session::{attach_error_code, AttachError, DecideError, SessionHub};
 use crate::tui::Effect;
 use std::io;
 use std::sync::Arc;
-use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::io::BufWriter;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -39,10 +40,7 @@ pub enum DispatchOutcome {
 }
 
 pub async fn write_conn(writer: &ConnWriter, frame: &ResponseEnvelope) -> io::Result<()> {
-    let line = crate::daemon::protocol::to_line(frame).map_err(|_| io::Error::other("encode"))?;
-    let mut g = writer.lock().await;
-    g.write_all(line.as_bytes()).await?;
-    g.flush().await
+    transport::write_required_response(writer, frame).await
 }
 
 /// Handle one `session.*` / `approval.decide` request on a real
@@ -58,7 +56,7 @@ pub async fn dispatch_session(
     match &env.cmd {
         Request::SessionInit { .. } => session_init(env, engine, &writer).await,
         Request::SessionAttach { client_id } => {
-            session_attach(env, client_id, engine, &writer).await
+            session_attach(env, client_id, engine, hub, &writer).await
         }
         Request::SessionDetach {
             client_id,
@@ -138,13 +136,17 @@ async fn session_attach(
     env: &RequestEnvelope,
     client_id: &str,
     engine: &EngineControl,
+    hub: &SessionHub,
     writer: &ConnWriter,
 ) -> io::Result<DispatchOutcome> {
     let (tx, mut rx) = mpsc::unbounded_channel::<ResponseEnvelope>();
     let fwd_writer = writer.clone();
     let abort = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
-            if write_conn(&fwd_writer, &frame).await.is_err() {
+            if transport::write_response(&fwd_writer, &frame)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -153,12 +155,16 @@ async fn session_attach(
     match engine.session_attach(client_id, &env.id, tx).await {
         Ok(snap) => {
             let result = serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null);
-            write_conn(writer, &ResponseEnvelope::reply(&env.id, result)).await?;
-            Ok(DispatchOutcome::Attached(Attached {
+            let attached = Attached {
                 client_id: client_id.to_string(),
                 attach_id: env.id.clone(),
                 abort,
-            }))
+            };
+            if let Err(err) = write_conn(writer, &ResponseEnvelope::reply(&env.id, result)).await {
+                detach_on_disconnect(engine, hub, &attached);
+                return Err(err);
+            }
+            Ok(DispatchOutcome::Attached(attached))
         }
         Err(e) => {
             abort.abort();
@@ -318,6 +324,7 @@ pub async fn handle_session_request(
     match dispatch_session(env, engine, hub, writer.clone(), attached).await? {
         DispatchOutcome::Attached(new_attached) => {
             if let Some(old) = attached.take() {
+                let _guard = writer.lock().await;
                 detach_on_disconnect(engine, hub, &old);
             }
             *attached = Some(new_attached);
@@ -328,6 +335,9 @@ pub async fn handle_session_request(
                 .is_some_and(|att| attach_id.as_deref() == Some(att.attach_id.as_str()));
             if cleared && mine {
                 if let Some(old) = attached.take() {
+                    // On a live connection, let any in-progress logical
+                    // response finish before cancelling its forwarder.
+                    let _guard = writer.lock().await;
                     old.abort.abort();
                 }
             }

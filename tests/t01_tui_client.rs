@@ -1205,3 +1205,63 @@ fn once_and_repl_ignore_daemon_socket() {
         "REPL turn ran in-process, stdout: {stdout}"
     );
 }
+
+#[test]
+fn large_session_snapshot_round_trips_on_attach_and_after_turn() {
+    let dir = short_data_dir("large-snapshot");
+    let db_path = dir.path().join("ember.db");
+    ember::store::Db::open(&db_path).expect("initialize schema");
+    let expected: Vec<_> = (0..900)
+        .map(|index| format!("historical-{index:04}-{}", "x".repeat(100)))
+        .collect();
+    let mut db = rusqlite::Connection::open(&db_path).expect("open fixture database");
+    let tx = db.transaction().expect("begin fixture");
+    for id in &expected {
+        tx.execute(
+            "INSERT INTO threads (thread_id, root_thread_id) VALUES (?1, ?1)",
+            [id],
+        )
+        .expect("seed historical thread");
+    }
+    tx.commit().expect("commit fixture");
+    drop(db);
+
+    let daemon = spawn_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    let result = rt().block_on(async {
+        let (mut client, snapshot) = SessionClient::connect_attach(&path, "large-snapshot").await?;
+        let snapshot_bytes = serde_json::to_vec(&snapshot)
+            .expect("encode snapshot")
+            .len();
+        eprintln!("large session snapshot: {snapshot_bytes} encoded bytes");
+        assert!(snapshot_bytes > 128 * 1024);
+        let attached = snapshot.sessions;
+        client.prompt("hello after attaching")?;
+        let refreshed = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(event) = client.events.recv().await {
+                if let SessionEvent::Snapshot(snapshot) = event {
+                    return Some(snapshot.sessions);
+                }
+            }
+            None
+        })
+        .await;
+        Ok::<_, ClientError>((attached, refreshed))
+    });
+    stop_daemon(daemon);
+
+    let (attached, refreshed) = result.expect("attach with a large snapshot");
+    for entries in [
+        attached,
+        refreshed
+            .expect("snapshot timeout")
+            .expect("post-turn snapshot"),
+    ] {
+        let actual: Vec<_> = entries
+            .into_iter()
+            .filter(|row| row.id.starts_with("historical-"))
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}
