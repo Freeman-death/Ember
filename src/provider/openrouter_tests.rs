@@ -372,7 +372,7 @@ async fn chunked_sse_eof_rejects_mixed_tool_batch() {
         "choices": [{"delta": {"tool_calls": [
             {"index": 0, "id": "first", "function": {"name": "list", "arguments": "{}"}},
             {"index": 1, "id": "second", "function": {
-                "name": "read", "arguments": r#"{"path":"private-fragment"#
+                "arguments": r#"{"path":"private-fragment"#
             }}
         ]}}],
         "usage": {"total_tokens": 12}

@@ -36,10 +36,8 @@ fn tool_call_chunks(
 ) -> Vec<Result<StreamChunk, CompletionError>> {
     let mut chunks = Vec::new();
     for (_idx, acc) in tools {
-        if acc.name.is_empty() {
-            continue;
-        }
-        // Validate the whole batch before yielding any executable call.
+        // Validate every buffered argument string, including entries that
+        // cannot become calls because their function name is absent.
         let arguments = if acc.arguments.is_empty() {
             serde_json::json!({})
         } else {
@@ -53,6 +51,9 @@ fn tool_call_chunks(
                 }
             }
         };
+        if acc.name.is_empty() {
+            continue;
+        }
         chunks.push(Ok(StreamChunk::ToolCall(ToolCall::new(
             if acc.id.is_empty() {
                 format!("call_{}", uuid::Uuid::new_v4().simple())
@@ -178,6 +179,22 @@ mod tests {
             };
             assert!(!error.to_string().contains("secret"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_unnamed_call_rejects_mixed_batch() -> Result<(), &'static str> {
+        let mut acc = StreamAccumulator::new();
+        acc.apply(&json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"valid","function":{"name":"read","arguments":"{}"}},
+            {"index":1,"id":"unnamed","function":{"arguments":"{\"path\":"}}
+        ]}}]}));
+        let chunks = assemble_final(acc, &Arc::new(UsageExtraSink::new()), "fixture");
+        let [Err(error)] = chunks.as_slice() else {
+            return Err("expected only a sanitized provider error");
+        };
+        assert!(error.to_string().contains("malformed tool arguments"));
+        assert!(!error.to_string().contains("path"));
         Ok(())
     }
 
