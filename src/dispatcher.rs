@@ -14,23 +14,9 @@
 //! * no handler registered for the kind → `fail_event` with a
 //!   "no handler registered" `last_error`.
 //!
-//! Pause is a filter, not a kill (T01 D5): while `global_paused` is
-//! set a tick claims nothing; an event whose run is paused is
-//! released straight back to `pending` untouched
-//! ([`Db::release_claimed_event`]) and never reaches a handler.
-//! The paused-run set is snapshotted **once at the start of a tick**
-//! ([`Db::paused_runs`]) and applied uniformly to every event in the
-//! batch: a `run.resume` that lands mid-tick cannot split one run's
-//! claimed batch into released-now vs dispatched-now, which would
-//! rotate the resume order away from `id` order (issue #24 acceptance
-//! "resume → processed in `id` order"). Every event of a run therefore
-//! sees the same pause verdict — either the whole batch is released
-//! (and claimed together, in `(available_at, id)` order, on a later
-//! tick) or the whole batch is dispatched.
-//! Run pause is currently the `run_paused:<run_id>` daemon_state
-//! keys (see `store::events`); when T03 lands `runs.status`, the
-//! backing check changes behind [`Db::paused_runs`] and this
-//! module does not change.
+//! Global pause stops claims. A single run-pause snapshot filters due
+//! keys before the batch limit. Paused rows stay pending without writes.
+//! A mid-tick resume therefore cannot rotate a run's order (#24).
 //!
 //! A tick is one drain pass: reclaim expired leases, then claim up
 //! to `claim_limit` due events and process that batch. Because
@@ -172,7 +158,7 @@ impl DispatcherConfig {
     }
 }
 
-/// What one tick did. Counts only transitions that actually fired;
+/// What one tick did. For compatibility, claimed includes skipped pause candidates;
 /// a row superseded mid-tick (e.g. its lease reclaimed by another
 /// claim) counts in `claimed` but in no outcome bucket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -219,21 +205,8 @@ impl Dispatcher {
         &self.config
     }
 
-    /// One drain pass at `now` (unix epoch seconds): reclaim expired
-    /// leases, short-circuit while globally paused, snapshot the
-    /// paused-run set, claim due events, release run-paused ones back
-    /// to `pending`, and run handlers for the rest with at most
-    /// `config.concurrency` in flight. Claimed order is the store's
-    /// `(available_at, id)`.
-    ///
-    /// The paused-run set is read **once** here and applied to the
-    /// whole batch, so a `run.resume` landing mid-tick cannot split a
-    /// run's claimed batch into released-now vs dispatched-now (which
-    /// would rotate the resume order away from `id` order — issue #24
-    /// acceptance). A run paused at snapshot time has every event
-    /// released; a run resumed at snapshot time has every event
-    /// dispatched. A pause that lands after the snapshot is treated
-    /// as in-flight (D5 soft pause: the current tick finishes).
+    /// Reclaim leases, then dispatch one batch against a single soft-pause
+    /// snapshot. Changes after the snapshot apply to the next tick.
     pub async fn tick(&self, now: i64) -> Result<DispatchReport, SqliteStoreError> {
         let mut report = DispatchReport {
             reclaimed: self.db.reclaim_expired_leases(now)?,
@@ -243,16 +216,16 @@ impl Dispatcher {
             return Ok(report);
         }
         let paused_runs: HashSet<String> = self.db.paused_runs()?.into_iter().collect();
-        let claimed = self
-            .db
-            .claim_batch(self.config.claim_limit, now, self.config.lease_secs)?;
-        report.claimed = claimed.len();
-        let (to_dispatch, paused_events) = partition_claimed(claimed, &paused_runs);
-        for ev in &paused_events {
-            if self.db.release_claimed_event(ev.id)? {
-                report.skipped_paused += 1;
-            }
-        }
+        let limit = self.config.claim_limit;
+        let lease = self.config.lease_secs;
+        let (to_dispatch, skipped) = if paused_runs.is_empty() {
+            (self.db.claim_batch(limit, now, lease)?, 0)
+        } else {
+            self.db
+                .claim_eligible(limit, now, lease, |run| run_paused(run, &paused_runs))?
+        };
+        report.skipped_paused = skipped;
+        report.claimed = to_dispatch.len() + skipped;
         let ctx = DaemonCtx {
             db: self.db.clone(),
         };
@@ -304,31 +277,8 @@ impl Dispatcher {
     }
 }
 
-/// Split a claimed batch against a **single** pause snapshot: events
-/// whose run is in `paused_runs` are returned as `paused_events` (to
-/// be released back to `pending`), the rest as `to_dispatch` (in the
-/// store's `(available_at, id)` order). Because the snapshot is read
-/// once per tick, every event of a run gets the same verdict — the
-/// property that keeps a mid-tick `run.resume` from rotating the
-/// resume order (issue #24). Pure; no store access.
-fn partition_claimed(
-    claimed: Vec<EventRecord>,
-    paused_runs: &HashSet<String>,
-) -> (Vec<EventRecord>, Vec<EventRecord>) {
-    let mut to_dispatch = Vec::with_capacity(claimed.len());
-    let mut paused_events = Vec::new();
-    for ev in claimed {
-        let paused = ev
-            .run_id
-            .as_deref()
-            .is_some_and(|run_id| paused_runs.contains(run_id));
-        if paused {
-            paused_events.push(ev);
-        } else {
-            to_dispatch.push(ev);
-        }
-    }
-    (to_dispatch, paused_events)
+fn run_paused(run: Option<&str>, paused: &HashSet<String>) -> bool {
+    run.is_some_and(|id| paused.contains(id))
 }
 
 /// Run one event's handler (if any) and apply the outcome.
@@ -475,6 +425,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paused_prefix_cannot_starve_other_runs_or_global_work() {
+        let (_dir, db) = test_db();
+        let handler = Arc::new(RecordingHandler::new(&["test"], HandlerOutcome::Done));
+        let calls = Arc::clone(&handler.calls);
+        let paused: Vec<_> = (0..65)
+            .map(|i| enqueue(&db, Some("a"), "test", &format!("a{i}"), 100))
+            .collect();
+        let global = enqueue(&db, None, "test", "global", 100);
+        let active = enqueue(&db, Some("b"), "test", "active", 100);
+        db.set_run_paused("a", true).unwrap();
+        let rows = || {
+            paused
+                .iter()
+                .map(|&id| db.get_event(id).unwrap().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let before = rows();
+        let dispatcher = dispatcher_with(
+            db.clone(),
+            vec![handler],
+            DispatcherConfig {
+                concurrency: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(dispatcher.tick(100).await.unwrap().completed, 2);
+        assert_eq!(*calls.lock().unwrap(), [global, active]);
+        assert_eq!(dispatcher.tick(101).await.unwrap().completed, 0);
+        assert_eq!(rows(), before);
+        db.set_run_paused("a", false).unwrap();
+        for n in [32, 32, 1, 0] {
+            assert_eq!(dispatcher.tick(102).await.unwrap().completed, n);
+        }
+        assert_eq!(calls.lock().unwrap()[2..], paused);
+    }
+
+    #[tokio::test]
     async fn dispatcher_completes_done_events() {
         let (_dir, db) = test_db();
         let handler = Arc::new(RecordingHandler::new(
@@ -615,6 +602,14 @@ mod tests {
     /// reads), and a run's events are all-or-nothing.
     #[test]
     fn partition_claimed_applies_one_snapshot_uniformly() {
+        fn partition_claimed(
+            claimed: Vec<EventRecord>,
+            paused: &HashSet<String>,
+        ) -> (Vec<EventRecord>, Vec<EventRecord>) {
+            claimed
+                .into_iter()
+                .partition(|ev| !run_paused(ev.run_id.as_deref(), paused))
+        }
         let (_dir, db) = test_db();
         let id1 = enqueue(&db, Some("run-a"), "node.completed", "p1", 100);
         let id2 = enqueue(&db, Some("run-a"), "node.completed", "p2", 100);

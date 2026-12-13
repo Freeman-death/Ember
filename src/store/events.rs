@@ -29,10 +29,7 @@
 //!                                              lease cleared (terminal, no retry)
 //! release_claimed_event:
 //!                     claimed    -> pending    lease cleared, attempts and
-//!                                              available_at unchanged (the
-//!                                              dispatcher's pause skip: a
-//!                                              paused run's event goes back
-//!                                              exactly as it was)
+//!                                              available_at unchanged
 //! reclaim_expired_leases:
 //!                     claimed    -> pending    when lease_until <= now,
 //!                                              lease cleared, attempts unchanged
@@ -383,6 +380,59 @@ impl Db {
         tx.commit()?;
         out.sort_by_key(|ev| (ev.available_at, ev.id));
         Ok(out)
+    }
+
+    /// Scan only keys until the active batch fills. An immediate transaction
+    /// keeps selection and leasing atomic across independent daemon connections.
+    pub(crate) fn claim_eligible(
+        &self,
+        limit: usize,
+        now: i64,
+        lease_secs: i64,
+        paused: impl Fn(Option<&str>) -> bool,
+    ) -> Result<(Vec<EventRecord>, usize), SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut ids = Vec::new();
+        let mut skipped = 0;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id,run_id FROM events WHERE status='pending' AND available_at<=?1
+                 ORDER BY available_at,id",
+            )?;
+            let mut rows = stmt.query([now])?;
+            while ids.len() < limit {
+                let Some(row) = rows.next()? else { break };
+                if paused(row.get::<_, Option<String>>(1)?.as_deref()) {
+                    skipped += 1;
+                } else {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+        }
+        let mut claimed = Vec::with_capacity(ids.len());
+        if !ids.is_empty() {
+            let sql = format!(
+                "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2
+                WHERE id IN (SELECT value FROM json_each(?3)) AND status='pending'
+                RETURNING {EVENT_COLUMNS}"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![
+                    now,
+                    now.saturating_add(lease_secs),
+                    serde_json::to_string(&ids)?
+                ],
+                event_from_row,
+            )?;
+            for row in rows {
+                claimed.push(row?);
+            }
+        }
+        tx.commit()?;
+        claimed.sort_by_key(|ev| (ev.available_at, ev.id));
+        Ok((claimed, skipped))
     }
 
     /// `claimed -> done`: stamps `done_at=now` and clears the lease.
