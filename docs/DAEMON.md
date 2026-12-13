@@ -123,7 +123,7 @@ not open the database: they talk to the daemon over a Unix domain socket.
   `ember --once "status of this repo"` still treats the text as a prompt.
 * Pause semantics (D5): pause is queue filtering (`run_paused:<run_id>` /
   `global_paused`), never an event status `paused` — paused events stay
-  `pending` and resume keeps `(available_at, id)` ordering. A soft pause
+  `pending` without consuming batch slots. Resume keeps `(available_at, id)` ordering. A soft pause
   lets the in-flight tool call finish, then interrupts; `pause --now`
   interrupts immediately and persists the interruption.
 * `events --follow`: streams `stream` frames under one request `id` as new
