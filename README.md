@@ -129,6 +129,8 @@ Design points that matter:
   the workspace root (symlink-aware), and shell children inherit only an
   allowlisted environment (`PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*,
   TERM, TMPDIR, TZ, PWD`, plus anything named in `EMBER_SHELL_ENV_ALLOW`).
+- OpenRouter streams require complete UTF-8 lines of at most 1 MiB before LF.
+  Invalid encoding, oversize lines or a partial last line abort tool assembly.
 - **Credentials never enter the repo.** The OpenRouter key is resolved from
   `OPENROUTER_API_KEY`, `EMBER_ENV_FILE`, `~/.config/ember/.env`, or `./.env`
   — in that order — and is never logged. Ember never reads `~/.hermes` at
