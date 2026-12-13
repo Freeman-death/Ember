@@ -601,6 +601,48 @@ impl Db {
 
     // ---- read-only views for the control socket (T01 slice 5) ----
 
+    fn control_event_ids(
+        conn: &rusqlite::Connection,
+        run_id: Option<&str>,
+        after_id: Option<i64>,
+        limit: usize,
+        mut remaining: usize,
+    ) -> Result<Vec<i64>, SqliteStoreError> {
+        let order = if after_id.is_some() { "ASC" } else { "DESC" };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, 6 * (256 + length(CAST(kind AS BLOB)) + length(CAST(payload_json AS BLOB)) + \
+         length(CAST(dedup_key AS BLOB)) + length(CAST(status AS BLOB)) + \
+         coalesce(length(CAST(run_id AS BLOB)), 0) + \
+         coalesce(length(CAST(last_error AS BLOB)), 0)) \
+         FROM events WHERE (?1 IS NULL OR run_id=?1) AND (?2 IS NULL OR id>?2) \
+         ORDER BY id {order} LIMIT ?3"
+        ))?;
+        let mut rows = stmt.query(params![
+            run_id,
+            after_id,
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ])?;
+        let mut selected = Vec::new();
+        while let Some(row) = rows.next()? {
+            let size = usize::try_from(row.get::<_, i64>(1)?)
+                .map_err(|_| SqliteStoreError::ResponseTooLarge)?;
+            if let Some(left) = remaining.checked_sub(size) {
+                remaining = left;
+                selected.push(row.get(0)?);
+            } else if after_id.is_some() && !selected.is_empty() {
+                // A follow batch can finish at the previous complete event. The
+                // next window starts at this same row and checks its own budget.
+                break;
+            } else {
+                return Err(SqliteStoreError::ResponseTooLarge);
+            }
+        }
+        if after_id.is_none() {
+            selected.reverse();
+        }
+        Ok(selected)
+    }
+
     /// Event tallies by status, for `status`.
     pub fn event_status_counts(&self) -> Result<EventStatusCounts, SqliteStoreError> {
         let conn = self.lock()?;
@@ -646,6 +688,24 @@ impl Db {
         Ok(events)
     }
 
+    /// Select the same tail window as the public event APIs. Charge the
+    /// stored text before fetching any full row, in the same read snapshot.
+    pub(crate) fn control_event_window(
+        &self,
+        run_id: Option<&str>,
+        after_id: Option<i64>,
+        limit: usize,
+        budget: usize,
+    ) -> Result<Vec<EventRecord>, SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let ids = Self::control_event_ids(&tx, run_id, after_id, limit, budget)?;
+        let mut row = tx.prepare(&format!("SELECT {EVENT_COLUMNS} FROM events WHERE id=?1"))?;
+        ids.into_iter()
+            .map(|id| row.query_row([id], event_from_row).map_err(Into::into))
+            .collect()
+    }
+
     /// Events with `id > after_id` (optionally scoped to one run),
     /// oldest first — the `events.tail --follow` cursor.
     pub fn list_events_after(
@@ -667,6 +727,64 @@ impl Db {
             out.push(row?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod control_window_tests {
+    use super::*;
+    use crate::store::now_unix;
+
+    #[test]
+    fn escaped_payload_is_rejected_before_event_materialization_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("events.db")).unwrap();
+        let payload = serde_json::to_string(&"\"".repeat(2 * 1024 * 1024)).unwrap();
+        let event = NewEvent::new(None, "oversized", payload, "large", now_unix());
+        db.enqueue_event(&event).unwrap();
+
+        assert!(matches!(
+            db.control_event_window(None, None, 200, 16 * 1024 * 1024),
+            Err(SqliteStoreError::ResponseTooLarge)
+        ));
+    }
+
+    #[test]
+    fn bounded_event_window_preserves_run_filter_and_follow_cursor_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("event-window.db")).unwrap();
+        let now = now_unix();
+        let mut ids = Vec::new();
+        for (run_id, key) in [
+            (Some("run-a"), "a1"),
+            (Some("run-b"), "b1"),
+            (Some("run-a"), "a2"),
+        ] {
+            if let EnqueueResult::Inserted(id) = db
+                .enqueue_event(&NewEvent::new(
+                    run_id.map(str::to_owned),
+                    "fixture",
+                    "{}",
+                    key,
+                    now,
+                ))
+                .unwrap()
+            {
+                ids.push(id);
+            }
+        }
+        assert_eq!(ids.len(), 3);
+
+        let recent = db.control_event_window(None, None, 200, 16 * 1024).unwrap();
+        assert_eq!(recent.iter().map(|event| event.id).collect::<Vec<_>>(), ids);
+
+        let followed = db
+            .control_event_window(Some("run-a"), Some(ids[0]), 200, 16 * 1024)
+            .unwrap();
+        assert_eq!(
+            followed.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [ids[2]]
+        );
     }
 }
 

@@ -4,7 +4,10 @@
 
 use crate::agent::Session;
 use crate::daemon::protocol::{MemoryItemView, ModelItemView, SessionItemView, SessionSnapshot};
+use crate::store::SqliteStoreError;
 use std::time::Duration;
+
+use super::transport::MAX_RESPONSE_BYTES;
 
 // ------------------------------------------------------------ snapshots
 
@@ -154,7 +157,15 @@ fn snippet_from_message_json(json: &str) -> String {
 
 /// Build the full overlay snapshot from the live session (the same
 /// measured sources the in-process host reads).
-pub(crate) async fn build_snapshot(session: &Session, turn_active: bool) -> SessionSnapshot {
+pub(crate) async fn build_snapshot(
+    session: &Session,
+    turn_active: bool,
+) -> Result<SessionSnapshot, SqliteStoreError> {
+    let thread_id = session.thread_id();
+    let _ = session.refresh_skill_registry();
+    session
+        .db
+        .check_snapshot_sources(&thread_id, MAX_RESPONSE_BYTES)?;
     let selection = session.current_selection();
     let model_label = selection
         .model_id
@@ -162,7 +173,6 @@ pub(crate) async fn build_snapshot(session: &Session, turn_active: bool) -> Sess
         .unwrap_or_else(|| selection.provider_id.clone());
     let (model_items, context_limit) = collect_model_items(session).await;
     let breakdown = session.context_breakdown().await;
-    let thread_id = session.thread_id();
     let usage_lines = collect_usage_lines(session, &thread_id);
     let sessions: Vec<SessionItemView> = session
         .db
@@ -190,7 +200,6 @@ pub(crate) async fn build_snapshot(session: &Session, turn_active: bool) -> Sess
             age_label: age_label(now - row.created_at),
         })
         .collect();
-    let _ = session.refresh_skill_registry();
     let skills_lines: Vec<String> = session
         .db
         .list_skills()
@@ -198,7 +207,7 @@ pub(crate) async fn build_snapshot(session: &Session, turn_active: bool) -> Sess
         .into_iter()
         .map(|s| format!("{}: {} ({})", s.name, s.description, s.path))
         .collect();
-    SessionSnapshot {
+    Ok(SessionSnapshot {
         root_thread_id: thread_id,
         model_label,
         context_limit,
@@ -216,5 +225,13 @@ pub(crate) async fn build_snapshot(session: &Session, turn_active: bool) -> Sess
         memory_items,
         tools_lines: collect_tools_lines(),
         skills_lines,
+    })
+}
+
+pub(super) fn snapshot_error(error: &SqliteStoreError) -> super::session::AttachError {
+    use super::session::AttachError;
+    match error {
+        SqliteStoreError::ResponseTooLarge => AttachError::SnapshotTooLarge,
+        _ => AttachError::Unavailable,
     }
 }

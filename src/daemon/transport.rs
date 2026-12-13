@@ -113,17 +113,50 @@ pub(super) async fn write_response<W: AsyncWrite + Unpin>(
     writer: &Mutex<W>,
     frame: &ResponseEnvelope,
 ) -> io::Result<bool> {
+    write_payload(writer, frame.v, &frame.id, frame).await
+}
+
+pub(super) async fn write_reply<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &Mutex<W>,
+    id: &str,
+    result: &T,
+) -> io::Result<()> {
+    #[derive(Serialize)]
+    struct Reply<'a, T> {
+        v: u32,
+        id: &'a str,
+        kind: &'static str,
+        result: &'a T,
+    }
+    let reply = Reply {
+        v: PROTOCOL_VERSION,
+        id,
+        kind: "reply",
+        result,
+    };
+    require_sent(write_payload(writer, PROTOCOL_VERSION, id, &reply).await?)
+}
+
+pub(super) fn response_too_large(id: &str) -> ResponseEnvelope {
+    ResponseEnvelope::error(
+        id,
+        ErrorCode::PayloadTooLarge,
+        "response exceeds the maximum size",
+    )
+}
+
+async fn write_payload<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &Mutex<W>,
+    v: u32,
+    id: &str,
+    frame: &T,
+) -> io::Result<bool> {
     let mut encoded = BoundedBytes::new(MAX_RESPONSE_BYTES);
     let accepted = match serde_json::to_writer(&mut encoded, frame) {
         Ok(()) => true,
         Err(err) if err.io_error_kind() == Some(io::ErrorKind::InvalidData) => {
             encoded.bytes.clear();
-            let error = ResponseEnvelope::error(
-                &frame.id,
-                ErrorCode::PayloadTooLarge,
-                "response exceeds the maximum size",
-            );
-            serde_json::to_writer(&mut encoded, &error).map_err(encode_error)?;
+            serde_json::to_writer(&mut encoded, &response_too_large(id)).map_err(encode_error)?;
             false
         }
         Err(err) => return Err(encode_error(err)),
@@ -132,7 +165,7 @@ pub(super) async fn write_response<W: AsyncWrite + Unpin>(
     if encoded.bytes.len() <= MAX_RESPONSE_LINE_BYTES {
         write_line(&mut *writer, &encoded.bytes).await?;
     } else {
-        write_chunks(&mut *writer, frame, &encoded.bytes).await?;
+        write_chunks(&mut *writer, v, id, &encoded.bytes).await?;
     }
     writer.flush().await?;
     Ok(accepted)
@@ -144,7 +177,11 @@ pub(super) async fn write_required_response<W: AsyncWrite + Unpin>(
     writer: &Mutex<W>,
     frame: &ResponseEnvelope,
 ) -> io::Result<()> {
-    if write_response(writer, frame).await? {
+    require_sent(write_response(writer, frame).await?)
+}
+
+fn require_sent(sent: bool) -> io::Result<()> {
+    if sent {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -165,7 +202,8 @@ async fn write_line<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> io::
 
 async fn write_chunks<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    frame: &ResponseEnvelope,
+    v: u32,
+    id: &str,
     encoded: &[u8],
 ) -> io::Result<()> {
     let total = encoded.len();
@@ -176,8 +214,8 @@ async fn write_chunks<W: AsyncWrite + Unpin>(
             end -= 1;
         }
         let chunk = Chunk {
-            v: frame.v,
-            id: frame.id.as_str().into(),
+            v,
+            id: id.into(),
             kind: ChunkKind::Chunk,
             offset: total - remaining.len(),
             total,

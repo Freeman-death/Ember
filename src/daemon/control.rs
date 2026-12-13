@@ -37,7 +37,7 @@ use crate::daemon::protocol::{
     StatusResult, MAX_CONNECTIONS, MAX_REQUEST_BYTES, PROTOCOL_VERSION,
 };
 use crate::daemon::session_conn::is_session_request;
-use crate::store::{now_unix, Db};
+use crate::store::{now_unix, Db, SqliteStoreError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -509,8 +509,7 @@ where
             if *follow {
                 stream_events(reader, writer, state, &env.id, run_id.as_deref()).await
             } else {
-                let result = read_events(state, run_id.as_deref())?;
-                write_frame(writer, &ResponseEnvelope::reply(&env.id, result)).await
+                write_recent_events(writer, state, &env.id, run_id.as_deref()).await
             }
         }
         Request::Shutdown => {
@@ -602,10 +601,29 @@ fn set_global_pause(state: &Arc<ControlState>, paused: bool) -> io::Result<serde
     Ok(serde_json::json!({ "global_paused": paused }))
 }
 
-fn read_events(state: &Arc<ControlState>, run_id: Option<&str>) -> io::Result<serde_json::Value> {
-    let events = state.db.list_events(run_id, 200).map_err(internal)?;
-    let views: Vec<EventView> = events.iter().map(EventView::from_record).collect();
-    Ok(serde_json::json!({ "events": views }))
+async fn write_recent_events<W: AsyncWrite + Unpin>(
+    writer: &Mutex<W>,
+    state: &ControlState,
+    id: &str,
+    run_id: Option<&str>,
+) -> io::Result<()> {
+    match state
+        .db
+        .control_event_window(run_id, None, 200, transport::MAX_RESPONSE_BYTES)
+    {
+        Ok(events) => {
+            #[derive(serde::Serialize)]
+            struct Events {
+                events: Vec<EventView>,
+            }
+            let events = events.iter().map(EventView::from_record).collect();
+            transport::write_reply(writer, id, &Events { events }).await
+        }
+        Err(SqliteStoreError::ResponseTooLarge) => {
+            write_frame(writer, &transport::response_too_large(id)).await
+        }
+        Err(err) => Err(internal(err)),
+    }
 }
 
 async fn stream_events<R, W>(
@@ -643,8 +661,13 @@ where
                 }
             }
             _ = ticker.tick() => {
-                let rows = match state.db.list_events_after(run_id, last_id, 200) {
+                let rows = match state.db.control_event_window(
+                    run_id, Some(last_id), 200, transport::MAX_RESPONSE_BYTES,
+                ) {
                     Ok(rows) => rows,
+                    Err(SqliteStoreError::ResponseTooLarge) => {
+                        return write_frame(writer, &transport::response_too_large(id)).await;
+                    }
                     Err(_) => continue,
                 };
                 for row in &rows {

@@ -120,7 +120,10 @@ not open the database: they talk to the daemon over a Unix domain socket.
   up to 24 KiB of data before JSON escaping. The client delivers the decoded
   response only after all `total` bytes arrive under the same version and ID.
   A logical response exceeding 16 MiB receives `payload_too_large`. Partial
-  responses and mismatched chunks fail as unreadable responses.
+  responses and mismatched chunks fail as unreadable responses. Event windows
+  and persisted session snapshot sources are budgeted in SQLite before their
+  rows are copied into response objects, including worst-case JSON escaping.
+  An oversized event or attach snapshot receives the same typed error.
 * Commands: `status`, `runs.list` (stable `{"runs": []}` until the `runs`
   table lands in #28), `run.pause {run_id, now}`, `run.resume {run_id}`,
   `global.pause`, `global.resume`, `events.tail {run_id?, follow}`,

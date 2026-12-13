@@ -23,6 +23,7 @@ pub mod memory;
 pub mod messages;
 pub mod scopes;
 pub mod skills;
+mod snapshot_sources;
 pub mod threads;
 pub mod usage;
 pub mod workflow;

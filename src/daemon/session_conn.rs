@@ -154,13 +154,12 @@ async fn session_attach(
     .abort_handle();
     match engine.session_attach(client_id, &env.id, tx).await {
         Ok(snap) => {
-            let result = serde_json::to_value(&snap).unwrap_or(serde_json::Value::Null);
             let attached = Attached {
                 client_id: client_id.to_string(),
                 attach_id: env.id.clone(),
                 abort,
             };
-            if let Err(err) = write_conn(writer, &ResponseEnvelope::reply(&env.id, result)).await {
+            if let Err(err) = transport::write_reply(writer, &env.id, &snap).await {
                 detach_on_disconnect(engine, hub, &attached);
                 return Err(err);
             }
