@@ -29,7 +29,7 @@ branch. The [progress ledger](TODO.md) records claims and links to merged work.
 | [T14](T14-evolve-mode-settings.md) | Evolve mode: per-agent settings and `/evolve` control | Not started |
 | [T15](T15-evolve-engine.md) | Evolve engine: reflection, versioned changes, rollback | Not started |
 | [T16](T16-visual-workflow-editor.md) | Visual workflow editor (n8n-style) | Not started |
-| [T17](T17-cleanup-hermes-security-freeze.md) | Cleanup: Hermes decoupling and security-mode freeze | **Open (partial)** — security freeze + CI tiers done; Hermes decoupling (config paths, `ember import hermes`) not done |
+| [T17](T17-cleanup-hermes-security-freeze.md) | Cleanup: Hermes decoupling and security-mode freeze | **Done**. Security freeze and CI tiers landed in PR #16. Hermes decoupling and `ember import hermes` landed in [PR #17](https://github.com/Freeman-death/Ember/pull/17). |
 
 ## Frozen areas
 
