@@ -17,6 +17,7 @@ a status entry.
 
 - Continue T02 follow-ups in [#27](https://github.com/Freeman-death/Ember/issues/27).
   The initial definition schema landed in [#39](https://github.com/Freeman-death/Ember/pull/39).
+  Step 2 (typed graph model) is claimed on `codex/t02-workflow-model`.
 - Follow the release dependencies in [#31](https://github.com/Freeman-death/Ember/issues/31).
 - Check `MIGRATIONS` in `src/migrate.rs` before choosing a migration number.
   Migration 0006 is already used by the workflow edge upgrade.
