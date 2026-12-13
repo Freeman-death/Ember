@@ -148,6 +148,17 @@ Infinity 0.2 runtime. Its differentiators, in priority order:
    do not churn a third speculative fix. Record non-obvious decisions
    as issue comments so the next agent (or human) can resume cold.
 
+### Progress and handoff
+
+Use [the progress ledger](docs/tasks/TODO.md) to record claims and link
+merge evidence. The lead agent owns status updates and, when delegating,
+assigns distinct file ownership and verifies reported results.
+
+Before ending a work session, commit and push the in-scope changes on the
+working branch. Use a draft PR if work or verification is pending, and
+record the concrete blocker and the last verified state there. If pushing
+is blocked, report the branch, commit, and reason to the user.
+
 ## 4. Decision heuristics
 
 - **Conservative by default:** smallest API surface, existing modules,
