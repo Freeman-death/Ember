@@ -122,6 +122,8 @@ fn transport_failure_never_falls_back_to_local_import() {
                 Err(error) => panic!("accept CLI connection: {error}"),
             }
         };
+        // macOS inherits nonblocking mode from the listener.
+        socket.set_nonblocking(false).unwrap();
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
