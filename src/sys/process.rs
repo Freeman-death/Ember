@@ -376,15 +376,17 @@ mod tests {
         result.expect("cleanup must return while output is held open");
     }
 
+    // On macOS the reaped PID may disappear before its process group.
+    // Synchronize on both kernel observations within the original deadline.
     fn wait_dead(pid: i32) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if !probe_pid(pid) {
+            if !probe_pid(pid) && !process_group_alive(pid) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        !probe_pid(pid)
+        !probe_pid(pid) && !process_group_alive(pid)
     }
 
     #[test]
