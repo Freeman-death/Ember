@@ -31,6 +31,19 @@ pub fn build_registry(
     (Arc::new(registry), scripted)
 }
 
+/// Resolve provider precedence without looking up a model catalog.
+pub fn initial_provider_id<'a>(
+    fake_model: bool,
+    cli_provider: Option<&'a str>,
+    saved_provider: Option<&'a str>,
+) -> &'a str {
+    cli_provider.or(saved_provider).unwrap_or(if fake_model {
+        FAKE_PROVIDER_ID
+    } else {
+        OPENROUTER_PROVIDER_ID
+    })
+}
+
 pub async fn initial_selection(
     config: &AppConfig,
     registry: &ProviderRegistry,
@@ -38,20 +51,12 @@ pub async fn initial_selection(
     cli_model: Option<String>,
 ) -> ModelSelection {
     let settings = config.current_settings();
-    let has_cli_provider = cli_provider.is_some();
-    let mut provider_id = cli_provider
-        .clone()
-        .or_else(|| settings.provider_id.clone())
-        .unwrap_or_else(|| {
-            if config.fake_model {
-                FAKE_PROVIDER_ID.to_string()
-            } else {
-                OPENROUTER_PROVIDER_ID.to_string()
-            }
-        });
-    if config.fake_model && !has_cli_provider && settings.provider_id.is_none() {
-        provider_id = FAKE_PROVIDER_ID.to_string();
-    }
+    let provider_id = initial_provider_id(
+        config.fake_model,
+        cli_provider.as_deref(),
+        settings.provider_id.as_deref(),
+    )
+    .to_string();
     let mut model_id = cli_model
         .or_else(|| settings.model_id.clone())
         .or_else(|| std::env::var("EMBER_MODEL").ok().filter(|v| !v.is_empty()));

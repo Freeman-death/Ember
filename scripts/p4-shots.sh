@@ -177,6 +177,30 @@ wait_marker() {
   return 1
 }
 
+# Exercise the missing-key CLI path on an actual TTY before capturing shots.
+check_missing_provider_key() {
+  local home=$WORK/missing-provider-key
+  mkdir -p "$home" || return 1
+  SESS="p4-$$-missing-key"
+  tmux new-session -d -s "$SESS" -x 60 -y 18 -c "$home" \
+    /bin/sh -c '
+      env -i "PATH=$2" "HOME=$3" TERM=xterm-256color "EMBER_DATA_DIR=$3/data" \
+        HTTPS_PROXY=http://127.0.0.1:1 "$1"
+      printf "ember exit: %s\n" "$?"
+      read -r ignored
+    ' sh "$BIN" "$PATH" "$home" || return 1
+  wait_marker "$SESS" 10 "ember exit:" || return 1
+  local screen
+  screen=$(tmux capture-pane -p -t "$SESS") || return 1
+  [[ "$screen" == *"OpenRouter configuration needed."* &&
+     "$screen" == *"Set OPENROUTER_API_KEY and restart Ember."* &&
+     "$screen" == *"ember --fake --provider scripted"* &&
+     "$screen" == *"ember exit: 1"* ]] || return 1
+  tmux kill-session -t "$SESS" || return 1
+  SESS=""
+  echo "PASS: missing OpenRouter credentials get setup guidance before the TUI"
+}
+
 # manifest_block file scenario size steps
 manifest_block() {
   {
@@ -309,6 +333,11 @@ run_scenario() { # scenario size-label w h
   DAEMON_SESS=""
   SESS=""
 }
+
+if [ "$TUI_MODE" = "in-process" ] && ! check_missing_provider_key; then
+  echo "FAIL: missing OpenRouter credentials did not get startup guidance" >&2
+  exit 1
+fi
 
 # --- manifest header -------------------------------------------------------
 {
