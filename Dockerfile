@@ -22,6 +22,7 @@ RUN rustup component add rustfmt clippy
 
 RUN cargo fmt --all --check
 RUN cargo clippy --all-targets --locked -- -D warnings
+COPY docs/design/p4-showcases ./docs/design/p4-showcases
 RUN cargo test --locked
 
 CMD ["cargo", "test", "--locked"]
