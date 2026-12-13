@@ -1,7 +1,7 @@
 # Ember — multi-stage build
 # Stages: base -> test | build (native) | build-x86_64 (cross) -> service (P3 ingress) | runtime (last, default)
 
-FROM rust:1-slim AS base
+FROM rust:1-slim-bookworm AS base
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config \
@@ -17,11 +17,24 @@ COPY scripts ./scripts
 
 FROM base AS test
 
-# rust:1-slim uses the minimal rustup profile; fmt/clippy are not included by default.
+# rust:1-slim-bookworm uses the minimal rustup profile; fmt/clippy are not included by default.
 RUN rustup component add rustfmt clippy
 
 RUN cargo fmt --all --check
 RUN cargo clippy --all-targets --locked -- -D warnings
+# Daemon integration tests invoke the external kill command.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends procps \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY docs/design/p4-showcases ./docs/design/p4-showcases
+
+# Socket permission tests need the same permission checks as a normal user.
+RUN groupadd --system --gid 10001 ember-test \
+    && useradd --uid 10001 --gid 10001 --create-home ember-test \
+    && chown -R ember-test:ember-test /app /usr/local/cargo
+ENV HOME=/home/ember-test
+USER ember-test
 RUN cargo test --locked
 
 CMD ["cargo", "test", "--locked"]
