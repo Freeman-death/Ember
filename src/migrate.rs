@@ -777,3 +777,6 @@ mod workflow_upgrade_tests;
 
 #[cfg(test)]
 mod legacy_workflow_seed_tests;
+
+#[cfg(test)]
+mod workflow_run_tests;
