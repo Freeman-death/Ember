@@ -139,6 +139,9 @@ Design points that matter:
   TERM, TMPDIR, TZ, PWD`, plus anything named in `EMBER_SHELL_ENV_ALLOW`).
 - OpenRouter streams require complete UTF-8 lines of at most 1 MiB before LF.
   Invalid encoding, oversize lines or a partial last line abort tool assembly.
+- OpenRouter tool arguments are assembled across deltas before dispatch. An
+  absent or empty argument string denotes `{}`. Malformed nonempty JSON
+  rejects the whole call batch without displaying argument contents.
 - **Credentials never enter the repo.** The OpenRouter key is resolved from
   `OPENROUTER_API_KEY`, `EMBER_ENV_FILE`, `~/.config/ember/.env`, or `./.env`
   — in that order — and is never logged. Ember never reads `~/.hermes` at
