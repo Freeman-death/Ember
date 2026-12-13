@@ -68,6 +68,7 @@ pub enum Effect {
 #[derive(Clone, Debug)]
 pub enum AppInput {
     Key(KeyEvent),
+    Paste(String),
     Ui(UiEvent),
 }
 

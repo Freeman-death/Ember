@@ -6,6 +6,7 @@
 
 use ember::agent::Session;
 use ember::config::AppConfig;
+use ember::tui::AppInput;
 use std::sync::{Arc, Mutex};
 
 use super::snapshots::refresh_tui_snapshots;
@@ -87,10 +88,10 @@ fn forward_ui_effect(eff: ember::tui::Effect, ctx: &UiFrameCtx, quit: &mut bool)
 fn run_ui_frame(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
     ctx: &UiFrameCtx,
-    key_rx: &std::sync::mpsc::Receiver<crossterm::event::KeyEvent>,
+    input_rx: &std::sync::mpsc::Receiver<AppInput>,
     quit: &mut bool,
 ) {
-    use ember::tui::{AppInput, Effect};
+    use ember::tui::Effect;
     let mut pending_view = None;
     if let Some(slot) = &ctx.slot {
         if !ctx.app.lock().map(|g| g.approval_active()).unwrap_or(false) {
@@ -99,7 +100,7 @@ fn run_ui_frame(
             }
         }
     }
-    let mut key_effects: Vec<Effect> = Vec::new();
+    let mut input_effects: Vec<Effect> = Vec::new();
     {
         let mut guard = lock_app(&ctx.app);
         while let Ok(ev) = ctx.ui_rx.try_recv() {
@@ -108,12 +109,12 @@ fn run_ui_frame(
         if let Some(view) = pending_view {
             guard.show_approval(view);
         }
-        // Drain queued keys without blocking long.
-        while let Ok(k) = key_rx.try_recv() {
-            key_effects.extend(guard.update(AppInput::Key(k)));
+        // Drain queued input without blocking long.
+        while let Ok(input) = input_rx.try_recv() {
+            input_effects.extend(guard.update(input));
         }
     }
-    for eff in key_effects {
+    for eff in input_effects {
         forward_ui_effect(eff, ctx, quit);
     }
     let _ = terminal.draw(|f| {
@@ -124,10 +125,10 @@ fn run_ui_frame(
             f.set_cursor_position(pos);
         }
     });
-    // Wait briefly for the next key (bounds redraw latency).
-    if let Ok(k) = key_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+    // Wait briefly for the next input (bounds redraw latency).
+    if let Ok(input) = input_rx.recv_timeout(std::time::Duration::from_millis(50)) {
         let mut guard = lock_app(&ctx.app);
-        for eff in guard.update(AppInput::Key(k)) {
+        for eff in guard.update(input) {
             if let Effect::ApprovalDecision(allow) = eff {
                 drop(guard);
                 if let Some(slot) = &ctx.slot {
@@ -145,25 +146,13 @@ fn run_ui_frame(
 }
 
 pub(crate) fn spawn_ui_thread(ctx: UiFrameCtx) -> std::thread::JoinHandle<()> {
-    use crossterm::event::{self, Event, KeyEvent};
+    use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
     use crossterm::terminal::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
     };
     use crossterm::ExecutableCommand;
     use std::sync::atomic::Ordering;
     std::thread::spawn(move || {
-        let (key_tx, key_rx) = std::sync::mpsc::channel::<KeyEvent>();
-        std::thread::spawn(move || loop {
-            match event::read() {
-                Ok(Event::Key(k)) => {
-                    if key_tx.send(k).is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        });
         let mut stdout = std::io::stdout();
         let _ = enable_raw_mode();
         let _ = stdout.execute(EnterAlternateScreen);
@@ -171,19 +160,35 @@ pub(crate) fn spawn_ui_thread(ctx: UiFrameCtx) -> std::thread::JoinHandle<()> {
         let mut terminal = match ratatui::Terminal::new(backend) {
             Ok(t) => t,
             Err(_) => {
+                let _ = std::io::stdout().execute(LeaveAlternateScreen);
                 let _ = disable_raw_mode();
                 return;
             }
         };
+        let _ = terminal.backend_mut().execute(EnableBracketedPaste);
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(event) = event::read() {
+                let input = match event {
+                    Event::Key(key) => AppInput::Key(key),
+                    Event::Paste(text) => AppInput::Paste(text),
+                    _ => continue,
+                };
+                if input_tx.send(input).is_err() {
+                    break;
+                }
+            }
+        });
         let _ = terminal.clear();
         let mut quit = false;
         while !quit && !ctx.shutdown.load(Ordering::SeqCst) {
-            run_ui_frame(&mut terminal, &ctx, &key_rx, &mut quit);
+            run_ui_frame(&mut terminal, &ctx, &input_rx, &mut quit);
         }
         if let Some(slot) = &ctx.slot {
             slot.close();
         }
         let _ = terminal.show_cursor();
+        let _ = terminal.backend_mut().execute(DisableBracketedPaste);
         let _ = terminal.backend_mut().execute(LeaveAlternateScreen);
         let _ = disable_raw_mode();
     })

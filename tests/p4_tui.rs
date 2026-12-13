@@ -935,3 +935,141 @@ fn t11_harness_contract_and_classic_removed() {
         "expected unknown-argument rejection, got: {combined}"
     );
 }
+
+#[test]
+fn paste_multiline_unicode_waits_for_enter_and_sends_once() {
+    use ember::tui::AppInput;
+    let (mut app, _) = fixture_app(false);
+    let block = "  café\n東京\n🦀 end\n";
+    assert!(app
+        .update(AppInput::Paste("  café\r\n東京\r🦀 end\n".into()))
+        .is_empty());
+    assert_eq!(app.input(), block);
+    let screen = rows(&render(&app, 60, 18)).join("\n");
+    for marker in ["café", "東", "京", "end"] {
+        assert!(screen.contains(marker), "{screen}");
+    }
+    let effects = app.update_key(key(KeyCode::Enter));
+    assert!(matches!(effects.as_slice(), [Effect::SendPrompt(text)] if text == block));
+    let transcript = rows(&render(&app, 60, 18));
+    assert!(
+        transcript.windows(3).any(|lines| lines[0].contains("café")
+            && lines[1].contains('東')
+            && lines[2].contains("end")),
+        "{transcript:?}"
+    );
+    assert_eq!(app.input(), "");
+    assert!(app.update(AppInput::Paste("busy".into())).is_empty());
+    assert_eq!(app.input(), "");
+}
+
+#[test]
+fn paste_edits_at_cursor_and_cannot_answer_approval() {
+    use ember::tui::AppInput;
+    let (mut app, _) = fixture_app(false);
+    app.update_key(key(KeyCode::Char('界')));
+    app.update_key(key(KeyCode::Left));
+    assert!(app.update(AppInput::Paste("?é\n".into())).is_empty());
+    app.update_key(key(KeyCode::Char('!')));
+    assert_eq!(app.input(), "?é\n!界");
+    app.show_approval(approval_fixture());
+    assert!(app.update(AppInput::Paste("y\n".into())).is_empty());
+    assert!(app.approval_active());
+    assert!(matches!(
+        app.update_key(key(KeyCode::Esc)).as_slice(),
+        [Effect::ApprovalDecision(false)]
+    ));
+    app.update_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+    assert!(app.overlay_is_model());
+    assert!(app.update(AppInput::Paste("overlay".into())).is_empty());
+    assert_eq!(app.input(), "?é\n!界");
+}
+
+#[test]
+fn paste_multiline_slash_text_is_literal_and_control_codes_are_inert() {
+    use ember::tui::AppInput;
+    let (mut app, _) = fixture_app(false);
+    assert!(app
+        .update(AppInput::Paste("/quit\n\tcode\x03\x1b".into()))
+        .is_empty());
+    let effects = app.update_key(key(KeyCode::Enter));
+    assert!(matches!(effects.as_slice(), [Effect::SendPrompt(text)] if text == "/quit\n\tcode"));
+}
+
+#[test]
+fn paste_cursor_tracks_trailing_newline_and_edits() {
+    use ember::tui::{render::cursor_position, AppInput};
+    let (mut app, _) = fixture_app(false);
+    app.update(AppInput::Paste("  café\n東京\n🦀 end\n".into()));
+    let area = render(&app, 60, 18).area;
+    assert_eq!(cursor_position(&app, area), Some((2, 15)));
+    app.update_key(key(KeyCode::Backspace));
+    assert_eq!(cursor_position(&app, area), Some((8, 15)));
+    type_str(&mut app, "界");
+    assert_eq!(cursor_position(&app, area), Some((10, 15)));
+}
+
+#[test]
+fn paste_cursor_follows_wrapped_word_when_scrolling_back() {
+    use ember::tui::{render::cursor_position, AppInput};
+    let (mut app, _) = fixture_app(false);
+    app.update(AppInput::Paste("a\nb\nc\nd\n12345 hello\nf\ng".into()));
+    let screen = render(&app, 12, 18);
+    assert_eq!(cursor_position(&app, screen.area), Some((3, 15)));
+    assert_eq!(rows(&screen)[15], "  g");
+    for _ in 0..8 {
+        app.update_key(key(KeyCode::Left));
+    }
+    let screen = render(&app, 12, 18);
+    assert_eq!(rows(&screen)[15], "  hello");
+    assert_eq!(cursor_position(&app, screen.area), Some((3, 15)));
+    type_str(&mut app, "!");
+    assert_eq!(rows(&render(&app, 12, 18))[15], "  h!ello");
+    assert_eq!(cursor_position(&app, screen.area), Some((4, 15)));
+    app.update_key(key(KeyCode::Home));
+    assert_eq!(cursor_position(&app, screen.area), Some((2, 11)));
+    assert_eq!(rows(&render(&app, 12, 18))[11], "› a");
+}
+
+#[test]
+fn paste_user_transcript_keeps_muted_foreground() {
+    use ember::tui::AppInput;
+    for (text, expected) in [
+        ("hello", &["› hello"][..]),
+        ("first\nsecond", &["› first", "  second"]),
+        ("hello world", &["› hello", "world"]),
+        ("abcdefghijkl", &["›", "abcdefghij", "kl"]),
+    ] {
+        let (mut app, _) = fixture_app(false);
+        app.update(AppInput::Paste(text.into()));
+        app.update_key(key(KeyCode::Enter));
+        let screen = render(&app, 10, 18);
+        assert_eq!(&rows(&screen)[..expected.len()], expected);
+        for (y, line) in expected.iter().enumerate() {
+            for (x, ch) in line.chars().enumerate() {
+                if ch != ' ' {
+                    assert_eq!(
+                        screen[(x as u16, y as u16)].fg,
+                        Color::Rgb(176, 176, 176),
+                        "{text:?} at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paste_cursor_tracks_wide_character_across_hard_wrap_and_resize() {
+    use ember::tui::{render::cursor_position, AppInput};
+    let (mut app, _) = fixture_app(false);
+    app.update(AppInput::Paste("abc\n123456789界x".into()));
+    let narrow = render(&app, 12, 18);
+    assert_eq!(narrow[(2, 15)].symbol(), "界");
+    assert_eq!(cursor_position(&app, narrow.area), Some((5, 15)));
+    app.update_key(key(KeyCode::Left));
+    assert_eq!(cursor_position(&app, narrow.area), Some((4, 15)));
+    let wide = render(&app, 60, 18);
+    assert_eq!(cursor_position(&app, wide.area), Some((13, 15)));
+    assert_eq!(wide[(13, 15)].symbol(), "x");
+}
