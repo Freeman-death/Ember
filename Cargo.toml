@@ -42,6 +42,7 @@ tower-http = { version = "0.6", features = ["timeout"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "=3.1.0", default-features = false, features = ["serialize", "deserialize"] }
 serde_json = { version = "1", features = ["raw_value"] }
 async-trait = "0.1"
 futures-util = "0.3"

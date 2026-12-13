@@ -3,7 +3,7 @@
 //! Conversion checks the shape of a node's configuration. Graph topology
 //! and references across nodes are checked separately at publication.
 
-mod json;
+pub(super) mod json;
 
 use crate::store::{
     WorkflowDefRecord, WorkflowDefVersionRecord, WorkflowEdgeRecord, WorkflowNodeRecord,

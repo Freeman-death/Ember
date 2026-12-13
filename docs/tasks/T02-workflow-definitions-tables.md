@@ -212,7 +212,7 @@ intact and concurrent editors get distinct new version numbers.
 1. Migration + `src/workflow/def.rs` model types, kind enum, config structs.
 2. Canonical serialization + checksum (sorted keys) for publish.
 3. Validator (graph algorithms: reachability, Tarjan SCC for cycle detection).
-4. YAML/JSON import/export (`serde_yaml`).
+4. YAML/JSON import/export (`serde-saphyr` for the YAML adapter).
 5. Seed: convert `app` and `service` to definitions (`feature-dev` is a new
    richer seed: start → architect → gate(plan confirm) → foreach(tasks) →
    engineer → qa → join → review → gate(release) → end).

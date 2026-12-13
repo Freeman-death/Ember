@@ -13,6 +13,14 @@ use thiserror::Error;
 pub enum WorkflowLifecycleError {
     #[error("workflow definition {def_id:?} already exists")]
     AlreadyExists { def_id: String },
+    #[error("workflow import version must be positive")]
+    InvalidImportVersion,
+    #[error("cannot import workflow definition {def_id:?} version {version}: {reason}")]
+    ImportConflict {
+        def_id: String,
+        version: i64,
+        reason: &'static str,
+    },
     #[error("workflow definition {def_id:?} was not found")]
     MissingDefinition { def_id: String },
     #[error("workflow definition {def_id:?} version {version} was not found")]
@@ -58,16 +66,7 @@ impl Db {
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let created_at = now_unix();
-        let inserted = tx.execute(
-            "INSERT INTO workflow_defs (def_id, name, description, created_at)
-             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(def_id) DO NOTHING",
-            params![def_id, name, description, created_at],
-        )?;
-        if inserted == 0 {
-            return Err(WorkflowLifecycleError::AlreadyExists {
-                def_id: def_id.to_owned(),
-            });
-        }
+        insert_definition(&tx, def_id, name, description, created_at)?;
         insert_draft(&tx, def_id, 1, created_at, draft)?;
         let version = require_version(&tx, def_id, 1)?.try_into()?;
         tx.commit()?;
@@ -166,6 +165,26 @@ impl RoleCatalog for PreloadedRoles<'_> {
     }
 }
 
+pub(super) fn insert_definition(
+    conn: &Connection,
+    def_id: &str,
+    name: &str,
+    description: &str,
+    created_at: i64,
+) -> Result<(), WorkflowLifecycleError> {
+    let inserted = conn.execute(
+        "INSERT INTO workflow_defs (def_id, name, description, created_at)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(def_id) DO NOTHING",
+        params![def_id, name, description, created_at],
+    )?;
+    if inserted == 0 {
+        return Err(WorkflowLifecycleError::AlreadyExists {
+            def_id: def_id.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn next_version(conn: &Connection, def_id: &str) -> Result<i64, WorkflowLifecycleError> {
     let max: i64 = conn.query_row(
         "SELECT MAX(version) FROM workflow_def_versions WHERE def_id = ?1",
@@ -178,7 +197,7 @@ fn next_version(conn: &Connection, def_id: &str) -> Result<i64, WorkflowLifecycl
         })
 }
 
-fn require_version(
+pub(super) fn require_version(
     conn: &Connection,
     def_id: &str,
     version: i64,
@@ -228,7 +247,7 @@ fn ensure_changed(
     Ok(())
 }
 
-fn load_graph(
+pub(super) fn load_graph(
     conn: &Connection,
     def_id: &str,
     version: i64,
@@ -244,7 +263,7 @@ fn load_graph(
     Ok(WorkflowGraph { nodes, edges })
 }
 
-fn insert_draft(
+pub(super) fn insert_draft(
     conn: &Connection,
     def_id: &str,
     version: i64,

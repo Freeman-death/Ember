@@ -33,6 +33,7 @@ use std::time::Duration;
 pub mod canonical;
 pub mod def;
 pub mod errors;
+pub mod interchange;
 pub mod manifest;
 mod test_log;
 pub mod validate;

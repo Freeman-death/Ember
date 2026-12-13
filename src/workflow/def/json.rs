@@ -5,7 +5,7 @@ use serde::Deserializer;
 use serde_json::{value::RawValue, Map, Number, Value};
 use std::fmt;
 
-pub(super) fn parse(json: &str) -> serde_json::Result<Value> {
+pub(in crate::workflow) fn parse(json: &str) -> serde_json::Result<Value> {
     decode(serde_json::from_str(json)?, 0)
 }
 
