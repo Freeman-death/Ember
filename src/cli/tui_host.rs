@@ -1,7 +1,8 @@
 use ember::agent::Session;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::snapshots::refresh_tui_snapshots;
+use super::tui_driver::FrameApp;
 
 /// UiSink bridging the agent driver to the TUI loop over a channel.
 struct ChannelSink(std::sync::mpsc::Sender<ember::tui::UiEvent>);
@@ -60,7 +61,7 @@ async fn collect_tui_model_items(
 /// `Session` is `!Send` upstream, so the turn-driving future runs as a
 /// `spawn_local` task on this (LocalSet) task and owns the session
 /// while running. The terminal UI runs on a dedicated std thread
-/// sharing `Arc<Mutex<App>>`: it draws, reads keys, polls the
+/// sharing locked app state: it draws, reads keys, polls the
 /// approval slot, and forwards effects over a tokio channel. Blocking
 /// in `TuiApprover::approve_bound` on the driver task therefore never
 /// blocks the UI. Returns the session for shutdown.
@@ -96,7 +97,7 @@ pub(crate) async fn run_tui(
         no_color,
     );
     app.set_model_items(model_items);
-    let app = Arc::new(Mutex::new(app));
+    let app = FrameApp::shared(app);
     refresh_tui_snapshots(&session, &app).await;
 
     let (effect_tx, effect_rx) = tokio::sync::mpsc::unbounded_channel::<Effect>();

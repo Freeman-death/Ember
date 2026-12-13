@@ -27,7 +27,7 @@ mod transcript;
 mod usage;
 mod wrap;
 
-pub use prompt::{cursor_position, input_line_count};
+pub use prompt::{cursor_position, input_line_count, waiting_label};
 pub use wrap::wrap_plain;
 
 use approval::render_approval;

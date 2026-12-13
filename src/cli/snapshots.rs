@@ -1,5 +1,6 @@
 use ember::agent::Session;
-use std::sync::{Arc, Mutex};
+
+use super::tui_driver::SharedApp;
 
 fn collect_usage_lines(session: &Session, thread_id: &str) -> Vec<String> {
     let mut usage_lines: Vec<String> = Vec::new();
@@ -69,7 +70,7 @@ fn collect_tools_lines() -> Vec<String> {
 /// Build the host-supplied overlay snapshots (context/usage/sessions/
 /// memory/tools/skills) from the live session. Called at startup and
 /// after every turn so overlays always show measured, current data.
-pub(crate) async fn refresh_tui_snapshots(session: &Session, app: &Arc<Mutex<ember::tui::App>>) {
+pub(crate) async fn refresh_tui_snapshots(session: &Session, app: &SharedApp) {
     use ember::tui::{MemoryItem, SessionItem};
     let snapshot = session.context_breakdown().await;
     // Usage lines from persisted provider-reported rows (exact; NULL
@@ -113,7 +114,8 @@ pub(crate) async fn refresh_tui_snapshots(session: &Session, app: &Arc<Mutex<emb
         .into_iter()
         .map(|s| format!("{}: {} ({})", s.name, s.description, s.path))
         .collect();
-    if let Ok(mut guard) = app.lock() {
+    if let Ok(mut frame) = app.lock() {
+        let guard = frame.edit();
         guard.set_context_snapshot(snapshot);
         guard.set_usage_lines(usage_lines);
         guard.set_sessions(sessions);

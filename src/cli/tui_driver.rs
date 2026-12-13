@@ -6,7 +6,8 @@
 
 use ember::agent::Session;
 use ember::config::AppConfig;
-use ember::tui::AppInput;
+use ember::tui::{App, AppInput};
+use ratatui::{backend::Backend, layout::Size, Terminal};
 use std::sync::{Arc, Mutex};
 
 use super::snapshots::refresh_tui_snapshots;
@@ -23,7 +24,7 @@ impl InProcessTuiDriver {
         interrupt: Arc<std::sync::atomic::AtomicBool>,
         ui_tx: std::sync::mpsc::Sender<ember::tui::UiEvent>,
         effect_rx: tokio::sync::mpsc::UnboundedReceiver<ember::tui::Effect>,
-        app: Arc<Mutex<ember::tui::App>>,
+        app: SharedApp,
     ) -> Option<Session> {
         run_tui_event_loop(
             session,
@@ -38,20 +39,85 @@ impl InProcessTuiDriver {
     }
 }
 
-/// Lock the shared TUI app, recovering from poison (the app state
-/// stays consistent under the mutex; a panicked holder must not
-/// take the UI loop down with it).
-pub(crate) fn lock_app(
-    app: &std::sync::Arc<std::sync::Mutex<ember::tui::App>>,
-) -> std::sync::MutexGuard<'_, ember::tui::App> {
+pub(crate) type SharedApp = Arc<Mutex<FrameApp>>;
+
+/// Keep dirty tracking under the same lock as the state it describes.
+/// All UI events, inputs and out-of-band snapshots edit through this seam.
+pub(crate) struct FrameApp {
+    app: App,
+    dirty: bool,
+}
+
+impl FrameApp {
+    pub(crate) fn shared(app: App) -> SharedApp {
+        Arc::new(Mutex::new(Self { app, dirty: true }))
+    }
+
+    pub(crate) fn edit(&mut self) -> &mut App {
+        self.dirty = true;
+        &mut self.app
+    }
+}
+
+/// Recover from a poisoned lock so a panicked holder cannot take down the UI.
+pub(crate) fn lock_app(app: &SharedApp) -> std::sync::MutexGuard<'_, FrameApp> {
     match app.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     }
 }
 
+#[derive(Default)]
+struct DrawState {
+    last: Option<(Size, Option<String>)>,
+}
+
+impl DrawState {
+    fn draw<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        shared: &SharedApp,
+    ) -> std::io::Result<bool> {
+        let size = terminal.size()?;
+        let mut app = lock_app(shared);
+        let waiting_label = ember::tui::render::waiting_label(&app.app);
+        if !app.dirty
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(previous_size, previous_label)| {
+                    *previous_size == size && previous_label == &waiting_label
+                })
+        {
+            return Ok(false);
+        }
+
+        let result = terminal.draw(move |f| {
+            let area = f.area();
+            *f.buffer_mut() = ember::tui::render::render(&app.app, area);
+            if let Some(pos) = ember::tui::render::cursor_position(&app.app, area) {
+                f.set_cursor_position(pos);
+            }
+            app.dirty = false;
+            // Terminal flushing can block. Let snapshot writers proceed once
+            // the frame has been composed.
+            drop(app);
+        });
+        match result {
+            Ok(frame) => {
+                self.last = Some((frame.area.as_size(), waiting_label));
+                Ok(true)
+            }
+            Err(error) => {
+                lock_app(shared).dirty = true;
+                Err(error)
+            }
+        }
+    }
+}
+
 pub(crate) struct UiFrameCtx {
-    pub(crate) app: Arc<Mutex<ember::tui::App>>,
+    pub(crate) app: SharedApp,
     pub(crate) ui_rx: std::sync::mpsc::Receiver<ember::tui::UiEvent>,
     pub(crate) effect_tx: tokio::sync::mpsc::UnboundedSender<ember::tui::Effect>,
     pub(crate) interrupt: Arc<std::sync::atomic::AtomicBool>,
@@ -90,11 +156,17 @@ fn run_ui_frame(
     ctx: &UiFrameCtx,
     input_rx: &std::sync::mpsc::Receiver<AppInput>,
     quit: &mut bool,
+    draw: &mut DrawState,
 ) {
     use ember::tui::Effect;
     let mut pending_view = None;
     if let Some(slot) = &ctx.slot {
-        if !ctx.app.lock().map(|g| g.approval_active()).unwrap_or(false) {
+        if !ctx
+            .app
+            .lock()
+            .map(|g| g.app.approval_active())
+            .unwrap_or(false)
+        {
             if let Some(req) = slot.take_pending() {
                 pending_view = Some(req.view);
             }
@@ -104,31 +176,24 @@ fn run_ui_frame(
     {
         let mut guard = lock_app(&ctx.app);
         while let Ok(ev) = ctx.ui_rx.try_recv() {
-            guard.update(AppInput::Ui(ev));
+            guard.edit().update(AppInput::Ui(ev));
         }
         if let Some(view) = pending_view {
-            guard.show_approval(view);
+            guard.edit().show_approval(view);
         }
         // Drain queued input without blocking long.
         while let Ok(input) = input_rx.try_recv() {
-            input_effects.extend(guard.update(input));
+            input_effects.extend(guard.edit().update(input));
         }
     }
     for eff in input_effects {
         forward_ui_effect(eff, ctx, quit);
     }
-    let _ = terminal.draw(|f| {
-        let area = f.area();
-        let guard = lock_app(&ctx.app);
-        *f.buffer_mut() = ember::tui::render::render(&guard, area);
-        if let Some(pos) = ember::tui::render::cursor_position(&guard, area) {
-            f.set_cursor_position(pos);
-        }
-    });
+    let _ = draw.draw(terminal, &ctx.app);
     // Wait briefly for the next input (bounds redraw latency).
     if let Ok(input) = input_rx.recv_timeout(std::time::Duration::from_millis(50)) {
         let mut guard = lock_app(&ctx.app);
-        for eff in guard.update(input) {
+        for eff in guard.edit().update(input) {
             if let Effect::ApprovalDecision(allow) = eff {
                 drop(guard);
                 if let Some(slot) = &ctx.slot {
@@ -181,8 +246,9 @@ pub(crate) fn spawn_ui_thread(ctx: UiFrameCtx) -> std::thread::JoinHandle<()> {
         });
         let _ = terminal.clear();
         let mut quit = false;
+        let mut draw = DrawState::default();
         while !quit && !ctx.shutdown.load(Ordering::SeqCst) {
-            run_ui_frame(&mut terminal, &ctx, &input_rx, &mut quit);
+            run_ui_frame(&mut terminal, &ctx, &input_rx, &mut quit, &mut draw);
         }
         if let Some(slot) = &ctx.slot {
             slot.close();
@@ -217,7 +283,7 @@ struct TuiLoopCtx<'a> {
     selection_handle: &'a Arc<Mutex<ember::provider::ModelSelection>>,
     config_handle: &'a AppConfig,
     ui_tx: &'a std::sync::mpsc::Sender<ember::tui::UiEvent>,
-    app: &'a Arc<Mutex<ember::tui::App>>,
+    app: &'a SharedApp,
 }
 
 async fn handle_incoming_effect(eff: ember::tui::Effect, ctx: &mut TuiLoopCtx<'_>) {
@@ -266,7 +332,7 @@ async fn run_tui_event_loop(
     interrupt: Arc<std::sync::atomic::AtomicBool>,
     ui_tx: std::sync::mpsc::Sender<ember::tui::UiEvent>,
     mut effect_rx: tokio::sync::mpsc::UnboundedReceiver<ember::tui::Effect>,
-    app: Arc<Mutex<ember::tui::App>>,
+    app: SharedApp,
 ) -> Option<Session> {
     use ember::tui::Effect;
     use std::collections::VecDeque;
@@ -344,7 +410,7 @@ async fn handle_idle_effect(
     selection_handle: &Arc<Mutex<ember::provider::ModelSelection>>,
     config_handle: &AppConfig,
     ui_tx: &std::sync::mpsc::Sender<ember::tui::UiEvent>,
-    app: &Arc<Mutex<ember::tui::App>>,
+    app: &SharedApp,
 ) {
     use ember::tui::Effect;
     let notice = |text: String| {
@@ -423,4 +489,166 @@ async fn handle_idle_effect(
         Effect::SendPrompt(_) | Effect::Quit | Effect::Interrupt | Effect::ApprovalDecision(_) => {}
     }
     let _ = app;
+}
+
+#[cfg(test)]
+mod redraw_tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ember::tui::{app::ApprovalView, FakeClock, UiEvent};
+    use ratatui::backend::TestBackend;
+    use std::time::Duration;
+
+    fn fixture() -> (Terminal<TestBackend>, SharedApp, Arc<FakeClock>) {
+        let clock = Arc::new(FakeClock::new());
+        let app = App::new(
+            ember::tui::AppConfig {
+                model_label: "test model".into(),
+                context_limit: None,
+                suppress_tps: true,
+            },
+            clock.clone(),
+            true,
+        );
+        (
+            Terminal::new(TestBackend::new(100, 30)).expect("test terminal"),
+            FrameApp::shared(app),
+            clock,
+        )
+    }
+
+    fn key(app: &SharedApp, key: KeyCode) {
+        lock_app(app)
+            .edit()
+            .update(AppInput::Key(KeyEvent::new(key, KeyModifiers::empty())));
+    }
+
+    fn paint(draw: &mut DrawState, terminal: &mut Terminal<TestBackend>, app: &SharedApp) -> bool {
+        draw.draw(terminal, app).expect("draw succeeds")
+    }
+
+    #[test]
+    fn unchanged_history_skips_render_until_stream_scroll_or_resize() {
+        let (mut terminal, app, _) = fixture();
+        let mut draw = DrawState::default();
+        lock_app(&app)
+            .edit()
+            .update(AppInput::Ui(UiEvent::TextDelta(
+                "A **bold** item with `code`.\n".repeat(1000),
+            )));
+        assert!(paint(&mut draw, &mut terminal, &app));
+        assert!(!paint(&mut draw, &mut terminal, &app));
+
+        lock_app(&app)
+            .edit()
+            .update(AppInput::Ui(UiEvent::TextDelta("last line".into())));
+        assert!(paint(&mut draw, &mut terminal, &app));
+        let tail = terminal.backend().buffer().clone();
+        key(&app, KeyCode::PageUp);
+        assert!(paint(&mut draw, &mut terminal, &app));
+        assert_ne!(&tail, terminal.backend().buffer());
+
+        terminal.backend_mut().resize(60, 18);
+        assert!(paint(&mut draw, &mut terminal, &app));
+        assert_eq!(
+            terminal.backend().buffer().area.as_size(),
+            Size::new(60, 18)
+        );
+        assert!(!paint(&mut draw, &mut terminal, &app));
+    }
+
+    #[test]
+    fn waiting_label_tracks_clock_and_stops_ticking_at_first_content() {
+        let (mut terminal, app, clock) = fixture();
+        let mut draw = DrawState::default();
+        lock_app(&app)
+            .edit()
+            .update(AppInput::Paste("hello".into()));
+        key(&app, KeyCode::Enter);
+        assert!(paint(&mut draw, &mut terminal, &app));
+        clock.advance(Duration::from_millis(1));
+        assert!(!paint(&mut draw, &mut terminal, &app));
+        clock.advance(Duration::from_millis(200));
+        assert!(paint(&mut draw, &mut terminal, &app));
+
+        lock_app(&app)
+            .edit()
+            .update(AppInput::Ui(UiEvent::TextDelta("first content".into())));
+        assert!(paint(&mut draw, &mut terminal, &app));
+        clock.advance(Duration::from_secs(20));
+        assert!(!paint(&mut draw, &mut terminal, &app));
+    }
+
+    #[test]
+    fn overlay_snapshots_tool_events_and_approval_are_painted() {
+        let (mut terminal, app, _) = fixture();
+        let mut draw = DrawState::default();
+        assert!(paint(&mut draw, &mut terminal, &app));
+        lock_app(&app)
+            .edit()
+            .update(AppInput::Paste("/tools".into()));
+        key(&app, KeyCode::Enter);
+        assert!(paint(&mut draw, &mut terminal, &app));
+        let overlay = terminal.backend().buffer().clone();
+        lock_app(&app)
+            .edit()
+            .set_tools_lines(vec!["list files".into()]);
+        // Opening the overlay again shows the replacement tools snapshot.
+        key(&app, KeyCode::Esc);
+        lock_app(&app)
+            .edit()
+            .update(AppInput::Paste("/tools".into()));
+        key(&app, KeyCode::Enter);
+        assert!(paint(&mut draw, &mut terminal, &app));
+        assert_ne!(&overlay, terminal.backend().buffer());
+        key(&app, KeyCode::Esc);
+        assert!(paint(&mut draw, &mut terminal, &app));
+        let old_model = terminal.backend().buffer().clone();
+        lock_app(&app).edit().set_model("new model".into(), None);
+        assert!(paint(&mut draw, &mut terminal, &app));
+        assert_ne!(&old_model, terminal.backend().buffer());
+
+        lock_app(&app)
+            .edit()
+            .update(AppInput::Ui(UiEvent::ToolCall {
+                name: "read".into(),
+                summary: "README.md".into(),
+            }));
+        lock_app(&app)
+            .edit()
+            .update(AppInput::Ui(UiEvent::ToolResult {
+                name: "read".into(),
+                summary: "README.md".into(),
+                ok: true,
+            }));
+        assert!(paint(&mut draw, &mut terminal, &app));
+        let compact_tool = terminal.backend().buffer().clone();
+        lock_app(&app).edit().update(AppInput::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(paint(&mut draw, &mut terminal, &app));
+        let tool = terminal.backend().buffer().clone();
+        assert_ne!(compact_tool, tool);
+        lock_app(&app).edit().show_approval(ApprovalView {
+            tool: "edit".into(),
+            summary: "README.md".into(),
+            thread_id: "parent".into(),
+            tool_call_id: "edit-1".into(),
+            bound_hash: "hash".into(),
+        });
+        assert!(paint(&mut draw, &mut terminal, &app));
+        assert_ne!(&tool, terminal.backend().buffer());
+        let effects = lock_app(&app).edit().update(AppInput::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::empty(),
+        )));
+        assert!(matches!(
+            effects.as_slice(),
+            [ember::tui::Effect::ApprovalDecision(false)]
+        ));
+        assert!(paint(&mut draw, &mut terminal, &app));
+        assert_eq!(&tool, terminal.backend().buffer());
+        assert!(!paint(&mut draw, &mut terminal, &app));
+    }
 }
