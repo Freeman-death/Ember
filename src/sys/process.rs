@@ -214,7 +214,8 @@ pub fn terminate_process_group(pid_shared: &std::sync::Arc<std::sync::Mutex<Opti
 /// Run `cmd` in its own process group with a wall-clock deadline,
 /// capturing stdout/stderr. Returns `Ok(None)` when the deadline fired:
 /// the group is then terminated (TERM, poll, KILL) and the child
-/// reaped; `Ok(Some(output))` otherwise. Stdin is `/dev/null` so a
+/// reaped by its worker (possibly in the background after a further
+/// two seconds). Returns `Ok(Some(output))` otherwise. Stdin is `/dev/null` so a
 /// command waiting on input cannot hang the capture (T00b A4).
 pub fn output_with_timeout(
     mut cmd: Command,
@@ -257,8 +258,7 @@ pub fn output_with_timeout(
             // Reap with a bounded wait; if the kill could not be
             // delivered, drop the worker rather than block past the
             // deadline (same contract as the shell tool).
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
-            let _ = handle.join();
+            reap_after_timeout(&rx, handle, std::time::Duration::from_secs(2));
             Ok(None)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -267,6 +267,20 @@ pub fn output_with_timeout(
                 "command worker exited without reporting a result",
             ))
         }
+    }
+}
+
+fn reap_after_timeout<T>(
+    rx: &std::sync::mpsc::Receiver<T>,
+    handle: std::thread::JoinHandle<()>,
+    budget: std::time::Duration,
+) {
+    // The worker owns the child and both pipes. Dropping its handle lets
+    // it finish reaping even when a descendant holds a pipe past cleanup.
+    // A late result is never returned to the evidence writer.
+    let _ = rx.recv_timeout(budget);
+    if handle.is_finished() {
+        let _ = handle.join();
     }
 }
 
@@ -339,15 +353,40 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn stalled_capture_cannot_extend_cleanup_budget() {
+        use std::sync::mpsc::channel;
+        let (release, latch) = channel();
+        let (output, rx) = channel();
+        let (done, completed) = channel();
+        let worker = std::thread::spawn(move || {
+            latch.recv().unwrap();
+            let _ = output.send(());
+            done.send(()).unwrap();
+        });
+        let (returned, observed) = channel();
+        let caller = std::thread::spawn(move || {
+            reap_after_timeout(&rx, worker, Duration::from_millis(10));
+            returned.send(()).unwrap();
+        });
+        let result = observed.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(1)).unwrap();
+        caller.join().unwrap();
+        result.expect("cleanup must return while output is held open");
+    }
+
+    // On macOS the reaped PID may disappear before its process group.
+    // Synchronize on both kernel observations within the original deadline.
     fn wait_dead(pid: i32) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if !probe_pid(pid) {
+            if !probe_pid(pid) && !process_group_alive(pid) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        !probe_pid(pid)
+        !probe_pid(pid) && !process_group_alive(pid)
     }
 
     #[test]
