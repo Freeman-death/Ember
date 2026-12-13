@@ -691,6 +691,88 @@ fn new_test_webhook_event(tenant: &str, dedup_key: &str, now: i64) -> NewEvent {
     )
 }
 
+fn enqueue_webhook_inserted(db: &Db, event: &NewEvent) -> i64 {
+    let id = match db.enqueue_webhook_event(event).expect("enqueue webhook") {
+        WebhookEnqueueResult::Inserted(id) => Some(id),
+        WebhookEnqueueResult::Duplicate | WebhookEnqueueResult::Conflict => None,
+    };
+    id.expect("expected a new webhook event")
+}
+
+#[test]
+fn event_enqueue_uses_configured_max_attempts() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "store::tests::event_max_attempts_child",
+            "--ignored",
+        ])
+        .env("EMBER_EVENT_MAX_ATTEMPTS", "3")
+        .output()
+        .expect("run event enqueue test in a subprocess");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+#[ignore = "run by event_enqueue_uses_configured_max_attempts with an isolated environment"]
+fn event_max_attempts_child() {
+    let (_dir, db) = open_test_db();
+
+    let mut event = new_test_event("configured-event", 100);
+    let id = enqueue_inserted(&db, &event);
+    let mut webhook = new_test_webhook_event("staging", "configured-webhook", 100);
+    let webhook_id = enqueue_webhook_inserted(&db, &webhook);
+    for id in [id, webhook_id] {
+        assert_eq!(
+            db.get_event(id)
+                .expect("get event")
+                .expect("row")
+                .max_attempts,
+            3
+        );
+    }
+
+    event.max_attempts = Some(2);
+    webhook.max_attempts = Some(2);
+    assert_eq!(
+        db.enqueue_event(&event).expect("replay"),
+        EnqueueResult::Duplicate
+    );
+    assert_eq!(
+        db.enqueue_webhook_event(&webhook).expect("replay webhook"),
+        WebhookEnqueueResult::Duplicate
+    );
+    for id in [id, webhook_id] {
+        assert_eq!(
+            db.get_event(id)
+                .expect("get event")
+                .expect("row")
+                .max_attempts,
+            3
+        );
+    }
+
+    event.dedup_key = "explicit-event".into();
+    webhook.dedup_key = "explicit-webhook".into();
+    let explicit_id = enqueue_inserted(&db, &event);
+    let explicit_webhook_id = enqueue_webhook_inserted(&db, &webhook);
+    for id in [explicit_id, explicit_webhook_id] {
+        assert_eq!(
+            db.get_event(id)
+                .expect("get event")
+                .expect("row")
+                .max_attempts,
+            2
+        );
+    }
+    assert_eq!(event_count(&db), 4);
+}
+
 #[test]
 fn event_webhook_enqueue_distinguishes_duplicate_and_cross_tenant_conflict() {
     let (_dir, db) = open_test_db();
