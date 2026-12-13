@@ -23,6 +23,7 @@
 //! * `0005` (T02 step 1) adds versioned workflow definitions, nodes and edges.
 //! * `0006` rebuilds edges with integer traversal limits for both PR #39 histories.
 //! * `0007` stores root and worker system prompt text in the default agent profile.
+//! * `0008` adds the published legacy workflow definitions.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -93,6 +94,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "agent_profiles",
         sql: include_str!("migrations/0007_agent_profiles.sql"),
+    },
+    Migration {
+        version: 8,
+        name: "legacy_workflow_seeds",
+        sql: include_str!("migrations/0008_legacy_workflow_seeds.sql"),
     },
 ];
 
@@ -378,7 +384,7 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 7);
+        assert_eq!(applied, 8);
         // Data + rerun: rows survive a second run (idempotence).
         conn.execute(
             "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -706,13 +712,13 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 7);
+        assert_eq!(applied, 8);
         // Re-running open is idempotent.
         run(&mut conn).expect("rerun migrations");
         let applied2: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count after rerun");
-        assert_eq!(applied2, 7);
+        assert_eq!(applied2, 8);
     }
 
     #[test]
@@ -738,7 +744,7 @@ mod tests {
         let defs: i64 = conn
             .query_row("SELECT count(*) FROM workflow_defs", [], |r| r.get(0))
             .expect("new definitions table");
-        assert_eq!(defs, 0);
+        assert_eq!(defs, 2);
     }
 
     #[test]
@@ -768,3 +774,6 @@ mod tests {
 
 #[cfg(test)]
 mod workflow_upgrade_tests;
+
+#[cfg(test)]
+mod legacy_workflow_seed_tests;

@@ -20,6 +20,7 @@ const CANONICAL_JSON: &str = concat!(
 fn canonical_yaml_json_roundtrip_is_byte_stable() {
     let workspace = tempfile::tempdir().unwrap();
     let db1 = Db::open(&workspace.path().join("one.sqlite")).unwrap();
+    let baseline_count = db1.list_workflow_def_versions().unwrap().len();
     let doc = decode_document(CANONICAL_JSON.as_bytes(), WorkflowFormat::Json).unwrap();
     let draft = db1.import_workflow_definition(&doc).unwrap();
     assert_eq!(draft.version, 2);
@@ -28,7 +29,10 @@ fn canonical_yaml_json_roundtrip_is_byte_stable() {
         .get_workflow_def_version("precise", 1)
         .unwrap()
         .is_none());
-    assert_eq!(db1.list_workflow_def_versions().unwrap().len(), 1);
+    assert_eq!(
+        db1.list_workflow_def_versions().unwrap().len(),
+        baseline_count + 1
+    );
     let snapshot = db1.load_workflow_definition("precise", 2).unwrap();
     let yaml = encode_document(&snapshot, WorkflowFormat::Yaml).unwrap();
     assert!(yaml.ends_with(b"\n") && !yaml.ends_with(b"\n\n"));
@@ -53,6 +57,7 @@ fn canonical_yaml_json_roundtrip_is_byte_stable() {
 fn imports_are_idempotent_but_cannot_overwrite_published_or_conflicting_data() {
     let workspace = tempfile::tempdir().unwrap();
     let db = Db::open(&workspace.path().join("one.sqlite")).unwrap();
+    let baseline_count = db.list_workflow_def_versions().unwrap().len();
     let mut doc = decode_document(CANONICAL_JSON.as_bytes(), WorkflowFormat::Json).unwrap();
     let initial = db.import_workflow_definition(&doc).unwrap();
     assert_eq!(db.import_workflow_definition(&doc).unwrap(), initial);
@@ -71,7 +76,10 @@ fn imports_are_idempotent_but_cannot_overwrite_published_or_conflicting_data() {
         db.import_workflow_definition(&doc),
         Err(WorkflowLifecycleError::ImportConflict { .. })
     ));
-    assert_eq!(db.list_workflow_def_versions().unwrap().len(), 1);
+    assert_eq!(
+        db.list_workflow_def_versions().unwrap().len(),
+        baseline_count + 1
+    );
     let snapshot = db.load_workflow_definition("precise", 2).unwrap();
     assert_eq!(snapshot.version, published);
     assert_eq!(
@@ -124,11 +132,12 @@ fn unsafe_or_ambiguous_documents_are_rejected() {
 fn graph_import_failure_rolls_back_the_new_definition() {
     let workspace = tempfile::tempdir().unwrap();
     let db = Db::open(&workspace.path().join("one.sqlite")).unwrap();
+    let baseline = db.list_workflow_def_versions().unwrap();
     let mut doc = decode_document(CANONICAL_JSON.as_bytes(), WorkflowFormat::Json).unwrap();
     doc.draft.graph.edges[0].to_node = "missing".into();
     assert!(db.import_workflow_definition(&doc).is_err());
     assert!(db.get_workflow_def("precise").unwrap().is_none());
-    assert!(db.list_workflow_def_versions().unwrap().is_empty());
+    assert_eq!(db.list_workflow_def_versions().unwrap(), baseline);
 }
 
 #[test]

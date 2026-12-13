@@ -203,6 +203,15 @@ Archived versions cannot be edited or published. Each operation uses
 one SQLite write transaction, so failed writes leave the prior state
 intact and concurrent editors get distinct new version numbers.
 
+### Legacy seeds (migration 0008)
+
+Migration 0008 adds `legacy-app` and `legacy-service` as published
+version 1 definitions with canonical checksums. Their approval routes
+follow the exact stage keys and order from `stage_template()`. Each
+rejection routes to a failed end. Existing definitions with either ID
+are preserved, regardless of their versions. See
+[Workflow definitions](../WORKFLOWS.md#legacy-definitions).
+
 ### CLI
 
 `ember workflow defs list|show|import|export|validate|publish|archive`.
@@ -217,7 +226,7 @@ intact and concurrent editors get distinct new version numbers.
    richer seed: start → architect → gate(plan confirm) → foreach(tasks) →
    engineer → qa → join → review → gate(release) → end).
 6. CLI + docs (`docs/WORKFLOWS.md` with the YAML format).
-7. Mark `stage_template()` deprecated; T04 removes it.
+7. Keep `stage_template()` operational until T04 removes it.
 
 ## Acceptance tests
 
