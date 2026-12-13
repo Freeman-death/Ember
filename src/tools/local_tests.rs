@@ -807,3 +807,48 @@ fn shell_self_kill_reports_signal_exit_code() {
     let out = t.do_shell(&serde_json::json!({"command": "kill -9 $$"}));
     assert!(out.starts_with("exit_code=signal\n--- stdout ---"), "{out}");
 }
+
+#[test]
+fn large_read_counts_full_input_and_search_skips_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tools(dir.path());
+    let file = dir.path().join("large.txt");
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(file).unwrap();
+    file.write_all(b"needle").unwrap();
+    let utf8_chunk = "é".repeat(4096);
+    for _ in 0..2048 {
+        file.write_all(utf8_chunk.as_bytes()).unwrap();
+    }
+    file.write_all(b"\r\nlast\n").unwrap();
+    drop(file);
+    let read = tools.do_read(&serde_json::json!({"path": "large.txt", "max_lines": 1}));
+    assert!(read.starts_with("1|needleé"));
+    assert!(
+        read.ends_with("…[truncated 8328632 chars]"),
+        "{:?}",
+        read.chars().rev().take(40).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        tools.do_search(&serde_json::json!({"query": "needle", "path": "large.txt"})),
+        "No matches for 'needle'"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn noisy_shell_drains_both_pipes_and_counts_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(dir.path().to_path_buf());
+    let output = run_shell_command(
+        "head -c 1048576 /dev/zero & head -c 1048576 /dev/zero >&2 & wait",
+        workspace.root_dir().unwrap(),
+        dir.path().to_path_buf(),
+        10,
+    );
+    let expected = format!("{}…[truncated 1018576 chars]", "\0".repeat(30_000));
+    assert_eq!(
+        output,
+        format!("exit_code=0\n--- stdout ---\n{expected}\n--- stderr ---\n{expected}")
+    );
+}

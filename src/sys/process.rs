@@ -6,7 +6,8 @@
 //! each public function is exercised by a test below that would
 //! fail if the invariant broke (e.g. signalling the wrong group).
 
-use std::process::Command;
+use std::io;
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
 
 /// Signal sent to a process group by [`kill_group`].
 #[cfg(unix)]
@@ -211,41 +212,27 @@ pub fn terminate_process_group(pid_shared: &std::sync::Arc<std::sync::Mutex<Opti
     }
 }
 
-/// Run `cmd` in its own process group with a wall-clock deadline,
-/// capturing stdout/stderr. Returns `Ok(None)` when the deadline fired:
-/// the group is then terminated (TERM, poll, KILL) and the child
-/// reaped by its worker (possibly in the background after a further
-/// two seconds). Returns `Ok(Some(output))` otherwise. Stdin is `/dev/null` so a
-/// command waiting on input cannot hang the capture (T00b A4).
-pub fn output_with_timeout(
-    mut cmd: Command,
+/// Run an already configured spawn and its capture worker with a wall-clock
+/// deadline. The spawn closure must create a process group on Unix.
+pub(crate) fn capture_with_timeout<T: Send + 'static>(
+    spawn: impl FnOnce() -> io::Result<Child> + Send + 'static,
+    capture: impl FnOnce(Child) -> io::Result<T> + Send + 'static,
     timeout: std::time::Duration,
-) -> std::io::Result<Option<std::process::Output>> {
-    use std::process::Stdio;
+) -> io::Result<Option<T>> {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    detach(&mut cmd);
     let (tx, rx) = mpsc::channel();
     let pid_shared = Arc::new(Mutex::new(None::<i32>));
     let pid_for_thread = Arc::clone(&pid_shared);
     let handle = std::thread::spawn(move || {
-        let child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                let _ = tx.send(Err(e));
-                return;
+        let result = spawn().and_then(|child| {
+            match pid_for_thread.lock() {
+                Ok(mut slot) => *slot = Some(child.id() as i32),
+                Err(poisoned) => *poisoned.into_inner() = Some(child.id() as i32),
             }
-        };
-        match pid_for_thread.lock() {
-            Ok(mut slot) => *slot = Some(child.id() as i32),
-            Err(poisoned) => *poisoned.into_inner() = Some(child.id() as i32),
-        }
-        let out = child.wait_with_output();
-        let _ = tx.send(out);
+            capture(child)
+        });
+        let _ = tx.send(result);
     });
     match rx.recv_timeout(timeout) {
         Ok(result) => {
@@ -255,19 +242,41 @@ pub fn output_with_timeout(
         Err(mpsc::RecvTimeoutError::Timeout) => {
             #[cfg(unix)]
             terminate_process_group(&pid_shared);
-            // Reap with a bounded wait; if the kill could not be
-            // delivered, drop the worker rather than block past the
-            // deadline (same contract as the shell tool).
             reap_after_timeout(&rx, handle, std::time::Duration::from_secs(2));
             Ok(None)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = handle.join();
-            Err(std::io::Error::other(
+            Err(io::Error::other(
                 "command worker exited without reporting a result",
             ))
         }
     }
+}
+
+/// Drain both piped streams concurrently, then always reap the child,
+/// even if a sink encountered an error.
+pub(crate) fn drain_output<T: Send, U>(
+    mut child: Child,
+    stdout: impl FnOnce(ChildStdout) -> io::Result<T> + Send,
+    stderr: impl FnOnce(ChildStderr) -> io::Result<U>,
+) -> io::Result<(ExitStatus, T, U)> {
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+    let (out, err) = std::thread::scope(|scope| {
+        let stdout = scope.spawn(move || stdout(out.ok_or_else(missing_pipe)?));
+        let stderr = err.ok_or_else(missing_pipe).and_then(stderr);
+        let stdout = stdout
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stdout capture worker exited")));
+        (stdout, stderr)
+    });
+    let status = child.wait()?;
+    Ok((status, out?, err?))
+}
+
+fn missing_pipe() -> io::Error {
+    io::Error::other("command output pipe missing")
 }
 
 fn reap_after_timeout<T>(
@@ -277,7 +286,7 @@ fn reap_after_timeout<T>(
 ) {
     // The worker owns the child and both pipes. Dropping its handle lets
     // it finish reaping even when a descendant holds a pipe past cleanup.
-    // A late result is never returned to the evidence writer.
+    // Late output cannot reach the caller.
     let _ = rx.recv_timeout(budget);
     if handle.is_finished() {
         let _ = handle.join();

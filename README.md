@@ -313,6 +313,25 @@ Recorded as implemented and exercised during the P0 build (re-run
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.
 
+### Tool output and workflow logs
+
+`read` validates UTF-8 and counts omitted lines while streaming. It retains
+up to 60,000 characters of formatted output before its truncation notice.
+`search` takes at most 1,000,001 bytes from each file and skips files that
+exceed the 1,000,000-byte limit. `shell` consumes both streams concurrently
+and retains up to 30,000 characters per stream with exact truncation counts.
+
+Workflow test logs keep complete stdout and stderr on disk, in that order,
+with the existing separator. Ember appends stderr to the staged stdout file,
+then syncs the finished file and its directory ancestry before recording the
+revision-bound evidence. Allow enough disk space for the full output and the
+temporary stderr spool. On timeout, Ember drops the spool paths and publishes
+a diagnostic in a fresh file.
+
+The Rust helper `sys::process::output_with_timeout` was removed. Ember's
+internal runners now stream output to a sink and keep the existing timeout
+and process-group cleanup behavior.
+
 ### Child-process environment (allowlist)
 
 **Behaviour change (T00):** shell commands, background-job workers,
