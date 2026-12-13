@@ -37,7 +37,7 @@ use lines::render_lines_overlay;
 use memory::render_memory;
 use model::render_model;
 use palette::Palette;
-use prompt::bottom_line;
+use prompt::{bottom_line, PromptLayout};
 use sessions::render_sessions;
 use transcript::transcript_display_lines;
 use usage::render_usage;
@@ -170,8 +170,9 @@ fn render_prompt_block(
     area: Rect,
     pal: Palette,
     block_top: u16,
-    input_rows: u16,
+    layout: &PromptLayout,
 ) {
+    let input_rows = layout.height() as u16;
     // Prompt block: hairline, input lines, hairline, bottom line.
     let hair = "─".repeat(area.width as usize);
     put_line(
@@ -181,33 +182,14 @@ fn render_prompt_block(
         area.width,
         &Line::from(Span::styled(hair.clone(), pal.hairline())),
     );
-    let inner = (area.width as usize).saturating_sub(2).max(1);
-    let wrapped = wrap_plain(&app.input, inner);
-    let shown_rows = (input_rows as usize).min(wrapped.len());
-    // Internal scroll: keep the cursor line visible.
-    let before = &app.input[..app.cursor.min(app.input.len())];
-    let cursor_row =
-        wrap_plain(before, inner).len().saturating_sub(1) + before.matches('\n').count();
-    let start_row = if wrapped.len() > shown_rows {
-        (cursor_row + 1)
-            .saturating_sub(shown_rows)
-            .min(wrapped.len() - shown_rows)
-    } else {
-        0
-    };
-    for r in 0..input_rows as usize {
-        let (prefix, text) = match wrapped.get(start_row + r) {
-            Some(t) => {
-                if start_row + r == 0 {
-                    ("› ", t.as_str())
-                } else {
-                    ("  ", t.as_str())
-                }
-            }
-            None => ("› ", ""),
-        };
-        // First visible row carries the glyph when the window starts
-        // at the true first line; scrolled windows keep alignment.
+    for (r, text) in layout
+        .rows
+        .iter()
+        .skip(layout.first)
+        .take(layout.height())
+        .enumerate()
+    {
+        let prefix = if layout.first + r == 0 { "› " } else { "  " };
         let line = Line::from(vec![
             Span::styled(prefix.to_string(), pal.white()),
             Span::styled(text.to_string(), pal.white()),
@@ -242,7 +224,8 @@ pub fn render(app: &App, area: Rect) -> Buffer {
     if render_active_overlay(&mut buf, app, area, pal) {
         return buf;
     }
-    let input_rows = input_line_count(app, area.width) as u16;
+    let layout = PromptLayout::new(app, area.width);
+    let input_rows = layout.height() as u16;
     // Prompt block is always the last input_rows+3 rows; hairlines
     // never move (more input ⇒ transcript shrinks, block grows up).
     let block_h = input_rows + 3;
@@ -262,6 +245,6 @@ pub fn render(app: &App, area: Rect) -> Buffer {
     if app.approval.is_some() {
         render_approval(&mut buf, area, pal, app, transcript_h);
     }
-    render_prompt_block(&mut buf, app, area, pal, block_top, input_rows);
+    render_prompt_block(&mut buf, app, area, pal, block_top, &layout);
     buf
 }

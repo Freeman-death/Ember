@@ -60,7 +60,9 @@ cargo build
 ```
 
 In terminals that support bracketed paste, pasting inserts text at the TUI
-cursor. Press Enter to send the draft once. Multiline drafts are sent as
+cursor. The prompt scrolls to keep the cursor visible across line breaks and
+wrapped words. Sent messages retain their muted color across rows.
+Press Enter to send the draft once. Multiline drafts are sent as
 chat text even when they start with `/`. Ember preserves indentation and
 line breaks, normalizes CRLF and CR to LF, and strips other control
 characters except tabs. Paste is ignored during turns, overlays and approvals.

@@ -18,7 +18,7 @@ pub(super) fn transcript_display_lines(
             TranscriptLine::User(text) => {
                 let lines = text.split('\n').enumerate().map(|(i, line)| {
                     let prefix = if i == 0 { "› " } else { "  " };
-                    Line::styled(format!("{prefix}{line}"), pal.muted())
+                    Line::from(Span::styled(format!("{prefix}{line}"), pal.muted()))
                 });
                 out.extend(wrap_styled(lines.collect(), width));
                 prev_was_user = true;
