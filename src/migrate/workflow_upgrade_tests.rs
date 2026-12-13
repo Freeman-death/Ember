@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::{Db, WorkflowEdgeRecord};
 use rusqlite::types::Value;
 
 const ORIGINAL: &str = include_str!("../migrations/history/c4995be.sql");
@@ -6,8 +7,13 @@ const STRICT: &str = include_str!("../migrations/0005_workflow_definitions.sql")
 
 fn branch_database(sql: &'static str) -> Connection {
     let mut conn = Connection::open_in_memory().unwrap();
+    populate_branch_database(&mut conn, sql);
+    conn
+}
+
+fn populate_branch_database(conn: &mut Connection, sql: &'static str) {
     conn.pragma_update(None, "foreign_keys", true).unwrap();
-    run_with_migrations(&mut conn, &MIGRATIONS[..4]).unwrap();
+    run_with_migrations(conn, &MIGRATIONS[..4]).unwrap();
     conn.execute_batch(sql).unwrap();
     conn.execute(
         "INSERT INTO schema_migrations VALUES (5, 42, ?1)",
@@ -26,7 +32,6 @@ fn branch_database(sql: &'static str) -> Connection {
     ",
     )
     .unwrap();
-    conn
 }
 
 fn rows(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
@@ -73,6 +78,86 @@ fn both_branch_graphs_upgrade_without_rewriting_history() {
         run(&mut conn).unwrap();
         assert_eq!(conn.total_changes(), changes);
         assert_eq!(rows(&conn, EDGES), edges);
+    }
+}
+
+#[test]
+fn both_preview_databases_reopen_through_store() {
+    let expected = [
+        (
+            "published",
+            ["x", "y"],
+            WorkflowEdgeRecord {
+                def_id: "a".into(),
+                version: 1,
+                edge_id: "go".into(),
+                from_node: "x".into(),
+                from_port: "fail".into(),
+                to_node: "x".into(),
+                max_traversals: Some(3),
+                on_exhausted: Some("y".into()),
+            },
+        ),
+        (
+            "draft",
+            ["x", "z"],
+            WorkflowEdgeRecord {
+                def_id: "a".into(),
+                version: 2,
+                edge_id: "go".into(),
+                from_node: "x".into(),
+                from_port: "ok".into(),
+                to_node: "z".into(),
+                max_traversals: None,
+                on_exhausted: None,
+            },
+        ),
+    ];
+    for sql in [ORIGINAL, STRICT] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("preview.sqlite");
+        let mut conn = Connection::open(&path).unwrap();
+        populate_branch_database(&mut conn, sql);
+        let mut history = rows(&conn, HISTORY);
+        drop(conn);
+        for reopen in [false, true] {
+            let db = Db::open(&path).unwrap();
+            let definition = db.get_workflow_def("a").unwrap().unwrap();
+            assert_eq!(definition.def_id, "a");
+            assert_eq!(definition.name, "A");
+            for (status, node_keys, edge) in &expected {
+                let version = db
+                    .get_workflow_def_version("a", edge.version)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(version.status, *status);
+                let nodes = db.list_workflow_nodes("a", edge.version).unwrap();
+                assert!(nodes
+                    .iter()
+                    .all(|node| node.def_id == "a" && node.version == edge.version));
+                assert!(nodes
+                    .iter()
+                    .map(|node| node.node_key.as_str())
+                    .eq(*node_keys));
+                assert_eq!(
+                    db.list_workflow_edges("a", edge.version)
+                        .unwrap()
+                        .as_slice(),
+                    std::slice::from_ref(edge)
+                );
+            }
+            let conn = db.lock().unwrap();
+            let current = rows(&conn, HISTORY);
+            assert_eq!(current.len(), MIGRATIONS.len());
+            assert_eq!(current[5][0], Value::Integer(6));
+            if reopen {
+                assert_eq!(current, history);
+            } else {
+                assert_eq!(current[..5], history);
+                history = current;
+            }
+            assert!(rows(&conn, "PRAGMA foreign_key_check").is_empty());
+        }
     }
 }
 
