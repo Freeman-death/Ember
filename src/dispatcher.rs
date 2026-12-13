@@ -597,49 +597,56 @@ mod tests {
         );
     }
 
-    /// `partition_claimed` applies one snapshot uniformly: the same
-    /// snapshot always yields the same partition (no per-event live
-    /// reads), and a run's events are all-or-nothing.
+    /// The production claim path applies the pause snapshot captured before
+    /// a concurrent resume, and releases skipped rows without leasing them.
     #[test]
-    fn partition_claimed_applies_one_snapshot_uniformly() {
-        fn partition_claimed(
-            claimed: Vec<EventRecord>,
-            paused: &HashSet<String>,
-        ) -> (Vec<EventRecord>, Vec<EventRecord>) {
-            claimed
-                .into_iter()
-                .partition(|ev| !run_paused(ev.run_id.as_deref(), paused))
-        }
+    fn claim_eligible_uses_captured_pause_snapshot() {
         let (_dir, db) = test_db();
         let id1 = enqueue(&db, Some("run-a"), "node.completed", "p1", 100);
         let id2 = enqueue(&db, Some("run-a"), "node.completed", "p2", 100);
         let id3 = enqueue(&db, Some("run-b"), "node.completed", "p3", 100);
-        let claimed: Vec<EventRecord> = [id1, id2, id3]
-            .iter()
-            .map(|id| db.get_event(*id).expect("get").expect("row"))
+        db.set_run_paused("run-a", true).expect("pause run-a");
+        let paused_snapshot: HashSet<String> = db
+            .paused_runs()
+            .expect("capture pause snapshot")
+            .into_iter()
             .collect();
 
-        let mut paused = HashSet::new();
-        paused.insert("run-a".to_string());
-        let (to_dispatch, released) = partition_claimed(claimed.clone(), &paused);
+        // A resume after the snapshot applies to the next claim batch only.
+        db.set_run_paused("run-a", false).expect("resume run-a");
+        let (claimed, skipped) = db
+            .claim_eligible(2, 100, 30, |run| run_paused(run, &paused_snapshot))
+            .expect("claim eligible events");
+
+        assert_eq!(skipped, 2, "both snapshotted paused rows are skipped");
         assert_eq!(
-            released.iter().map(|e| e.id).collect::<Vec<_>>(),
-            [id1, id2]
+            claimed.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [id3]
         );
-        assert_eq!(to_dispatch.iter().map(|e| e.id).collect::<Vec<_>>(), [id3]);
+        for id in [id1, id2] {
+            let row = db.get_event(id).expect("get skipped row").expect("row");
+            assert_eq!(row.status, EVENT_STATUS_PENDING);
+            assert_eq!(row.attempts, 0);
+            assert_eq!(row.lease_until, None);
+        }
+        let claimed_row = db.get_event(id3).expect("get claimed row").expect("row");
+        assert_eq!(claimed_row.status, "claimed");
+        assert_eq!(claimed_row.lease_until, Some(130));
 
-        // Re-partitioning with the same snapshot is identical: a resume
-        // that lands after the snapshot cannot change the verdict.
-        let (to_dispatch2, released2) = partition_claimed(claimed.clone(), &paused);
-        assert_eq!(released2.len(), 2);
-        assert_eq!(to_dispatch2.len(), 1);
-
-        // Nothing paused: the whole batch dispatches in `id` order.
-        let (to_dispatch, released) = partition_claimed(claimed, &HashSet::new());
-        assert!(released.is_empty());
+        // The next snapshot sees the resume, so the remaining rows are
+        // claimed together in id order and respect the batch limit.
+        let resumed_snapshot: HashSet<String> = db
+            .paused_runs()
+            .expect("capture resumed snapshot")
+            .into_iter()
+            .collect();
+        let (resumed, skipped) = db
+            .claim_eligible(2, 101, 30, |run| run_paused(run, &resumed_snapshot))
+            .expect("claim resumed events");
+        assert_eq!(skipped, 0);
         assert_eq!(
-            to_dispatch.iter().map(|e| e.id).collect::<Vec<_>>(),
-            [id1, id2, id3]
+            resumed.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [id1, id2]
         );
     }
 
