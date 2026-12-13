@@ -169,27 +169,31 @@ mod tests {
     }
 
     #[test]
-    fn truncated_arguments_at_eof_reject_entire_batch_without_disclosure() {
+    fn truncated_arguments_at_eof_reject_entire_batch_without_disclosure(
+    ) -> Result<(), &'static str> {
         for bad in [r#"{"path":"secret"#, "secret", " "] {
             let chunks = finish(&[(0, "{}"), (1, bad)]);
             let [Err(error)] = chunks.as_slice() else {
-                panic!("expected only a provider error")
+                return Err("expected only a provider error");
             };
             assert!(!error.to_string().contains("secret"));
         }
+        Ok(())
     }
 
     #[test]
-    fn split_and_empty_arguments_preserve_call_order() {
+    fn split_and_empty_arguments_preserve_call_order() -> Result<(), &'static str> {
         let chunks = finish(&[(2, "{}"), (0, r#"{"path":"#), (1, ""), (0, r#""abc"}"#)]);
         let [Ok(StreamChunk::ToolCall(a)), Ok(StreamChunk::ToolCall(b)), Ok(StreamChunk::ToolCall(c)), Ok(StreamChunk::Final(_))] =
             chunks.as_slice()
         else {
-            panic!("expected three calls and final")
+            return Err("expected three calls and final");
         };
         assert_eq!(a.id, "id0");
         assert_eq!(a.function.arguments, json!({"path":"abc"}));
         assert_eq!(b.function.arguments, json!({}));
         assert_eq!(c.function.arguments, json!({}));
+
+        Ok(())
     }
 }
