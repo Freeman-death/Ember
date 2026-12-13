@@ -81,6 +81,94 @@ async fn measure_history_bytes(session: &Session, tid: &ThreadId<String>) -> (us
 }
 
 impl Session {
+    fn prompt_sections_from_snapshot(
+        sources: &crate::store::SnapshotDbSources,
+    ) -> super::prompt::PromptSectionBytes {
+        let mut sections = super::prompt::PromptSectionBytes::default();
+        let mut prompt_bytes = if sources.worker_thread {
+            format!(
+                "{}\n\n{}",
+                super::prompt::SYSTEM_PROMPT,
+                super::prompt::WORKER_PREAMBLE
+            )
+            .len()
+        } else {
+            super::prompt::SYSTEM_PROMPT.len()
+        };
+        sections.system = prompt_bytes;
+        if !sources.worker_thread && !sources.skills.is_empty() {
+            let start = prompt_bytes;
+            prompt_bytes += "\n\nAvailable skills (activate explicitly with load_skill; bodies are not included until activated):".len();
+            for skill in &sources.skills {
+                prompt_bytes += format!("\n- {}: {}", skill.name, skill.description).len();
+            }
+            sections.catalogue = prompt_bytes - start;
+        }
+        let start = prompt_bytes;
+        for record in &sources.activations {
+            if let Some((name, body)) = crate::skills::verified_skill_body(
+                std::path::Path::new(&record.path),
+                &record.body_hash,
+            ) {
+                sections.activated_names.push(name.clone());
+                prompt_bytes += format!(
+                    "\n\n<activated_skill name=\"{name}\">\n{}\n</activated_skill>",
+                    body.trim()
+                )
+                .len();
+            }
+        }
+        sections.activated_skills = prompt_bytes - start;
+        if !sources.memory.is_empty() {
+            let start = prompt_bytes;
+            sections.memory_rows = sources.memory.len();
+            prompt_bytes += "\n\n[scoped memory]".len();
+            for row in &sources.memory {
+                prompt_bytes += format!("\n- {}: {}", row.key, row.value).len();
+            }
+            sections.memory = prompt_bytes - start;
+        }
+        sections
+    }
+
+    pub(crate) fn context_breakdown_from_sources(
+        &self,
+        sources: &crate::store::SnapshotDbSources,
+    ) -> crate::tui::app::ContextSnapshot {
+        use crate::tui::app::{ContextSegment, ContextSnapshot};
+        let sections = Self::prompt_sections_from_snapshot(sources);
+        let tool_bytes = measure_tool_schema_bytes(self, sources.worker_thread);
+        ContextSnapshot {
+            segments: vec![
+                ContextSegment {
+                    label: "System prompt".into(),
+                    bytes: sections.system,
+                },
+                ContextSegment {
+                    label: format!("Scoped memory ({} rows)", sections.memory_rows),
+                    bytes: sections.memory,
+                },
+                ContextSegment {
+                    label: "Activated skills".into(),
+                    bytes: sections.activated_skills,
+                },
+                ContextSegment {
+                    label: "Skill catalogue".into(),
+                    bytes: sections.catalogue,
+                },
+                ContextSegment {
+                    label: "Tool definitions".into(),
+                    bytes: tool_bytes,
+                },
+                ContextSegment {
+                    label: format!("Conversation history ({} msgs)", sources.history_messages),
+                    bytes: sources.history_bytes,
+                },
+            ],
+            compacted_away_bytes: sources.compacted_away_bytes,
+        }
+    }
+
     /// Measured `/context` breakdown (P4 §3) from the actual
     /// resolve-time sections: prompt sections via [`assemble_prompt`]
     /// (the same strings `resolve` injects), tool definitions from the

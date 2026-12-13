@@ -42,6 +42,7 @@ pub use events::{
     EVENT_STATUS_PENDING, WEBHOOK_CALLBACK_KIND, WEBHOOK_TELEGRAM_KIND,
 };
 pub use messages::{SqliteConversationStore, SqliteStateStore};
+pub(crate) use snapshot_sources::SnapshotDbSources;
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
