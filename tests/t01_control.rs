@@ -951,3 +951,40 @@ fn daemon_child_process() {
     };
     std::process::exit(run_child(PathBuf::from(dir), mode));
 }
+
+#[test]
+fn events_cli_returns_latest_two_hundred_in_order() {
+    let dir = short_data_dir("latest");
+    let db = open_db(dir.path());
+    db.set_global_paused(true).unwrap();
+    for i in 1..=201 {
+        db.enqueue_event(&NewEvent::new(
+            None,
+            "fixture",
+            "{}",
+            format!("tail-{i}"),
+            1,
+        ))
+        .unwrap();
+    }
+    let child = spawn_shipped_daemon(dir.path(), &[]);
+    wait_for_socket(dir.path());
+    let output = Command::new(ember_bin())
+        .arg("events")
+        .env("EMBER_DATA_DIR", dir.path())
+        .env("EMBER_DB", dir.path().join("ember.db"))
+        .output()
+        .unwrap();
+    stop_daemon(child);
+    assert!(output.status.success(), "{output:?}");
+    let ids: Vec<_> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["id"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(ids, (2..=201).collect::<Vec<_>>());
+}
