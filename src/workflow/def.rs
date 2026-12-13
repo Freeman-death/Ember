@@ -60,6 +60,20 @@ pub enum VersionStatus {
     Archived,
 }
 
+impl VersionStatus {
+    pub(crate) fn parse(def_id: &str, version: i64, status: &str) -> Result<Self, DefinitionError> {
+        match status {
+            "draft" => Ok(Self::Draft),
+            "published" => Ok(Self::Published),
+            "archived" => Ok(Self::Archived),
+            _ => Err(DefinitionError::InvalidStatus {
+                def_id: def_id.to_owned(),
+                version,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowVersion {
     pub def_id: String,
@@ -76,17 +90,7 @@ impl TryFrom<WorkflowDefVersionRecord> for WorkflowVersion {
     type Error = DefinitionError;
 
     fn try_from(record: WorkflowDefVersionRecord) -> Result<Self, Self::Error> {
-        let status = match record.status.as_str() {
-            "draft" => VersionStatus::Draft,
-            "published" => VersionStatus::Published,
-            "archived" => VersionStatus::Archived,
-            _ => {
-                return Err(DefinitionError::InvalidStatus {
-                    def_id: record.def_id,
-                    version: record.version,
-                });
-            }
-        };
+        let status = VersionStatus::parse(&record.def_id, record.version, &record.status)?;
         let parse = |field, json| {
             json::parse(json).map_err(|_| DefinitionError::InvalidVersionJson {
                 def_id: record.def_id.clone(),
@@ -117,6 +121,14 @@ impl TryFrom<WorkflowDefVersionRecord> for WorkflowVersion {
 pub struct WorkflowGraph {
     pub nodes: Vec<WorkflowNode>,
     pub edges: Vec<WorkflowEdge>,
+}
+
+/// Editable version content. The store assigns lifecycle metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowDraft {
+    pub input_schema: Option<Value>,
+    pub settings: Value,
+    pub graph: WorkflowGraph,
 }
 
 #[derive(Clone, Debug, PartialEq)]

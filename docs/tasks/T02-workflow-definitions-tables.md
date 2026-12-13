@@ -182,6 +182,27 @@ operands and output schemas are literal JSON. Foreach `item` scope belongs
 to the executor and agent cards (T03/T05). Agent roles are resolved through
 the caller's role catalog at publication.
 
+### Version lifecycle
+
+Creation writes the definition and draft version 1 together. An edit
+replaces the content of a draft in place. Editing a published version
+creates a draft one greater than the definition's highest version and
+leaves the published version unchanged. Editorial fields in a workflow
+definition's graph are part of the version. The shared definition ID,
+name, and description are set at creation because they contribute to
+each version's checksum.
+
+Draft writes check that node configurations can be read back without
+changing their content. Graphs may remain incomplete while in draft.
+
+Publication validates the stored draft against a preloaded set of
+available roles, computes its canonical checksum, and records that
+checksum with the publication time. Archiving changes a published
+version's status while preserving those values and its content.
+Archived versions cannot be edited or published. Each operation uses
+one SQLite write transaction, so failed writes leave the prior state
+intact and concurrent editors get distinct new version numbers.
+
 ### CLI
 
 `ember workflow defs list|show|import|export|validate|publish|archive`.
