@@ -53,7 +53,12 @@ Execution (T03), node behaviours (T03/T04), editor UI (T16).
 
 ## Technical requirements
 
-### Schema (migration 0003)
+### Schema (migrations 0005 and 0006)
+
+Migration 0005 adds versioned workflow definitions, nodes, and edges.
+Migration 0006 rebuilds the edges table for both T02 preview schemas.
+See [the preview database upgrade steps](../../src/migrations/README.md#upgrading-a-t02-preview-database-pr-39-issue-41)
+for the supported checksums and backup-first recovery instructions.
 
 ```sql
 CREATE TABLE workflow_defs (
