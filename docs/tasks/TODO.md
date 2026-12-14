@@ -15,9 +15,8 @@ a status entry.
 
 ## Current focus
 
-- Continue T02 follow-ups in [#27](https://github.com/Freeman-death/Ember/issues/27).
-  The initial definition schema landed in [#39](https://github.com/Freeman-death/Ember/pull/39).
-  Step 7 (legacy seeds) is claimed on `codex/t02-legacy-workflow-seeds`.
+- T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)).
+- T03 step 1 (run schema) is claimed on `t03-workflow-run-schema`.
 - Follow the release dependencies in [#31](https://github.com/Freeman-death/Ember/issues/31).
 - Check `MIGRATIONS` in `src/migrate.rs` before choosing a migration number.
   Migration 0006 is already used by the workflow edge upgrade.
@@ -79,7 +78,7 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 - [x] Full validation incl. SCC cycle guards and injected `RoleCatalog` ([#70](https://github.com/Freeman-death/Ember/pull/70))
 - [x] Transactional draft/publish/archive/edit; published versions immutable ([#71](https://github.com/Freeman-death/Ember/pull/71))
 - [x] Canonical YAML/JSON import/export + `workflow defs` CLI ([#72](https://github.com/Freeman-death/Ember/pull/72))
-- [ ] Idempotent `legacy-app`/`legacy-service` seeds + workflow format docs
+- [x] Idempotent `legacy-app`/`legacy-service` seeds + workflow format docs ([#73](https://github.com/Freeman-death/Ember/pull/73))
 
 ### #28 — T03: workflow runner
 

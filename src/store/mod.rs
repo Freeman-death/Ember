@@ -22,6 +22,7 @@ pub mod events;
 pub mod jobs;
 pub mod memory;
 pub mod messages;
+pub mod runs;
 pub mod scopes;
 pub mod skills;
 mod snapshot_sources;
