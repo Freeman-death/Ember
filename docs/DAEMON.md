@@ -92,7 +92,11 @@ reduced to a single JSON-safe line so a crafted value cannot forge a record.
 | `EMBER_DAEMON_LOG_BACKUPS` | `3` | rotated files kept |
 | `EMBER_DISPATCH_CONCURRENCY` | `4` | handlers in flight per tick |
 | `EMBER_EVENT_LEASE_SECS` | `300` | claim lease (reclaim after a crash) |
-| `EMBER_EVENT_MAX_ATTEMPTS` | `5` | retries before `dead` |
+| `EMBER_EVENT_MAX_ATTEMPTS` | `5` | failed attempts before a new event is marked `dead` |
+
+Set `EMBER_EVENT_MAX_ATTEMPTS` to a positive integer. Missing or invalid values
+use the default. An explicit per-event limit takes precedence, and an event
+keeps the limit stored when it was first enqueued.
 
 ## Control socket and operational commands (T01 slice 5)
 

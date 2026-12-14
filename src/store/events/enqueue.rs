@@ -1,4 +1,4 @@
-use super::{EnqueueResult, NewEvent, SqliteStoreError, DEFAULT_EVENT_MAX_ATTEMPTS};
+use super::{configured_event_max_attempts, EnqueueResult, NewEvent, SqliteStoreError};
 use rusqlite::{params, Connection};
 
 pub(in crate::store) fn enqueue_event_on(
@@ -14,7 +14,7 @@ pub(in crate::store) fn enqueue_event_on(
             ev.kind,
             ev.payload_json,
             ev.dedup_key,
-            ev.max_attempts.unwrap_or(DEFAULT_EVENT_MAX_ATTEMPTS),
+            ev.max_attempts.unwrap_or_else(configured_event_max_attempts),
             ev.available_at.unwrap_or(ev.created_at),
             ev.created_at,
         ],

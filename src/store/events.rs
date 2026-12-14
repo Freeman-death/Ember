@@ -85,7 +85,7 @@ pub struct EventRecord {
 }
 
 /// A not-yet-persisted event. `available_at: None` means "due at
-/// `created_at`"; `max_attempts: None` means the card default (5).
+/// `created_at`"; `max_attempts: None` uses the configured limit (default 5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewEvent {
     pub run_id: Option<String>,
@@ -273,7 +273,7 @@ impl Db {
                 ev.kind,
                 ev.payload_json,
                 ev.dedup_key,
-                ev.max_attempts.unwrap_or(DEFAULT_EVENT_MAX_ATTEMPTS),
+                ev.max_attempts.unwrap_or_else(configured_event_max_attempts),
                 ev.available_at.unwrap_or(ev.created_at),
                 ev.created_at,
             ],
