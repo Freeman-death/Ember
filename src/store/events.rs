@@ -47,6 +47,9 @@
 use super::{Db, SqliteStoreError};
 use rusqlite::{params, OptionalExtension};
 
+mod enqueue;
+pub(super) use enqueue::enqueue_event_on;
+
 pub const EVENT_STATUS_PENDING: &str = "pending";
 pub const EVENT_STATUS_CLAIMED: &str = "claimed";
 pub const EVENT_STATUS_DONE: &str = "done";
@@ -223,25 +226,7 @@ impl Db {
     /// safe, handlers stay idempotent (T01 D3).
     pub fn enqueue_event(&self, ev: &NewEvent) -> Result<EnqueueResult, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "INSERT OR IGNORE INTO events \
-             (run_id, kind, payload_json, dedup_key, status, attempts, max_attempts, available_at, created_at) \
-             VALUES (?1,?2,?3,?4,'pending',0,?5,?6,?7)",
-            params![
-                ev.run_id,
-                ev.kind,
-                ev.payload_json,
-                ev.dedup_key,
-                ev.max_attempts.unwrap_or(DEFAULT_EVENT_MAX_ATTEMPTS),
-                ev.available_at.unwrap_or(ev.created_at),
-                ev.created_at,
-            ],
-        )?;
-        Ok(if n == 1 {
-            EnqueueResult::Inserted(conn.last_insert_rowid())
-        } else {
-            EnqueueResult::Duplicate
-        })
+        enqueue_event_on(&conn, ev)
     }
 
     /// Tenant-aware webhook enqueue (T01 slice 7): `ev.dedup_key` is
