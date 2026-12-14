@@ -41,7 +41,7 @@ notifications (T12).
   `waiting_input`, emit a notification. Breakpoints (`break_before`) apply in
   auto mode too. Step mode = "breakpoint on every node".
 - **D4 — Re-run creates a new attempt.** `node_runs` is keyed by
-  `(run_id, node_key, attempt)`; nothing is overwritten. A re-run may carry a
+  `(run_id, node_key, branch_id, attempt)`; nothing is overwritten. A re-run may carry a
   prompt override (stored on the attempt) or point at a new role version.
 - **D5 — Join semantics.** `join` counts completed inbound *branch tokens*
   for the current traversal. `all` waits for every branch; any branch failing
@@ -55,41 +55,34 @@ notifications (T12).
 
 ## Technical requirements
 
-### Schema (migration 0004)
+### Schema (migration 0009)
 
-```sql
-CREATE TABLE runs (
-  run_id TEXT PRIMARY KEY,
-  def_id TEXT NOT NULL, def_version INTEGER NOT NULL,
-  title TEXT NOT NULL DEFAULT '',
-  mode TEXT NOT NULL DEFAULT 'auto',        -- auto|step
-  status TEXT NOT NULL,  -- pending|running|waiting_input|paused|cancelling|succeeded|failed|escalated|cancelled
-  input_json TEXT NOT NULL DEFAULT '{}',
-  settings_json TEXT NOT NULL DEFAULT '{}', -- overrides: budgets, evolve, notify
-  created_by TEXT NOT NULL,                 -- user/channel identity
-  cost_usd REAL NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER
-);
-CREATE TABLE node_runs (
-  run_id TEXT NOT NULL, node_key TEXT NOT NULL, attempt INTEGER NOT NULL,
-  branch_id TEXT NOT NULL DEFAULT 'main',   -- split/foreach token
-  status TEXT NOT NULL,  -- awaiting_continue|ready|running|succeeded|failed|skipped|cancelled
-  port TEXT,                                -- chosen output port
-  input_json TEXT, output_json TEXT,
-  prompt_override TEXT, role_version INTEGER,
-  thread_id TEXT,                           -- agent thread if any
-  error TEXT, started_at INTEGER, finished_at INTEGER,
-  PRIMARY KEY (run_id, node_key, branch_id, attempt)
-);
-CREATE TABLE edge_traversals (
-  run_id TEXT NOT NULL, edge_id TEXT NOT NULL, branch_id TEXT NOT NULL,
-  count INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (run_id, edge_id, branch_id)
-);
-```
+[Migration 0009](../../src/migrations/0009_workflow_runs.sql) adds three
+tables for the event-driven runner.
 
-Old `workflow_runs` rows are migrated read-only into `runs` with
-`def_id = 'legacy-app'|'legacy-service'` (T04).
+- `runs` pins a workflow definition and version for the lifetime of the
+  run. It stores lifecycle state, mode, input, settings, creator, usage,
+  and timestamps. A missing `cost_usd` means no cost was reported.
+- `node_runs` stores node state and attempt metadata under
+  `(run_id, node_key, branch_id, attempt)`. A rerun appends a new attempt.
+- `edge_traversals` stores nonnegative counters per run, edge, and branch.
+
+The node and edge rows must match both the owning run and a graph key in
+its pinned version. The `Db` run reads expose typed modes and statuses
+and list node attempts and traversal counts in key order.
+
+Existing `workflow_runs` rows stay in their original tables until T04
+migrates them read-only into `runs` for `legacy-app` or `legacy-service`.
+
+### Atomic run transitions
+
+Creating a pending run requires a published definition version. The run
+and its `run.started` event are committed together. The reducer uses
+the version pinned to the run, including after later publication or
+archival. Starting creates the first node attempt on the main branch and
+queues `node.ready` in the same transaction. Readiness and settlement
+update the exact node, branch and attempt. Reapplying an event leaves
+completed transitions and their timestamps untouched.
 
 ### Executor contract
 

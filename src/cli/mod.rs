@@ -11,6 +11,7 @@ pub(crate) mod tui_client;
 pub(crate) mod tui_driver;
 pub(crate) mod tui_host;
 pub(crate) mod workflow_cmd;
+mod workflow_def_cmd;
 
 use ember::agent::{model::initial_provider_id, Session};
 use ember::approver::PolicyApprover;

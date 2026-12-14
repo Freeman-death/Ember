@@ -47,6 +47,9 @@
 use super::{Db, SqliteStoreError};
 use rusqlite::{params, OptionalExtension};
 
+mod enqueue;
+pub(super) use enqueue::enqueue_event_on;
+
 pub const EVENT_STATUS_PENDING: &str = "pending";
 pub const EVENT_STATUS_CLAIMED: &str = "claimed";
 pub const EVENT_STATUS_DONE: &str = "done";
@@ -82,7 +85,7 @@ pub struct EventRecord {
 }
 
 /// A not-yet-persisted event. `available_at: None` means "due at
-/// `created_at`"; `max_attempts: None` uses [`configured_event_max_attempts`].
+/// `created_at`"; `max_attempts: None` uses the configured limit (default 5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewEvent {
     pub run_id: Option<String>,
@@ -223,25 +226,7 @@ impl Db {
     /// safe, handlers stay idempotent (T01 D3).
     pub fn enqueue_event(&self, ev: &NewEvent) -> Result<EnqueueResult, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "INSERT OR IGNORE INTO events \
-             (run_id, kind, payload_json, dedup_key, status, attempts, max_attempts, available_at, created_at) \
-             VALUES (?1,?2,?3,?4,'pending',0,?5,?6,?7)",
-            params![
-                ev.run_id,
-                ev.kind,
-                ev.payload_json,
-                ev.dedup_key,
-                ev.max_attempts.unwrap_or_else(configured_event_max_attempts),
-                ev.available_at.unwrap_or(ev.created_at),
-                ev.created_at,
-            ],
-        )?;
-        Ok(if n == 1 {
-            EnqueueResult::Inserted(conn.last_insert_rowid())
-        } else {
-            EnqueueResult::Duplicate
-        })
+        enqueue_event_on(&conn, ev)
     }
 
     /// Tenant-aware webhook enqueue (T01 slice 7): `ev.dedup_key` is
@@ -731,7 +716,63 @@ impl Db {
 }
 
 #[cfg(test)]
-mod control_window_tests;
+mod control_window_tests {
+    use super::*;
+    use crate::store::now_unix;
+
+    #[test]
+    fn escaped_payload_is_rejected_before_event_materialization_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("events.db")).unwrap();
+        let payload = serde_json::to_string(&"\"".repeat(5 * 1024 * 1024)).unwrap();
+        assert!(serde_json::to_vec(&payload).unwrap().len() > 16 * 1024 * 1024);
+        let event = NewEvent::new(None, "oversized", payload, "large", now_unix());
+        db.enqueue_event(&event).unwrap();
+
+        assert!(matches!(
+            db.control_event_window(None, None, 200, 16 * 1024 * 1024),
+            Err(SqliteStoreError::ResponseTooLarge)
+        ));
+    }
+
+    #[test]
+    fn bounded_event_window_preserves_run_filter_and_follow_cursor_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("event-window.db")).unwrap();
+        let now = now_unix();
+        let mut ids = Vec::new();
+        for (run_id, key) in [
+            (Some("run-a"), "a1"),
+            (Some("run-b"), "b1"),
+            (Some("run-a"), "a2"),
+        ] {
+            if let EnqueueResult::Inserted(id) = db
+                .enqueue_event(&NewEvent::new(
+                    run_id.map(str::to_owned),
+                    "fixture",
+                    "{}",
+                    key,
+                    now,
+                ))
+                .unwrap()
+            {
+                ids.push(id);
+            }
+        }
+        assert_eq!(ids.len(), 3);
+
+        let recent = db.control_event_window(None, None, 200, 16 * 1024).unwrap();
+        assert_eq!(recent.iter().map(|event| event.id).collect::<Vec<_>>(), ids);
+
+        let followed = db
+            .control_event_window(Some("run-a"), Some(ids[0]), 200, 16 * 1024)
+            .unwrap();
+        assert_eq!(
+            followed.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [ids[2]]
+        );
+    }
+}
 
 /// Event tallies by status (`status.events`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

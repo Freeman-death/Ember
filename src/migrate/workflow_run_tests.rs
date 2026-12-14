@@ -1,0 +1,241 @@
+use super::{run, run_with_migrations, MIGRATIONS};
+use crate::store::{
+    runs::{NodeRunStatus, RunMode, RunStatus},
+    Db,
+};
+use rusqlite::{params, Connection};
+
+fn fixture(path: &std::path::Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    conn
+}
+
+#[test]
+fn workflow_runs_upgrade_and_replay_preserve_existing_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ember.db");
+    let mut conn = fixture(&path);
+    let previous = MIGRATIONS.partition_point(|migration| migration.version < 9);
+    assert_eq!(MIGRATIONS[previous - 1].version, 8);
+    run_with_migrations(&mut conn, &MIGRATIONS[..previous]).unwrap();
+    conn.execute(
+        "INSERT INTO threads(thread_id, root_thread_id) VALUES ('previous', 'previous')",
+        [],
+    )
+    .unwrap();
+
+    run(&mut conn).unwrap();
+    add_run(&conn, "r", "legacy-app", 1).unwrap();
+    let changes = conn.total_changes();
+    conn.execute_batch(MIGRATIONS[previous].sql).unwrap();
+    run(&mut conn).unwrap();
+    assert_eq!(conn.total_changes(), changes);
+    assert_eq!(
+        conn.query_row(
+            "SELECT root_thread_id FROM threads WHERE thread_id = 'previous'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "previous"
+    );
+    drop(conn);
+
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.get_run("r").unwrap().unwrap().def_version, 1);
+    assert_eq!(db.get_run("r").unwrap().unwrap().def_id, "legacy-app");
+    assert!(db.get_run("unrelated").unwrap().is_none());
+}
+
+#[test]
+fn workflow_run_keys_isolate_branches_attempts_and_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ember.db");
+    let db = Db::open(&path).unwrap();
+    let conn = fixture(&path);
+    for run_id in ["r", "other"] {
+        add_run(&conn, run_id, "legacy-app", 1).unwrap();
+    }
+    for (run, branch, attempt) in [
+        ("r", "left", 1),
+        ("r", "left", 2),
+        ("r", "right", 1),
+        ("other", "left", 1),
+    ] {
+        add_node(&conn, run, "legacy-app", 1, "design", branch, attempt).unwrap();
+    }
+    assert!(add_node(&conn, "r", "legacy-app", 1, "design", "left", 1).is_err());
+    for (run, branch, count) in [("r", "left", 1), ("r", "right", 2), ("other", "left", 3)] {
+        add_traversal(
+            &conn,
+            run,
+            "legacy-app",
+            1,
+            first_edge(&conn, "legacy-app").as_str(),
+            branch,
+            count,
+        )
+        .unwrap();
+    }
+    assert!(add_traversal(
+        &conn,
+        "r",
+        "legacy-app",
+        1,
+        first_edge(&conn, "legacy-app").as_str(),
+        "left",
+        9
+    )
+    .is_err());
+    let attempts = db.list_node_runs("r").unwrap();
+    let attempts = attempts
+        .iter()
+        .map(|a| (a.branch_id.as_str(), a.attempt))
+        .collect::<Vec<_>>();
+    assert_eq!(attempts, vec![("left", 1), ("left", 2), ("right", 1)]);
+    let counts = db.list_edge_traversals("r").unwrap();
+    let counts = counts
+        .iter()
+        .map(|t| (t.branch_id.as_str(), t.count))
+        .collect::<Vec<_>>();
+    assert_eq!(counts, vec![("left", 1), ("right", 2)]);
+}
+
+#[test]
+fn workflow_run_graph_references_cannot_escape_the_pinned_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ember.db");
+    let _db = Db::open(&path).unwrap();
+    let conn = fixture(&path);
+    conn.execute_batch("INSERT INTO workflow_def_versions(def_id, version, status, created_at) VALUES ('legacy-app', 2, 'published', 0);
+        INSERT INTO workflow_nodes(def_id, version, node_key, kind) VALUES ('legacy-app', 2, 'v2-only', 'start');
+        INSERT INTO workflow_edges(def_id, version, edge_id, from_node, to_node) VALUES ('legacy-app', 2, 'v2-edge', 'v2-only', 'v2-only');").unwrap();
+
+    assert!(add_run(&conn, "missing", "legacy-app", 99).is_err());
+    add_run(&conn, "r", "legacy-app", 1).unwrap();
+    assert!(conn
+        .execute("UPDATE runs SET def_version = 2 WHERE run_id = 'r'", [])
+        .is_err());
+    assert!(add_node(&conn, "r", "legacy-app", 2, "v2-only", "main", 1).is_err());
+    assert!(add_node(&conn, "r", "legacy-app", 1, "v2-only", "main", 1).is_err());
+    assert!(add_node(&conn, "r", "legacy-service", 1, "brief", "main", 1).is_err());
+    assert!(add_traversal(&conn, "r", "legacy-app", 2, "v2-edge", "main", 1).is_err());
+    assert!(add_traversal(&conn, "r", "legacy-app", 1, "v2-edge", "main", 1).is_err());
+    add_run(&conn, "r2", "legacy-app", 2).unwrap();
+    add_node(&conn, "r2", "legacy-app", 2, "v2-only", "main", 1).unwrap();
+    add_traversal(&conn, "r2", "legacy-app", 2, "v2-edge", "main", 1).unwrap();
+}
+
+#[test]
+fn workflow_run_state_rejects_invalid_modes_statuses_and_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ember.db");
+    let db = Db::open(&path).unwrap();
+    let conn = fixture(&path);
+    add_run(&conn, "r", "legacy-app", 1).unwrap();
+    for assignment in [
+        "mode = 'invalid'",
+        "status = 'invalid'",
+        "tokens = -1",
+        "tokens = 1.5",
+        "cost_usd = -1",
+    ] {
+        assert!(
+            conn.execute(
+                &format!("UPDATE runs SET {assignment} WHERE run_id = 'r'"),
+                []
+            )
+            .is_err(),
+            "{assignment}"
+        );
+    }
+    assert!(add_node(&conn, "r", "legacy-app", 1, "design", "main", 0).is_err());
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 1).unwrap();
+    assert!(conn
+        .execute(
+            "UPDATE node_runs SET status = 'invalid' WHERE run_id = 'r'",
+            []
+        )
+        .is_err());
+    assert!(add_traversal(
+        &conn,
+        "r",
+        "legacy-app",
+        1,
+        first_edge(&conn, "legacy-app").as_str(),
+        "main",
+        -1
+    )
+    .is_err());
+    let run = db.get_run("r").unwrap().unwrap();
+    assert_eq!(run.cost_usd, None);
+}
+
+#[test]
+fn workflow_run_reads_decode_persisted_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ember.db");
+    let db = Db::open(&path).unwrap();
+    let conn = fixture(&path);
+    add_run(&conn, "r", "legacy-app", 1).unwrap();
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 1).unwrap();
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 2).unwrap();
+
+    conn.execute(
+        "UPDATE runs SET mode = 'step', status = 'waiting_input', cost_usd = 0 WHERE run_id = 'r'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE node_runs SET status = 'awaiting_continue', prompt_override = 'revision', role_version = 2
+         WHERE run_id = 'r' AND attempt = 2",
+        [],
+    )
+    .unwrap();
+
+    let run = db.get_run("r").unwrap().unwrap();
+    assert_eq!(run.mode, RunMode::Step);
+    assert_eq!(run.status, RunStatus::WaitingInput);
+    assert_eq!(run.cost_usd, Some(0.0));
+
+    let attempts = db.list_node_runs("r").unwrap();
+    assert_eq!(attempts[0].status, NodeRunStatus::Ready);
+    assert_eq!(attempts[0].prompt_override, None);
+    assert_eq!(attempts[0].role_version, None);
+    assert_eq!(attempts[1].status, NodeRunStatus::AwaitingContinue);
+    assert_eq!(attempts[1].prompt_override.as_deref(), Some("revision"));
+    assert_eq!(attempts[1].role_version, Some(2));
+}
+
+fn add_run(conn: &Connection, run: &str, def_id: &str, version: i64) -> rusqlite::Result<usize> {
+    conn.execute("INSERT INTO runs(run_id, def_id, def_version, status, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, 'pending', 'fixture', 1, 1)", params![run, def_id, version])
+}
+
+fn add_node(
+    conn: &Connection,
+    run: &str,
+    def_id: &str,
+    version: i64,
+    node: &str,
+    branch: &str,
+    attempt: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute("INSERT INTO node_runs(run_id, def_id, def_version, node_key, branch_id, attempt, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ready')", params![run, def_id, version, node, branch, attempt])
+}
+
+fn add_traversal(
+    conn: &Connection,
+    run: &str,
+    def_id: &str,
+    version: i64,
+    edge: &str,
+    branch: &str,
+    count: i64,
+) -> rusqlite::Result<usize> {
+    conn.execute("INSERT INTO edge_traversals(run_id, def_id, def_version, edge_id, branch_id, count) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![run, def_id, version, edge, branch, count])
+}
+
+fn first_edge(conn: &Connection, def_id: &str) -> String {
+    conn.query_row("SELECT edge_id FROM workflow_edges WHERE def_id = ?1 AND version = 1 ORDER BY edge_id LIMIT 1", [def_id], |row| row.get(0)).unwrap()
+}

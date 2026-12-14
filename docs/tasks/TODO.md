@@ -15,8 +15,8 @@ a status entry.
 
 ## Current focus
 
-- Continue T02 follow-ups in [#27](https://github.com/Freeman-death/Ember/issues/27).
-  The initial definition schema landed in [#39](https://github.com/Freeman-death/Ember/pull/39).
+- T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)).
+- T03 step 2 (transactional reducer) is claimed on `t03-runner-reducer`.
 - Follow the release dependencies in [#31](https://github.com/Freeman-death/Ember/issues/31).
 - Check `MIGRATIONS` in `src/migrate.rs` before choosing a migration number.
   Migration 0006 is already used by the workflow edge upgrade.
@@ -73,16 +73,16 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 ### #27 — T02: workflow definitions as database tables
 
 - [x] Migration 0005 and definition store ([#39](https://github.com/Freeman-death/Ember/pull/39))
-- [ ] Versioned graph model and typed per-kind configs (`src/workflow/def.rs`)
-- [ ] Deterministic canonical serialization and graph checksum
-- [ ] Full validation incl. SCC cycle guards and injected `RoleCatalog`
-- [ ] Transactional draft/publish/archive/edit; published versions immutable
-- [ ] Canonical YAML/JSON import/export + `workflow defs` CLI (justify `serde_yaml`)
-- [ ] Idempotent `legacy-app`/`legacy-service` seeds + workflow format docs
+- [x] Versioned graph model and typed per-kind configs ([#68](https://github.com/Freeman-death/Ember/pull/68))
+- [x] Deterministic canonical serialization and graph checksum ([#69](https://github.com/Freeman-death/Ember/pull/69))
+- [x] Full validation incl. SCC cycle guards and injected `RoleCatalog` ([#70](https://github.com/Freeman-death/Ember/pull/70))
+- [x] Transactional draft/publish/archive/edit; published versions immutable ([#71](https://github.com/Freeman-death/Ember/pull/71))
+- [x] Canonical YAML/JSON import/export + `workflow defs` CLI ([#72](https://github.com/Freeman-death/Ember/pull/72))
+- [x] Idempotent `legacy-app`/`legacy-service` seeds + workflow format docs ([#73](https://github.com/Freeman-death/Ember/pull/73))
 
 ### #28 — T03: workflow runner
 
-- [ ] Next available migration and runs/node-runs/traversals store (`src/store/runs.rs`)
+- [x] Migration 0009 and the runs/node-runs/traversals store ([#74](https://github.com/Freeman-death/Ember/pull/74))
 - [ ] Pure transactional runner reducer with deterministic event dedup keys
 - [ ] Output-port routing + atomic traversal guards and `on_exhausted`
 - [ ] Split/foreach/join branch tokens, concurrency caps, failure-aware settlement

@@ -176,6 +176,9 @@ pub(crate) fn run_workflow_cli(args: &[String]) -> i32 {
         );
         return 1;
     }
+    if cmd == "defs" {
+        return super::workflow_def_cmd::run(rest, &data_dir, &db_path);
+    }
     let db = match Db::open(&db_path) {
         Ok(db) => db,
         Err(e) => {

@@ -480,6 +480,11 @@ where
     W: AsyncWrite + Unpin,
 {
     match &env.cmd {
+        Request::WorkflowDefs { request } => {
+            let frame =
+                super::workflow_defs::reply(state.db.clone(), request.clone(), &env.id).await;
+            write_frame(writer, &frame).await
+        }
         Request::Status => {
             let result = status_result(state)?;
             write_frame(writer, &ResponseEnvelope::reply(&env.id, result)).await
