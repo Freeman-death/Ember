@@ -1,6 +1,7 @@
 //! Pure transitions for a workflow run pinned to one definition version.
 
-use super::def::{NodeKind, WorkflowGraph};
+use super::def::{EndOutcome, NodeConfig, NodeKind, WorkflowEdge, WorkflowGraph};
+use super::validate::{ports, DEFAULT_PORT};
 use crate::store::runs::{NodeRunStatus, RunStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,5 +74,85 @@ pub(crate) fn reduce_attempt(
         }
         (NodeRunStatus::Running, Failed { error }) => Some(AttemptTransition::Fail { error }),
         _ => None,
+    }
+}
+
+pub(crate) enum SettlementRoute<'a> {
+    Finish(EndOutcome),
+    Follow(&'a WorkflowEdge),
+}
+
+pub(crate) enum RouteError {
+    InvalidGraph,
+    InvalidOutputPort,
+}
+
+/// Operational failures carry no completion port but may follow a declared
+/// `fail` route. Only a declared completion port may use the default edge.
+pub(crate) fn settlement_route<'a>(
+    graph: &'a WorkflowGraph,
+    node_key: &str,
+    completed_port: Option<&str>,
+) -> Result<SettlementRoute<'a>, RouteError> {
+    let node = graph
+        .nodes
+        .iter()
+        .find(|node| node.node_key == node_key)
+        .ok_or(RouteError::InvalidGraph)?;
+    if let NodeConfig::End(config) = &node.config {
+        return match completed_port {
+            Some("") => Ok(SettlementRoute::Finish(config.outcome)),
+            Some(_) => Err(RouteError::InvalidOutputPort),
+            None => Ok(SettlementRoute::Finish(EndOutcome::Failed)),
+        };
+    }
+
+    let port = completed_port.unwrap_or("fail");
+    if !ports(node)
+        .map_err(|_| RouteError::InvalidGraph)?
+        .contains(port)
+    {
+        return match completed_port {
+            Some(_) => Err(RouteError::InvalidOutputPort),
+            None => Ok(SettlementRoute::Finish(EndOutcome::Failed)),
+        };
+    }
+
+    let mut candidates = graph.edges.iter().filter(|edge| edge.from_node == node_key);
+    let (mut exact, mut fallback) = (None, None);
+    for edge in &mut candidates {
+        let selection = match edge.from_port.as_str() {
+            value if value == port => &mut exact,
+            DEFAULT_PORT => &mut fallback,
+            _ => continue,
+        };
+        if selection.replace(edge).is_some() {
+            return Err(RouteError::InvalidGraph);
+        }
+    }
+    exact
+        .or(fallback)
+        .map(SettlementRoute::Follow)
+        .ok_or(RouteError::InvalidGraph)
+}
+
+pub(crate) struct EdgeRoute<'a> {
+    pub target: &'a str,
+    pub traversed: bool,
+}
+
+/// The cap admits exactly `limit` regular traversals. An exhausted edge
+/// redirects to its alternate target without consuming another traversal.
+pub(crate) fn edge_route(edge: &WorkflowEdge, count: i64) -> Result<EdgeRoute<'_>, RouteError> {
+    match (edge.max_traversals, edge.on_exhausted.as_deref()) {
+        (Some(limit), Some(target)) if limit > 0 && count >= limit => Ok(EdgeRoute {
+            target,
+            traversed: false,
+        }),
+        (Some(1..), Some(_)) | (None, None) => Ok(EdgeRoute {
+            target: &edge.to_node,
+            traversed: true,
+        }),
+        _ => Err(RouteError::InvalidGraph),
     }
 }

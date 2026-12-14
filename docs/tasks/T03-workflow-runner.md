@@ -84,6 +84,26 @@ queues `node.ready` in the same transaction. Readiness and settlement
 update the exact node, branch and attempt. Reapplying an event leaves
 completed transitions and their timestamps untouched.
 
+### Output-port routing and traversal guards
+
+The reducer resolves the reported port against the pinned node's declared
+ports. An exact edge takes priority over the `default` fallback. An
+operational `node.failed` event uses the node's declared `fail` port when
+available. An operational failure without that port finishes the run as
+failed. An invalid completion port leaves the attempt and run unchanged.
+
+Each regular traversal increments the selected edge counter for the run and
+branch. A guarded edge admits exactly `max_traversals` regular traversals.
+Later visits route to `on_exhausted` with the count held at the limit.
+Routing creates the next attempt for the target node on the same branch and
+passes the preceding completion output as its input. The source settlement,
+counter, next attempt and `node.ready` event commit together.
+
+An `end` node reports completion with an empty port. Its configured outcome
+then sets the run's terminal status and finish time. An escalated outcome
+also commits one durable `run.escalated` event. Channel delivery belongs to
+T12.
+
 ### Executor contract
 
 ```rust
