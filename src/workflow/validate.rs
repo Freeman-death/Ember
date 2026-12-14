@@ -128,7 +128,7 @@ pub fn validate(graph: &WorkflowGraph, roles: &dyn RoleCatalog) -> Result<(), Va
     Ok(())
 }
 
-const DEFAULT_PORT: &str = "default";
+pub(super) const DEFAULT_PORT: &str = "default";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteKind {
@@ -328,7 +328,7 @@ fn start_index(nodes: &[&WorkflowNode]) -> Result<usize, ValidationError> {
     })
 }
 
-fn ports(node: &WorkflowNode) -> Result<BTreeSet<&str>, ValidationError> {
+pub(super) fn ports(node: &WorkflowNode) -> Result<BTreeSet<&str>, ValidationError> {
     let built_ins: &[&str] = match node.config.kind() {
         NodeKind::Start | NodeKind::Notify => &["ok"],
         NodeKind::Agent | NodeKind::Command | NodeKind::Join => &["ok", "fail"],

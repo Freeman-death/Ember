@@ -1,10 +1,13 @@
 //! Connection-scoped persistence for the pure workflow reducer.
 
-use super::{get_run_on, Db, NodeRunStatus, RunMode, RunRecord, SqliteStoreError};
+use super::{get_run_on, Db, NodeRunStatus, RunMode, RunRecord, RunStatus, SqliteStoreError};
 use crate::store::events::enqueue_event_on;
 use crate::store::workflow_defs::{get_version, load_graph, WorkflowLifecycleError};
 use crate::store::{EnqueueResult, NewEvent};
-use crate::workflow::runner::{self, AttemptEvent, AttemptTransition, NodeAttempt};
+use crate::workflow::def::{EndOutcome, WorkflowEdge, WorkflowGraph};
+use crate::workflow::runner::{
+    self, AttemptEvent, AttemptTransition, NodeAttempt, RouteError, SettlementRoute,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -14,6 +17,7 @@ const RUN_STARTED: &str = "run.started";
 const NODE_READY: &str = "node.ready";
 const NODE_COMPLETED: &str = "node.completed";
 const NODE_FAILED: &str = "node.failed";
+const RUN_ESCALATED: &str = "run.escalated";
 
 /// Trusted local input to creation of a pending run.
 #[derive(Debug)]
@@ -50,12 +54,23 @@ pub enum WorkflowRunError {
     NodeAttemptMissing,
     #[error("workflow event cannot apply to the current state")]
     InvalidTransition,
-    #[error("pinned workflow graph does not have a valid start")]
+    #[error("pinned workflow graph is invalid")]
     InvalidPinnedGraph,
+    #[error("node reported an invalid workflow output port")]
+    InvalidOutputPort,
     #[error("workflow follow-up event was not inserted")]
     EventNotInserted,
     #[error(transparent)]
     Store(#[from] SqliteStoreError),
+}
+
+impl From<RouteError> for WorkflowRunError {
+    fn from(error: RouteError) -> Self {
+        match error {
+            RouteError::InvalidGraph => Self::InvalidPinnedGraph,
+            RouteError::InvalidOutputPort => Self::InvalidOutputPort,
+        }
+    }
 }
 
 impl From<rusqlite::Error> for WorkflowRunError {
@@ -193,9 +208,6 @@ fn read_workflow_event(
                 NODE_READY => AttemptEvent::Ready,
                 NODE_COMPLETED => {
                     let CompletedPayload { port, output } = parse_payload(&payload)?;
-                    if port.is_empty() {
-                        return Err(WorkflowRunError::InvalidEvent);
-                    }
                     AttemptEvent::Completed { port, output }
                 }
                 NODE_FAILED => {
@@ -252,10 +264,7 @@ fn apply_start(
     if !runner::run_start_needed(run.status) {
         return Ok(WorkflowEventApplication::Unchanged);
     }
-    let graph = load_graph(conn, &run.def_id, run.def_version).map_err(|error| match error {
-        WorkflowLifecycleError::Store(error) => WorkflowRunError::Store(error),
-        _ => WorkflowRunError::InvalidPinnedGraph,
-    })?;
+    let graph = pinned_graph(conn, run)?;
     let attempt = runner::start_attempt(&graph).ok_or(WorkflowRunError::InvalidPinnedGraph)?;
 
     expect_changed(conn.execute(
@@ -263,6 +272,24 @@ fn apply_start(
          WHERE run_id = ?1 AND status = 'pending'",
         params![run.run_id, now],
     )?)?;
+    insert_ready_attempt(conn, run, &attempt, Some(&run.input_json), now)?;
+    Ok(WorkflowEventApplication::Applied)
+}
+
+fn pinned_graph(conn: &Connection, run: &RunRecord) -> Result<WorkflowGraph, WorkflowRunError> {
+    load_graph(conn, &run.def_id, run.def_version).map_err(|error| match error {
+        WorkflowLifecycleError::Store(error) => WorkflowRunError::Store(error),
+        _ => WorkflowRunError::InvalidPinnedGraph,
+    })
+}
+
+fn insert_ready_attempt(
+    conn: &Connection,
+    run: &RunRecord,
+    attempt: &NodeAttempt,
+    input_json: Option<&str>,
+    now: i64,
+) -> Result<(), WorkflowRunError> {
     expect_changed(conn.execute(
         "INSERT INTO node_runs (run_id, def_id, def_version, node_key, branch_id, attempt, status,
                                 input_json)
@@ -274,11 +301,11 @@ fn apply_start(
             attempt.node_key,
             attempt.branch_id,
             attempt.attempt,
-            run.input_json,
+            input_json,
         ],
     )?)?;
-    enqueue_follow_up(conn, &run.run_id, NODE_READY, &attempt, now)?;
-    Ok(WorkflowEventApplication::Applied)
+    enqueue_follow_up(conn, &run.run_id, NODE_READY, attempt, now)?;
+    Ok(())
 }
 
 fn apply_attempt(
@@ -304,23 +331,26 @@ fn apply_attempt(
         .ok_or(WorkflowRunError::NodeAttemptMissing)?;
     let transition = runner::reduce_attempt(run.status, status, event)
         .ok_or(WorkflowRunError::InvalidTransition)?;
-    let changed = match transition {
+    match transition {
         AttemptTransition::Unchanged => return Ok(WorkflowEventApplication::Unchanged),
-        AttemptTransition::Begin => conn.execute(
-            "UPDATE node_runs SET status = 'running', started_at = ?5
-             WHERE run_id = ?1 AND node_key = ?2 AND branch_id = ?3 AND attempt = ?4
-                   AND status = 'ready'",
-            params![
-                run.run_id,
-                attempt.node_key,
-                attempt.branch_id,
-                attempt.attempt,
-                now
-            ],
-        )?,
-        AttemptTransition::Complete { port, output } => write_settlement(
+        AttemptTransition::Begin => {
+            expect_changed(conn.execute(
+                "UPDATE node_runs SET status = 'running', started_at = ?5
+                 WHERE run_id = ?1 AND node_key = ?2 AND branch_id = ?3 AND attempt = ?4
+                       AND status = 'ready'",
+                params![
+                    run.run_id,
+                    attempt.node_key,
+                    attempt.branch_id,
+                    attempt.attempt,
+                    now
+                ],
+            )?)?;
+            touch_run(conn, &run.run_id, now)?;
+        }
+        AttemptTransition::Complete { port, output } => apply_settlement(
             conn,
-            &run.run_id,
+            run,
             attempt,
             &Settlement {
                 status: "succeeded",
@@ -330,9 +360,9 @@ fn apply_attempt(
             },
             now,
         )?,
-        AttemptTransition::Fail { error } => write_settlement(
+        AttemptTransition::Fail { error } => apply_settlement(
             conn,
-            &run.run_id,
+            run,
             attempt,
             &Settlement {
                 status: "failed",
@@ -342,13 +372,120 @@ fn apply_attempt(
             },
             now,
         )?,
-    };
-    expect_changed(changed)?;
+    }
+    Ok(WorkflowEventApplication::Applied)
+}
+
+fn touch_run(conn: &Connection, run_id: &str, now: i64) -> Result<(), WorkflowRunError> {
     expect_changed(conn.execute(
         "UPDATE runs SET updated_at = ?2 WHERE run_id = ?1",
-        params![run.run_id, now],
+        params![run_id, now],
+    )?)
+}
+
+fn apply_settlement(
+    conn: &Connection,
+    run: &RunRecord,
+    attempt: &NodeAttempt,
+    settlement: &Settlement<'_>,
+    now: i64,
+) -> Result<(), WorkflowRunError> {
+    if run.status != RunStatus::Running {
+        return Err(WorkflowRunError::InvalidTransition);
+    }
+    let graph = pinned_graph(conn, run)?;
+    let completed_port = settlement.output.map(|_| settlement.port);
+    let route = runner::settlement_route(&graph, &attempt.node_key, completed_port)?;
+    let output = settlement.output.map(Value::to_string);
+    expect_changed(write_settlement(
+        conn,
+        &run.run_id,
+        attempt,
+        settlement,
+        output.as_deref(),
+        now,
     )?)?;
-    Ok(WorkflowEventApplication::Applied)
+
+    match route {
+        SettlementRoute::Finish(outcome) => finish_run(conn, &run.run_id, attempt, outcome, now),
+        SettlementRoute::Follow(edge) => {
+            let next = follow_edge(conn, run, &attempt.branch_id, edge)?;
+            insert_ready_attempt(conn, run, &next, output.as_deref(), now)?;
+            touch_run(conn, &run.run_id, now)
+        }
+    }
+}
+
+fn follow_edge(
+    conn: &Connection,
+    run: &RunRecord,
+    branch_id: &str,
+    edge: &WorkflowEdge,
+) -> Result<NodeAttempt, WorkflowRunError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT count FROM edge_traversals WHERE run_id = ?1 AND edge_id = ?2 AND branch_id = ?3",
+            params![run.run_id, edge.edge_id, branch_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let route = runner::edge_route(edge, count)?;
+    if route.traversed {
+        let next = count
+            .checked_add(1)
+            .ok_or(WorkflowRunError::InvalidTransition)?;
+        expect_changed(conn.execute(
+            "INSERT INTO edge_traversals (run_id, def_id, def_version, edge_id, branch_id, count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(run_id, edge_id, branch_id) DO UPDATE SET count = excluded.count",
+            params![
+                run.run_id,
+                run.def_id,
+                run.def_version,
+                edge.edge_id,
+                branch_id,
+                next
+            ],
+        )?)?;
+    }
+
+    let last_attempt: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(attempt), 0) FROM node_runs
+         WHERE run_id = ?1 AND node_key = ?2 AND branch_id = ?3",
+        params![run.run_id, route.target, branch_id],
+        |row| row.get(0),
+    )?;
+    Ok(NodeAttempt {
+        node_key: route.target.to_owned(),
+        branch_id: branch_id.to_owned(),
+        attempt: last_attempt
+            .checked_add(1)
+            .ok_or(WorkflowRunError::InvalidTransition)?,
+    })
+}
+
+fn finish_run(
+    conn: &Connection,
+    run_id: &str,
+    attempt: &NodeAttempt,
+    outcome: EndOutcome,
+    now: i64,
+) -> Result<(), WorkflowRunError> {
+    let status = match outcome {
+        EndOutcome::Succeeded => "succeeded",
+        EndOutcome::Failed => "failed",
+        EndOutcome::Escalated => "escalated",
+    };
+    expect_changed(conn.execute(
+        "UPDATE runs SET status = ?2, updated_at = ?3, finished_at = ?3
+         WHERE run_id = ?1 AND status = 'running'",
+        params![run_id, status, now],
+    )?)?;
+    if outcome == EndOutcome::Escalated {
+        enqueue_follow_up(conn, run_id, RUN_ESCALATED, attempt, now)?;
+    }
+    Ok(())
 }
 
 struct Settlement<'a> {
@@ -363,6 +500,7 @@ fn write_settlement(
     run_id: &str,
     attempt: &NodeAttempt,
     settlement: &Settlement<'_>,
+    output_json: Option<&str>,
     now: i64,
 ) -> rusqlite::Result<usize> {
     conn.execute(
@@ -371,7 +509,7 @@ fn write_settlement(
                AND status = 'running'",
         params![
             run_id, attempt.node_key, attempt.branch_id, attempt.attempt,
-            settlement.status, settlement.port, settlement.output.map(Value::to_string),
+            settlement.status, settlement.port, output_json,
             settlement.error, now,
         ],
     )
