@@ -500,6 +500,16 @@ fn attach_reconnect_preserves_session() {
     stop_daemon(daemon);
 }
 
+const STALE_SOCKET_FIXTURE_ENV: &str = "EMBER_TEST_STALE_SOCKET_PATH";
+
+#[test]
+#[ignore = "subprocess fixture for the stale socket probe"]
+fn stale_socket_fixture_child() {
+    let path = std::env::var_os(STALE_SOCKET_FIXTURE_ENV).expect("stale socket fixture path");
+    let listener = StdUnixListener::bind(path).expect("bind stale socket");
+    drop(listener);
+}
+
 /// Probe policy seam: missing/stale socket -> `NotRunning` (the TTY
 /// path falls back in-process with a notice); a live peer answering
 /// an incompatible version -> `Incompatible` (must fail, no fallback).
@@ -519,10 +529,20 @@ fn stale_socket_falls_back_live_mismatch_fails() {
     // Stale socket file: bound once, listener dropped, file remains,
     // connects are refused.
     let stale = dir.path().join("stale.sock");
-    {
-        let listener = StdUnixListener::bind(&stale).expect("bind stale socket");
-        drop(listener);
-    }
+    // A subprocess may inherit the listener while this process is running
+    // other tests. Wait for the fixture process to exit before probing.
+    let fixture = Command::new(std::env::current_exe().expect("find test executable"))
+        .args(["--ignored", "--exact", "stale_socket_fixture_child"])
+        .env(STALE_SOCKET_FIXTURE_ENV, &stale)
+        .output()
+        .expect("run stale socket fixture");
+    assert!(
+        fixture.status.success(),
+        "stale socket fixture exited with {}\nstdout:\n{}\nstderr:\n{}",
+        fixture.status,
+        String::from_utf8_lossy(&fixture.stdout),
+        String::from_utf8_lossy(&fixture.stderr)
+    );
     assert!(stale.exists(), "stale socket file remains");
     let err = runtime
         .block_on(probe_session(&stale))
