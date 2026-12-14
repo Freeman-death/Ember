@@ -74,6 +74,16 @@ and list node attempts and traversal counts in key order.
 Existing `workflow_runs` rows stay in their original tables until T04
 migrates them read-only into `runs` for `legacy-app` or `legacy-service`.
 
+### Atomic run transitions
+
+Creating a pending run requires a published definition version. The run
+and its `run.started` event are committed together. The reducer uses
+the version pinned to the run, including after later publication or
+archival. Starting creates the first node attempt on the main branch and
+queues `node.ready` in the same transaction. Readiness and settlement
+update the exact node, branch and attempt. Reapplying an event leaves
+completed transitions and their timestamps untouched.
+
 ### Executor contract
 
 ```rust

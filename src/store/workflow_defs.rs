@@ -4,6 +4,7 @@ mod interchange;
 mod lifecycle;
 
 pub use interchange::{WorkflowDefinitionSnapshot, WorkflowVersionSummary};
+pub(super) use lifecycle::load_graph;
 pub use lifecycle::WorkflowLifecycleError;
 
 use super::{
@@ -69,7 +70,7 @@ fn get_definition(
         .optional()?)
 }
 
-fn get_version(
+pub(super) fn get_version(
     conn: &Connection,
     def_id: &str,
     version: i64,
