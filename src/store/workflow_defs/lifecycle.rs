@@ -247,7 +247,7 @@ fn ensure_changed(
     Ok(())
 }
 
-pub(super) fn load_graph(
+pub(in crate::store) fn load_graph(
     conn: &Connection,
     def_id: &str,
     version: i64,

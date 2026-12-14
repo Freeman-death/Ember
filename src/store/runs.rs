@@ -1,7 +1,11 @@
 //! Stored state for version-pinned workflow runs.
 
+mod runner;
+
+pub use runner::{NewWorkflowRun, WorkflowEventApplication, WorkflowRunError};
+
 use super::{Db, SqliteStoreError};
-use rusqlite::{types::FromSqlError, OptionalExtension, Row};
+use rusqlite::{types::FromSqlError, Connection, OptionalExtension, Row};
 
 macro_rules! sqlite_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
@@ -102,15 +106,7 @@ pub struct EdgeTraversalRecord {
 impl Db {
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, SqliteStoreError> {
         let conn = self.lock()?;
-        Ok(conn
-            .query_row(
-                "SELECT run_id, def_id, def_version, title, mode, status, input_json,
-                        settings_json, created_by, cost_usd, tokens, created_at, updated_at, finished_at
-                 FROM runs WHERE run_id = ?1",
-                [run_id],
-                run_record,
-            )
-            .optional()?)
+        get_run_on(&conn, run_id)
     }
 
     pub fn list_node_runs(&self, run_id: &str) -> Result<Vec<NodeRunRecord>, SqliteStoreError> {
@@ -146,6 +142,18 @@ impl Db {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn get_run_on(conn: &Connection, run_id: &str) -> Result<Option<RunRecord>, SqliteStoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT run_id, def_id, def_version, title, mode, status, input_json,
+                    settings_json, created_by, cost_usd, tokens, created_at, updated_at, finished_at
+             FROM runs WHERE run_id = ?1",
+            [run_id],
+            run_record,
+        )
+        .optional()?)
 }
 
 fn run_record(row: &Row<'_>) -> rusqlite::Result<RunRecord> {

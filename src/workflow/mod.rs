@@ -35,6 +35,7 @@ pub mod def;
 pub mod errors;
 pub mod interchange;
 pub mod manifest;
+pub(crate) mod runner;
 mod test_log;
 pub mod validate;
 use errors::io_with;
