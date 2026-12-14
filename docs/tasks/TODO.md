@@ -16,7 +16,7 @@ a status entry.
 ## Current focus
 
 - T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)).
-- T03 step 2 (transactional reducer) is claimed on `t03-runner-reducer`.
+- T03 step 3 (routing and traversal guards) is claimed on `t03-routing-guards`.
 - Follow the release dependencies in [#31](https://github.com/Freeman-death/Ember/issues/31).
 - Check `MIGRATIONS` in `src/migrate.rs` before choosing a migration number.
   Migration 0006 is already used by the workflow edge upgrade.
@@ -83,7 +83,7 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 ### #28 — T03: workflow runner
 
 - [x] Migration 0009 and the runs/node-runs/traversals store ([#74](https://github.com/Freeman-death/Ember/pull/74))
-- [ ] Pure transactional runner reducer with deterministic event dedup keys
+- [x] Pure transactional runner reducer with deterministic event dedup keys ([#77](https://github.com/Freeman-death/Ember/pull/77))
 - [ ] Output-port routing + atomic traversal guards and `on_exhausted`
 - [ ] Split/foreach/join branch tokens, concurrency caps, failure-aware settlement
 - [ ] Auto/step/breakpoints/continue/rerun/skip/cooperative cancel
