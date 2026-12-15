@@ -1,5 +1,7 @@
 //! Connection-scoped persistence for the pure workflow reducer.
 
+mod branches;
+
 use super::{get_run_on, Db, NodeRunStatus, RunMode, RunRecord, RunStatus, SqliteStoreError};
 use crate::store::events::enqueue_event_on;
 use crate::store::workflow_defs::{get_version, load_graph, WorkflowLifecycleError};
@@ -56,6 +58,8 @@ pub enum WorkflowRunError {
     InvalidTransition,
     #[error("pinned workflow graph is invalid")]
     InvalidPinnedGraph,
+    #[error("invalid workflow branch input or concurrency limit")]
+    InvalidBranchInput,
     #[error("node reported an invalid workflow output port")]
     InvalidOutputPort,
     #[error("workflow follow-up event was not inserted")]
@@ -67,6 +71,7 @@ pub enum WorkflowRunError {
 impl From<RouteError> for WorkflowRunError {
     fn from(error: RouteError) -> Self {
         match error {
+            RouteError::MissingItems => Self::InvalidBranchInput,
             RouteError::InvalidGraph => Self::InvalidPinnedGraph,
             RouteError::InvalidOutputPort => Self::InvalidOutputPort,
         }
@@ -346,6 +351,7 @@ fn apply_attempt(
                     now
                 ],
             )?)?;
+            branches::begin(conn, run, attempt, now)?;
             touch_run(conn, &run.run_id, now)?;
         }
         AttemptTransition::Complete { port, output } => apply_settlement(
@@ -394,6 +400,9 @@ fn apply_settlement(
         return Err(WorkflowRunError::InvalidTransition);
     }
     let graph = pinned_graph(conn, run)?;
+    if branches::acknowledge_cancel(conn, run, &graph, attempt, now)? {
+        return Ok(());
+    }
     let completed_port = settlement.output.map(|_| settlement.port);
     let route = runner::settlement_route(&graph, &attempt.node_key, completed_port)?;
     let output = settlement.output.map(Value::to_string);
@@ -406,10 +415,21 @@ fn apply_settlement(
         now,
     )?)?;
 
+    if attempt.branch_id != "main" {
+        return branches::advance(conn, run, &graph, attempt, &route, output.as_deref(), now);
+    }
     match route {
         SettlementRoute::Finish(outcome) => finish_run(conn, &run.run_id, attempt, outcome, now),
         SettlementRoute::Follow(edge) => {
             let next = follow_edge(conn, run, &attempt.branch_id, edge)?;
+            // Only a settled branch group can release a join. In particular,
+            // an executor cannot replay a previous group's aggregate as input.
+            if graph.nodes.iter().any(|node| {
+                node.node_key == next.node_key
+                    && matches!(node.config, crate::workflow::def::NodeConfig::Join(_))
+            }) {
+                return Err(WorkflowRunError::InvalidPinnedGraph);
+            }
             insert_ready_attempt(conn, run, &next, output.as_deref(), now)?;
             touch_run(conn, &run.run_id, now)
         }
@@ -450,14 +470,23 @@ fn follow_edge(
         )?)?;
     }
 
+    next_attempt(conn, run, branch_id, route.target)
+}
+
+fn next_attempt(
+    conn: &Connection,
+    run: &RunRecord,
+    branch_id: &str,
+    target: &str,
+) -> Result<NodeAttempt, WorkflowRunError> {
     let last_attempt: i64 = conn.query_row(
         "SELECT COALESCE(MAX(attempt), 0) FROM node_runs
          WHERE run_id = ?1 AND node_key = ?2 AND branch_id = ?3",
-        params![run.run_id, route.target, branch_id],
+        params![run.run_id, target, branch_id],
         |row| row.get(0),
     )?;
     Ok(NodeAttempt {
-        node_key: route.target.to_owned(),
+        node_key: target.to_owned(),
         branch_id: branch_id.to_owned(),
         attempt: last_attempt
             .checked_add(1)

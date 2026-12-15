@@ -1,5 +1,7 @@
 //! Pure transitions for a workflow run pinned to one definition version.
 
+pub(crate) mod branches;
+
 use super::def::{EndOutcome, NodeConfig, NodeKind, WorkflowEdge, WorkflowGraph};
 use super::validate::{ports, DEFAULT_PORT};
 use crate::store::runs::{NodeRunStatus, RunStatus};
@@ -82,8 +84,10 @@ pub(crate) enum SettlementRoute<'a> {
     Follow(&'a WorkflowEdge),
 }
 
+#[derive(Debug)]
 pub(crate) enum RouteError {
     InvalidGraph,
+    MissingItems,
     InvalidOutputPort,
 }
 

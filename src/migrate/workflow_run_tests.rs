@@ -239,3 +239,101 @@ fn add_traversal(
 fn first_edge(conn: &Connection, def_id: &str) -> String {
     conn.query_row("SELECT edge_id FROM workflow_edges WHERE def_id = ?1 AND version = 1 ORDER BY edge_id LIMIT 1", [def_id], |row| row.get(0)).unwrap()
 }
+
+const ADD_GROUP: &str = "INSERT INTO branch_groups
+    (run_id, def_id, def_version, source_node, parent_branch_id, source_attempt,
+     join_node, max_concurrency)
+    VALUES ('r', 'legacy-app', 1, 'design', 'main', ?1, 'review', 2)";
+
+const ADD_TOKEN: &str = "INSERT INTO branch_tokens
+    (group_id, run_id, branch_id, ordinal, edge_id, target_node, input_json, status)
+    VALUES (?1, ?2, ?3, ?4, 'design-approved', 'build', '42', 'pending')";
+
+#[test]
+fn workflow_branch_tokens_upgrade_and_replay_preserve_pending_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ember.db");
+    let mut conn = fixture(&path);
+    let previous = MIGRATIONS.partition_point(|migration| migration.version < 10);
+    assert_eq!(MIGRATIONS[previous - 1].version, 9);
+    run_with_migrations(&mut conn, &MIGRATIONS[..previous]).unwrap();
+    add_run(&conn, "r", "legacy-app", 1).unwrap();
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 1).unwrap();
+
+    run(&mut conn).unwrap();
+    conn.execute(ADD_GROUP, [1]).unwrap();
+    let group = conn.last_insert_rowid();
+    conn.execute(ADD_TOKEN, params![group, "r", "b0", 0])
+        .unwrap();
+    let changes = conn.total_changes();
+    conn.execute_batch(MIGRATIONS[previous].sql).unwrap();
+    run(&mut conn).unwrap();
+    assert_eq!(conn.total_changes(), changes);
+    drop(conn);
+
+    let mut reopened = fixture(&path);
+    run(&mut reopened).unwrap();
+    let pending = reopened
+        .query_row(
+            "SELECT COUNT(*) FROM branch_tokens JOIN branch_groups USING (group_id,run_id)
+             WHERE status = 'pending' AND branch_id = 'b0' AND input_json = '42'
+             AND edge_id = 'design-approved' AND target_node = 'build'
+             AND result IS NULL AND max_concurrency = 2",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 1);
+    assert!(!reopened
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .exists([])
+        .unwrap());
+}
+
+#[test]
+fn workflow_branch_groups_bind_each_traversal_to_its_run_and_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = fixture(&dir.path().join("ember.db"));
+    run(&mut conn).unwrap();
+    for id in ["r", "other"] {
+        add_run(&conn, id, "legacy-app", 1).unwrap();
+    }
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 1).unwrap();
+    conn.execute(ADD_GROUP, [1]).unwrap();
+    let first = conn.last_insert_rowid();
+    assert!(conn.execute(ADD_GROUP, [1]).is_err());
+    assert!(conn.execute(ADD_GROUP, [2]).is_err());
+    for assignment in [
+        "join_node = 'missing'",
+        "parent_branch_id = 'missing'",
+        "def_id = 'legacy-service'",
+        "max_concurrency = 0",
+        "max_concurrency = 1.5",
+        "result = 'pending'",
+    ] {
+        assert!(
+            conn.execute(&format!("UPDATE branch_groups SET {assignment}"), [])
+                .is_err(),
+            "{assignment}"
+        );
+    }
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 2).unwrap();
+    conn.execute(ADD_GROUP, [2]).unwrap();
+    let second = conn.last_insert_rowid();
+    let add = |group: i64, run: &str, branch: &str, ordinal: i64| {
+        conn.execute(ADD_TOKEN, params![group, run, branch, ordinal])
+    };
+    add(first, "r", "b0", 0).unwrap();
+    assert!(add(first, "other", "different", 1).is_err());
+    assert!(add(first, "r", "different", 0).is_err());
+    assert!(add(second, "r", "b0", 0).is_err());
+    assert!(add(second, "r", "b1", -1).is_err());
+    add(second, "r", "b1", 0).unwrap();
+    assert!(conn
+        .execute("UPDATE branch_tokens SET target_node = NULL", [])
+        .is_err());
+    assert!(conn
+        .execute("UPDATE branch_tokens SET status = 'unknown'", [])
+        .is_err());
+}

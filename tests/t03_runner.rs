@@ -655,3 +655,9 @@ fn routed_readiness_failure_rolls_back_settlement_count_and_next_attempt() {
     assert_eq!(events(&db).len(), before + 1);
     begin_attempt(&db, "qa", 1, 80);
 }
+
+#[path = "t03_runner/branches.rs"]
+mod branches;
+
+#[path = "t03_runner/rejoin.rs"]
+mod rejoin;
