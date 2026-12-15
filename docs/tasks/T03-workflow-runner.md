@@ -104,6 +104,44 @@ then sets the run's terminal status and finish time. An escalated outcome
 also commits one durable `run.escalated` event. Channel delivery belongs to
 T12.
 
+### Branches and joins (step 4)
+
+[Migration 0010](../../src/migrations/0010_workflow_branch_tokens.sql)
+adds a group per fork attempt and a durable token per branch. Applying
+`node.ready` to a fork records its complete plan, including guarded edge
+targets and queued inputs, in the same transaction as the first readiness
+events. A new visit gets a fresh group. Replaying a committed event cannot
+create more branches.
+
+- `split` takes every outgoing edge in edge-ID order, including repeated
+  port labels. Each branch gets the fork input. Paths must identify a
+  single first join. A direct edge to it settles without an executor.
+- `foreach` resolves a list from `{{run.input.tasks}}` or a predecessor
+  such as `{{nodes.plan.output.tasks}}`. Each item becomes the raw JSON
+  input of its own branch in list order. The `done` edge targets the join
+  and contributes no extra token. The parent traverses the `item` edge
+  once per nonempty list. Branch-internal edges have separate counters.
+- The group pins a positive integer `max_concurrency` from run settings,
+  then definition settings, falling back to dispatcher concurrency.
+  Ready and running branches occupy slots through intermediate nodes.
+  A settlement admits the next pending token in order.
+- `all` waits for every token. A failed attempt, a `fail` port or an
+  unsuccessful terminal outcome marks the branch failed. `any` uses the
+  first settlement and `n` the first n settlements. Any failure among the
+  counted tokens selects `fail`. Empty `all` succeeds. An impossible
+  quorum fails.
+- After a decision, pending and ready leftovers are cancelled immediately.
+  Each running executor gets one durable `node.cancel_requested` event.
+  Its next completion or failure acknowledges cancellation. Only then,
+  when all tokens have settled, can the parent queue one join attempt.
+  Applying its readiness event routes `ok` or `fail` with the group ID
+  and ordered branch statuses and outputs. An ordinary main-branch edge
+  cannot replay a prior group to release another join.
+
+This slice supports sequential and repeated groups. Nested forks and
+ambiguous joins are rejected. Daemon delivery of executor interrupts,
+step controls and run-level cancellation belong to later T03 steps.
+
 ### Executor contract
 
 ```rust

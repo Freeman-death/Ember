@@ -4,7 +4,7 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-Verified against `development` at `2f554a3` on 2026-12-15.
+Verified against `development` at `b84936f` on 2026-12-15.
 
 ## How to use this ledger
 
@@ -15,11 +15,11 @@ a status entry.
 
 ## Current focus
 
-- **Next: [#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 4** — implement split, foreach and join after routing landed in [PR #78](https://github.com/Freeman-death/Ember/pull/78).
+- **[#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 4** — split, foreach and join on `codex/t03-branch-tokens`. Step 5 covers modes and run controls.
 - T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)). Finish T03 before [#30](https://github.com/Freeman-death/Ember/issues/30) T05, then [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
-- Migrations through 0009 are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
+- Step 4 uses migration 0010. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
 
 ## Phase 0 — foundations (complete)
 
