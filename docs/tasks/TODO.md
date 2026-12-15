@@ -4,7 +4,7 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-Verified against `development` at `3615947` on 2026-12-15.
+Verified against `development` at `107c301` on 2026-12-15.
 
 ## How to use this ledger
 
@@ -15,7 +15,7 @@ a status entry.
 
 ## Current focus
 
-- **Next: [#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 6** — implement basic executors and explicit failure for unsupported nodes. Steps 1–5 are merged.
+- **[#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 6** — built-in node executors on `codex/t03-node-executors`. Step 7 covers daemon integration.
 - T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)). Finish T03 before [#30](https://github.com/Freeman-death/Ember/issues/30) T05, then [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
@@ -92,7 +92,7 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 - [x] Auto/step, breakpoints, continue, rerun, skip, pause/resume and cooperative cancel ([#82](https://github.com/Freeman-death/Ember/pull/82), `3615947`)
   - All 45 runner tests passed, including single-token continuation, immutable reruns, replay after reopen and cancellation without branch refill.
   - Full native CI, [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49659519660) and 20/20 restart runs passed. Executor interrupts and timeout enforcement remain with daemon integration.
-- [ ] Real basic executors; explicit-failure `command`/`agent` stubs (no fake success)
+- [ ] Built-in start, condition and end executors, audit-only notify, explicit failures for command, agent and gate
 - [ ] Daemon handlers, `runs.status` pause backing, usage aggregation/budget pause
 - [ ] Run CLI + socket methods; no client-side orchestration
 

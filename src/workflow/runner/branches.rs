@@ -45,13 +45,13 @@ pub(crate) fn split_join<'a>(
     join.ok_or(RouteError::InvalidGraph)
 }
 
-/// Evaluate a single validated T02 reference. The caller selects the
-/// producer attempt in the enclosing traversal, never a sibling's output.
-pub(crate) fn items<E: From<RouteError>>(
+pub(crate) fn producer(reference: &str) -> Result<Option<&str>, RouteError> {
+    Ok(parse_reference(reference)?.0)
+}
+
+fn parse_reference(
     reference: &str,
-    run_input: &Value,
-    lookup: impl FnOnce(&str) -> Result<Option<Value>, E>,
-) -> Result<Vec<Value>, E> {
+) -> Result<(Option<&str>, std::str::Split<'_, char>), RouteError> {
     let path = reference
         .trim()
         .strip_prefix("{{")
@@ -61,31 +61,52 @@ pub(crate) fn items<E: From<RouteError>>(
     let key = match (parts.next(), parts.next()) {
         (Some("run"), Some("input")) => None,
         (Some("nodes"), Some(key)) if segment(key) && parts.next() == Some("output") => Some(key),
-        _ => return Err(RouteError::InvalidGraph.into()),
+        _ => return Err(RouteError::InvalidGraph),
     };
     let mut check = parts.clone();
     if !check.next().is_some_and(segment) || !check.all(segment) {
-        return Err(RouteError::InvalidGraph.into());
+        return Err(RouteError::InvalidGraph);
     }
+    Ok((key, parts))
+}
+
+/// Evaluate a single validated T02 reference. The caller selects the
+/// producer attempt in the enclosing traversal, never a sibling's output.
+pub(crate) fn reference<E: From<RouteError>>(
+    reference: &str,
+    run_input: &Value,
+    lookup: impl FnOnce(&str) -> Result<Option<Value>, E>,
+) -> Result<Option<Value>, E> {
+    let (key, parts) = parse_reference(reference)?;
     let producer;
     let mut value = match key {
         Some(name) => {
-            producer = lookup(name)?.ok_or(RouteError::MissingItems)?;
-            &producer
+            producer = lookup(name)?;
+            producer.as_ref()
         }
-        None => run_input,
+        None => Some(run_input),
     };
     for key in parts {
         value = match value {
-            Value::Array(array) => key.parse::<usize>().ok().and_then(|index| array.get(index)),
-            _ => value.get(key),
-        }
-        .ok_or(RouteError::MissingItems)?;
+            Some(Value::Array(array)) => {
+                key.parse::<usize>().ok().and_then(|index| array.get(index))
+            }
+            Some(object) => object.get(key),
+            None => break,
+        };
     }
-    value
-        .as_array()
-        .cloned()
-        .ok_or_else(|| RouteError::MissingItems.into())
+    Ok(value.cloned())
+}
+
+pub(crate) fn items<E: From<RouteError>>(
+    path: &str,
+    run_input: &Value,
+    lookup: impl FnOnce(&str) -> Result<Option<Value>, E>,
+) -> Result<Vec<Value>, E> {
+    match reference(path, run_input, lookup)? {
+        Some(Value::Array(values)) => Ok(values),
+        _ => Err(RouteError::MissingItems.into()),
+    }
 }
 
 fn segment(text: &str) -> bool {
@@ -173,6 +194,34 @@ mod tests {
         graph.edges = vec![edge("fork", "branch", "error")];
         assert!(matches!(
             split_join(&graph, "fork"),
+            Err(RouteError::InvalidGraph)
+        ));
+    }
+
+    #[test]
+    fn producer_checks_the_entire_reference_before_lookup() {
+        assert_eq!(producer("{{ run.input.flag }}").unwrap(), None);
+        assert_eq!(
+            producer("{{nodes.draft-1.output.id}}").unwrap(),
+            Some("draft-1")
+        );
+        assert!(matches!(
+            producer("{{nodes.draft-1.output.id.}}"),
+            Err(RouteError::InvalidGraph)
+        ));
+    }
+
+    #[test]
+    fn reference_distinguishes_null_from_absent_paths_and_producers() {
+        let input = json!({"values":[null,false]});
+        let read = |path: &str| reference::<RouteError>(path, &input, |_| Ok(None)).unwrap();
+        assert_eq!(read("{{run.input.values.0}}"), Some(Value::Null));
+        assert_eq!(read("{{run.input.values.1}}"), Some(json!(false)));
+        assert_eq!(read("{{run.input.values.2}}"), None);
+        assert_eq!(read("{{run.input.values.0.child}}"), None);
+        assert_eq!(read("{{nodes.absent.output.values}}"), None);
+        assert!(matches!(
+            reference("{{nodes.absent.output..bad}}", &input, |_| Ok(None)),
             Err(RouteError::InvalidGraph)
         ));
     }

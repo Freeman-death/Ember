@@ -180,19 +180,40 @@ planned for step 8.
   without routing or refilling slots. Interrupt delivery and timeout
   enforcement require the executor and daemon integration steps.
 
-### Executor contract
+### Built-in executors (issue #28, step 6)
 
-```rust
-#[async_trait]
-pub trait NodeExecutor {
-    fn kind(&self) -> &'static str;
-    async fn start(&self, nr: &NodeRun, ctx: &RunCtx) -> Result<StartOutcome>;
-}
-pub enum StartOutcome {
-    Completed { port: String, output: serde_json::Value },
-    Pending,                       // completion arrives as node.completed event
-}
-```
+Call `Db::execute_workflow_node` with the run, node, branch and attempt
+after admission. The store loads the pinned configuration and calls
+[`NodeExecutor::start`](../../src/workflow/executors.rs) without holding
+the SQLite lock. It checks eligibility again before committing one
+`node.completed` or `node.failed` event. The existing reducer applies
+that event and routes the result. Repeating an identical publication
+leaves the queue unchanged. A conflicting result aborts the transaction.
+
+Only running attempts on active branches can execute. A held sibling
+does not block another branch. Paused runs and cancelling branches
+cannot start new work. Split, foreach and join remain coordinated by
+the reducer.
+
+- `start` passes the attempt input through `ok`. An `end` passes it
+  through the empty port. Its pinned outcome determines the run status.
+- `condition` returns a boolean and selects `true` or `false`. The left
+  reference reads the run input or the latest successful value from
+  the current branch or its parent. A later unsuccessful attempt hides
+  an older value. Sibling outputs are never visible. Equality, inequality
+  and array membership use literal JSON values without string coercion.
+  `exists` distinguishes missing paths from explicit nulls. Other
+  comparisons fail on a missing value.
+- `notify` passes input through `ok` and records `node.notify_audit` in
+  the same transaction. The audit contains only the attempt identity.
+  No message is delivered before T12.
+- `command`, `agent` and `gate` fail explicitly without executing a
+  process, creating a thread or granting approval. T04 and T05 supply
+  these implementations. Production never substitutes a fake executor.
+
+The built-ins finish synchronously. The trait reserves `Pending` for
+a future executor that owns a durable continuation. Daemon dispatch
+and socket or CLI invocation belong to steps 7 and 8.
 
 ### Commands (control socket, CLI, channels)
 
@@ -209,9 +230,7 @@ with node statuses), `run logs <id> <node>`.
 2. Edge routing + traversal guards + `on_exhausted`.
 3. `split`, `foreach`, `join` with branch tokens.
 4. Step mode + breakpoints + `continue`/`rerun`/`skip`.
-5. Built-in executors: `start`, `condition`, `notify` (stub until T12),
-   `end`, and a `command` stub (full in T04). `agent` stub that completes from
-   a fake for tests (real in T05).
+5. Built-in executors and explicit failures as specified in issue #28 step 6.
 6. Budgets aggregation from `message_usage` by thread → run.
 7. CLI + ASCII `run graph`.
 
