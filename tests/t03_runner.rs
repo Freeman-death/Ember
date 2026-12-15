@@ -670,3 +670,9 @@ mod controls;
 
 #[path = "t03_runner/legacy_controls.rs"]
 mod legacy_controls;
+
+#[path = "t03_runner/execution.rs"]
+mod execution;
+
+#[path = "t03_runner/execution_branches.rs"]
+mod execution_branches;

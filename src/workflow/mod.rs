@@ -33,6 +33,7 @@ use std::time::Duration;
 pub mod canonical;
 pub mod def;
 pub mod errors;
+pub mod executors;
 pub mod interchange;
 pub mod manifest;
 pub(crate) mod runner;

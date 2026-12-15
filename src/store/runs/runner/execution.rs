@@ -1,0 +1,197 @@
+//! Evaluate pure built-ins outside the database lock. The reducer alone
+//! applies the queued result and advances the workflow.
+use super::*;
+use crate::store::runs::{node_run_record, NodeRunRecord};
+use crate::workflow::def::NodeConfig;
+use crate::workflow::executors::{ExecutionError, NodeExecutor, RunCtx, StartOutcome};
+use crate::workflow::runner::branches::producer;
+use std::collections::BTreeMap;
+
+struct Work {
+    attempt: NodeRunRecord,
+    config: NodeConfig,
+    input: Value,
+    run_input: Value,
+    outputs: BTreeMap<String, Value>,
+}
+
+impl Db {
+    /// Evaluate an already admitted attempt. Calling this again after a crash
+    /// cannot queue another settlement for the same identity.
+    pub async fn execute_workflow_node(
+        &self,
+        run_id: &str,
+        node_key: &str,
+        branch_id: &str,
+        attempt: i64,
+        now: i64,
+    ) -> Result<WorkflowEventApplication, WorkflowRunError> {
+        let a = NodeAttempt {
+            node_key: node_key.into(),
+            branch_id: branch_id.into(),
+            attempt,
+        };
+        let key = format!(
+            "workflow:execution:v1:{}",
+            serde_json::to_string(&(run_id, &a))?
+        );
+        let work = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let Some((run, row)) = eligible(&tx, run_id, &a)? else {
+                return Ok(WorkflowEventApplication::Unchanged);
+            };
+            let work = prepare(&tx, &run, row)?;
+            tx.commit()?;
+            work
+        };
+        let ctx = RunCtx {
+            input: &work.input,
+            run_input: &work.run_input,
+            outputs: &work.outputs,
+        };
+        let outcome = work.config.start(&work.attempt, &ctx).await;
+        self.publish_result(&a, &work, key, outcome, now)
+    }
+
+    fn publish_result(
+        &self,
+        a: &NodeAttempt,
+        work: &Work,
+        key: String,
+        outcome: Result<StartOutcome, ExecutionError>,
+        now: i64,
+    ) -> Result<WorkflowEventApplication, WorkflowRunError> {
+        let run_id = &work.attempt.run_id;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Cancellation, pause or another caller may have won the race.
+        if eligible(&tx, run_id, a)?.is_none() {
+            return Ok(WorkflowEventApplication::Unchanged);
+        }
+        let mut payload = serde_json::to_value(a)?;
+        let kind = match outcome {
+            Ok(StartOutcome::Completed { port, output }) => {
+                payload["port"] = Value::String(port);
+                payload["output"] = output;
+                NODE_COMPLETED
+            }
+            Err(error) => {
+                payload["error"] = Value::String(error.to_string());
+                NODE_FAILED
+            }
+            // These built-ins have no external owner to resume pending work.
+            Ok(StartOutcome::Pending) => return Err(WorkflowRunError::InvalidTransition),
+        };
+        let event = NewEvent::new(Some(run_id.clone()), kind, payload.to_string(), key, now);
+        let duplicate = tx.query_row(
+            "SELECT run_id IS ?2 AND kind=?3 AND payload_json=?4 FROM events WHERE dedup_key=?1",
+            params![event.dedup_key,run_id,kind,event.payload_json],
+            |row|row.get::<_,bool>(0),
+        ).optional()?;
+        match duplicate {
+            Some(true) => return Ok(WorkflowEventApplication::Unchanged),
+            Some(false) => return Err(WorkflowRunError::EventNotInserted),
+            None => {}
+        }
+        if kind == NODE_COMPLETED && matches!(work.config, NodeConfig::Notify(_)) {
+            enqueue_follow_up(&tx, run_id, "node.notify_audit", a, now)?;
+        }
+        if !matches!(enqueue_event_on(&tx, &event)?, EnqueueResult::Inserted(_)) {
+            return Err(WorkflowRunError::EventNotInserted);
+        }
+        tx.commit()?;
+        Ok(WorkflowEventApplication::Applied)
+    }
+}
+
+fn eligible(
+    conn: &Connection,
+    id: &str,
+    a: &NodeAttempt,
+) -> Result<Option<(RunRecord, NodeRunRecord)>, WorkflowRunError> {
+    let run = get_run_on(conn, id)?.ok_or(WorkflowRunError::RunMissing)?;
+    let row = conn
+        .query_row(
+            "SELECT run_id, def_id, def_version, node_key, branch_id, attempt, status,
+                port, input_json, output_json, prompt_override, role_version, thread_id,
+                error, started_at, finished_at FROM node_runs
+         WHERE run_id=?1 AND node_key=?2 AND branch_id=?3 AND attempt=?4",
+            params![id, a.node_key, a.branch_id, a.attempt],
+            node_run_record,
+        )
+        .optional()?
+        .ok_or(WorkflowRunError::NodeAttemptMissing)?;
+    match row.status {
+        NodeRunStatus::Succeeded
+        | NodeRunStatus::Failed
+        | NodeRunStatus::Skipped
+        | NodeRunStatus::Cancelled => return Ok(None),
+        NodeRunStatus::Running
+            if matches!(run.status, RunStatus::Running | RunStatus::WaitingInput) => {}
+        _ => return Err(WorkflowRunError::InvalidTransition),
+    }
+    if a.branch_id != "main"
+        && !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM branch_tokens
+         WHERE run_id=?1 AND branch_id=?2 AND status='active')",
+            params![id, a.branch_id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(WorkflowRunError::InvalidTransition);
+    }
+    Ok(Some((run, row)))
+}
+
+fn prepare(
+    conn: &Connection,
+    run: &RunRecord,
+    attempt: NodeRunRecord,
+) -> Result<Work, WorkflowRunError> {
+    let config = pinned_graph(conn, run)?
+        .nodes
+        .into_iter()
+        .find(|n| n.node_key == attempt.node_key)
+        .ok_or(WorkflowRunError::InvalidPinnedGraph)?
+        .config;
+    let mut outputs = BTreeMap::new();
+    if let NodeConfig::Condition(cfg) = &config {
+        if let Some(name) = producer(cfg.expression.left())? {
+            if let Some(value) = lookup(conn, &attempt, name)? {
+                outputs.insert(name.to_owned(), value);
+            }
+        }
+    }
+    Ok(Work {
+        input: serde_json::from_str(attempt.input_json.as_deref().unwrap_or("null"))?,
+        run_input: serde_json::from_str(&run.input_json)?,
+        attempt,
+        config,
+        outputs,
+    })
+}
+
+// Prefer the latest local attempt, including failures (missing output).
+// A child may see its parent's pre-fork history but never a sibling's.
+fn lookup(
+    conn: &Connection,
+    a: &NodeRunRecord,
+    name: &str,
+) -> Result<Option<Value>, WorkflowRunError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT CASE WHEN n.status='succeeded' THEN n.output_json END
+         FROM node_runs n WHERE n.run_id=?1 AND n.node_key=?2 AND
+         (n.branch_id=?3 OR n.branch_id IN (
+           SELECT g.parent_branch_id FROM branch_tokens b
+           JOIN branch_groups g USING(run_id,group_id)
+           WHERE b.run_id=?1 AND b.branch_id=?3))
+         ORDER BY (n.branch_id=?3) DESC,n.attempt DESC LIMIT 1",
+            params![a.run_id, name, a.branch_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw.map(|text| serde_json::from_str(&text)).transpose()?)
+}
