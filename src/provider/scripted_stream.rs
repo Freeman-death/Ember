@@ -313,24 +313,20 @@ fn continuation_chunks(result_text: &str) -> ChunkVec {
     ))
 }
 
-fn path_after_in_user(user: &str, marker: &str) -> String {
-    user[user.find(marker).unwrap_or(0) + marker.len()..]
-        .trim()
-        .trim_matches('"')
-        .to_string()
+fn path_after_in_user<'a>(user: &'a str, lower: &str, marker: &str) -> Option<&'a str> {
+    // ASCII case folding keeps byte offsets valid even after a Unicode prefix.
+    let start = lower.find(marker)? + marker.len();
+    Some(user[start..].trim().trim_matches('"'))
 }
 
-fn edit_file_chunks(ctx: &RouteContext, user: &str) -> ChunkVec {
-    // F3: diff-producing tool for approval-over-diff captures.
-    let path = path_after_in_user(user, "edit file ");
+fn edit_file_chunks(ctx: &RouteContext, path: &str) -> ChunkVec {
     ctx.tool_call_chunks(
         "edit",
         serde_json::json!({"path": path, "old_string": "fixture content for p4 shots", "new_string": "updated fixture content for p4 shots"}),
     )
 }
 
-fn write_file_chunks(ctx: &RouteContext, user: &str) -> ChunkVec {
-    let path = path_after_in_user(user, "write file ");
+fn write_file_chunks(ctx: &RouteContext, path: &str) -> ChunkVec {
     ctx.tool_call_chunks(
         "write",
         serde_json::json!({"path": path, "content": "updated fixture content for p4 shots\n"}),
@@ -344,8 +340,7 @@ fn delayed_job_chunks(ctx: &RouteContext) -> ChunkVec {
     )
 }
 
-fn read_file_chunks(ctx: &RouteContext, user: &str) -> ChunkVec {
-    let path = path_after_in_user(user, "read file ");
+fn read_file_chunks(ctx: &RouteContext, path: &str) -> ChunkVec {
     ctx.tool_call_chunks("read", serde_json::json!({"path": path}))
 }
 
@@ -359,21 +354,21 @@ fn text_reply_chunks(ctx: &RouteContext) -> ChunkVec {
 /// Generic routing when no subagent branch fires: tool-result
 /// continuation first, then the last-user keyword triggers.
 fn generic_chunks(ctx: &RouteContext) -> ChunkVec {
-    if let Some(result_text) = last_tool_result_text(&ctx.history) {
-        return continuation_chunks(&result_text);
+    if let Some(result_text) = &ctx.last_result {
+        return continuation_chunks(result_text);
     }
-    let user = ctx.last_user.to_lowercase();
-    if user.contains("edit file ") {
-        return edit_file_chunks(ctx, &user);
+    let user = ctx.last_user.to_ascii_lowercase();
+    if let Some(path) = path_after_in_user(&ctx.last_user, &user, "edit file ") {
+        return edit_file_chunks(ctx, path);
     }
-    if user.contains("write file ") {
-        return write_file_chunks(ctx, &user);
+    if let Some(path) = path_after_in_user(&ctx.last_user, &user, "write file ") {
+        return write_file_chunks(ctx, path);
     }
     if user.contains("delayed job") || user.contains("async job") {
         return delayed_job_chunks(ctx);
     }
-    if user.contains("read file ") {
-        return read_file_chunks(ctx, &user);
+    if let Some(path) = path_after_in_user(&ctx.last_user, &user, "read file ") {
+        return read_file_chunks(ctx, path);
     }
     text_reply_chunks(ctx)
 }
