@@ -67,8 +67,12 @@ pub(crate) fn reduce_attempt(
             | NodeRunStatus::Cancelled,
             _,
         )
-        | (NodeRunStatus::Running, Ready) => Some(AttemptTransition::Unchanged),
-        (NodeRunStatus::Ready, Ready) if run == RunStatus::Running => {
+        | (NodeRunStatus::Running | NodeRunStatus::AwaitingContinue, Ready) => {
+            Some(AttemptTransition::Unchanged)
+        }
+        (NodeRunStatus::Ready, Ready)
+            if matches!(run, RunStatus::Running | RunStatus::WaitingInput) =>
+        {
             Some(AttemptTransition::Begin)
         }
         (NodeRunStatus::Running, Completed { port, output }) => {

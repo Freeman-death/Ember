@@ -139,8 +139,46 @@ create more branches.
   cannot replay a prior group to release another join.
 
 This slice supports sequential and repeated groups. Nested forks and
-ambiguous joins are rejected. Daemon delivery of executor interrupts,
-step controls and run-level cancellation belong to later T03 steps.
+ambiguous joins are rejected. Daemon delivery of executor interrupts belongs to step 7.
+
+### Modes and controls (step 5)
+
+[Migration 0011](../../src/migrations/0011_workflow_controls.sql) records
+command receipts, rerun lineage and the reason each attempt is held.
+The reducer accepts trusted `user.command` queue rows scoped by the row's
+run ID. State, receipt and follow-up events commit together. A replay of
+the same row cannot release a second token. Socket and CLI commands are
+planned for step 8.
+
+- In step mode every attempt waits before starting. In auto mode a
+  `break_before` node still waits. A held attempt has status
+  `awaiting_continue` and emits `node.awaiting_continue`. The run displays
+  `waiting_input` while any attempt waits. Other branches can still settle.
+- `{"command":"continue"}` starts one held attempt in insertion order.
+  Optional `node_key` and `branch_id` select a specific attempt. When
+  several branches have the same named node, specify the branch.
+- `{"command":"mode","mode":"step"}` holds unstarted work. Switching to
+  `auto` releases only step holds. Breakpoints and rerun boundaries
+  still require an explicit decision.
+- `rerun` takes a `node_key` and optional `branch_id`, `prompt_override`
+  and positive `role_version`. It replaces the unstarted successor on
+  that branch with a fresh attempt of the selected completed node.
+  Earlier attempts keep their inputs, outputs and thread IDs. The new
+  attempt inherits the old input and any overrides that were omitted.
+  Its successor waits even in auto mode. A running executor cannot be
+  replaced, and settled siblings cannot reenter a join.
+- `skip` takes a `node_key`, optional `branch_id` and a declared `port`.
+  It routes an unstarted node with null output, without calling an
+  executor. Gates and branch coordinators cannot be skipped.
+- `pause` prevents starts while allowing running work to settle.
+  `resume` derives running or waiting state from stored attempts.
+  Dispatcher pause filtering is part of step 7.
+- `cancel` cancels held, ready and pending work and emits one
+  `node.cancel_requested` per running attempt, reusing outstanding join
+  requests. The run stays `cancelling` until every running executor
+  reports completion or failure. These reports acknowledge cancellation
+  without routing or refilling slots. Interrupt delivery and timeout
+  enforcement require the executor and daemon integration steps.
 
 ### Executor contract
 

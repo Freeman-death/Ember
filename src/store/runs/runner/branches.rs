@@ -323,7 +323,7 @@ impl Context<'_> {
         let mut stmt = self.conn.prepare(
             "SELECT n.node_key,n.branch_id,n.attempt,n.status FROM node_runs n
              JOIN branch_tokens b USING(run_id,branch_id) WHERE b.group_id=?1 AND b.status='active'
-             AND n.status IN ('ready','running') ORDER BY b.ordinal",
+             AND n.status IN ('ready','running','awaiting_continue') ORDER BY b.ordinal",
         )?;
         let attempts = stmt
             .query_map([id], |r| {
@@ -350,7 +350,11 @@ impl Context<'_> {
                 waiting += 1;
                 "cancelling"
             } else {
-                self.cancel_node(&a, "ready")?;
+                if status == NodeRunStatus::AwaitingContinue {
+                    self.cancel_node(&a, "awaiting_continue")?;
+                } else {
+                    self.cancel_node(&a, "ready")?;
+                }
                 "cancelled"
             };
             expect_changed(self.conn.execute(
@@ -401,12 +405,18 @@ impl Context<'_> {
         }
         let input = json!({"group_id":g.id,"branches":results});
         let next = next_attempt(self.conn, self.run, &g.parent, &g.join)?;
-        insert_ready_attempt(
+        let after_rerun = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_reruns WHERE run_id=?1 AND join_group_id=?2)",
+            params![self.run.run_id, g.id],
+            |row| row.get(0),
+        )?;
+        insert_attempt(
             self.conn,
             self.run,
             &next,
             Some(&input.to_string()),
             self.now,
+            after_rerun,
         )?;
         expect_changed(self.conn.execute(
             "UPDATE branch_groups SET join_attempt=?2 WHERE group_id=?1 AND join_attempt IS NULL",
@@ -478,7 +488,14 @@ pub(super) fn advance(
                 ) {
                     return Err(InvalidPinnedGraph);
                 }
-                insert_ready_attempt(conn, run, &next, output, now)?;
+                insert_attempt(
+                    conn,
+                    run,
+                    &next,
+                    output,
+                    now,
+                    controls::is_rerun(conn, run, a)?,
+                )?;
                 return touch_run(conn, &run.run_id, now);
             }
             false
@@ -489,6 +506,12 @@ pub(super) fn advance(
            SELECT 1 FROM node_runs WHERE run_id=?1 AND branch_id=?2 AND (status='failed' OR port='fail')
          ) THEN 'failed' ELSE 'succeeded' END WHERE run_id=?1 AND branch_id=?2 AND status='active'",
         params![run.run_id,a.branch_id,output,terminal_failure])?)?;
+    // Carry this rerun boundary across sibling settlement and restart.
+    conn.execute(
+        "UPDATE workflow_reruns SET join_group_id=?5
+         WHERE run_id=?1 AND node_key=?2 AND branch_id=?3 AND attempt=?4",
+        params![run.run_id, a.node_key, a.branch_id, a.attempt, id],
+    )?;
     ctx.pump(id)?;
     touch_run(conn, &run.run_id, now)
 }
