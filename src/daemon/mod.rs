@@ -28,9 +28,7 @@
 //! http-ingress`): `ember daemon --http <addr>` imports any legacy
 //! ingress ledger into the event queue and serves the same
 //! authenticated routes with the event store as the recording seam.
-//! Not here: the `runs` table (#28) — the daemon runs a registry it
-//! is given, so T02/T03 can add handler kinds without changing this
-//! process shell.
+//! Workflow handlers share the daemon's durable event queue and leases.
 
 pub mod client;
 pub mod control;
@@ -44,6 +42,7 @@ pub mod session;
 pub mod session_conn;
 pub mod snapshot;
 mod transport;
+mod workflow;
 pub mod workflow_defs;
 
 use crate::approver::Approver;
@@ -519,6 +518,8 @@ async fn run_loop(
     engine: EngineHandle,
     control: Option<ControlServer>,
 ) -> Result<DaemonExit, DaemonError> {
+    let mut registry = registry;
+    workflow::register(&mut registry);
     let dispatcher = Dispatcher::new(db.clone(), registry, config.dispatcher.clone());
     let mut sigterm = signal(SignalKind::terminate()).map_err(|_| DaemonError::Signals)?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(|_| DaemonError::Signals)?;
@@ -550,6 +551,7 @@ async fn run_loop(
         Err(_) => logger.log(Level::Error, "startup.reclaim.error", &[]),
     }
     let exit = claim_loop(
+        db,
         config,
         &dispatcher,
         logger,
@@ -591,6 +593,7 @@ enum TickOutcome {
 /// Claim/dispatch loop: one tick at a time, abandoned at the drain
 /// deadline once a stop signal has been seen.
 async fn claim_loop(
+    db: &Db,
     config: &DaemonConfig,
     dispatcher: &Dispatcher,
     logger: &mut JsonLogger,
@@ -598,7 +601,15 @@ async fn claim_loop(
     sigint: &mut Signal,
     control: Option<&ControlState>,
 ) -> Result<DaemonExit, DaemonError> {
+    let mut last_sweep = None;
     loop {
+        let now = now_unix();
+        if last_sweep != Some(now) {
+            last_sweep = Some(now);
+            if db.refresh_workflow_budgets(now).is_err() {
+                logger.log(Level::Error, "workflow.budget.error", &[]);
+            }
+        }
         match tick_with_signals(config, dispatcher, logger, sigterm, sigint, control).await? {
             TickOutcome::Processed(report) => {
                 log_report(logger, &report);

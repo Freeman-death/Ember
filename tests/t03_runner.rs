@@ -676,3 +676,10 @@ mod execution;
 
 #[path = "t03_runner/execution_branches.rs"]
 mod execution_branches;
+
+#[path = "t03_runner/budget.rs"]
+mod budget;
+
+#[cfg(unix)]
+#[path = "t03_runner/daemon.rs"]
+mod daemon;

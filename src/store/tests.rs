@@ -1162,3 +1162,97 @@ fn newest_event_window_is_scoped_before_limit_and_follow_pages_forward() {
     }
     assert_eq!(ids, [1, 2, 3, 4, 5]);
 }
+
+#[test]
+fn workflow_pause_uses_status_and_allows_settlement_without_starts() {
+    let (_dir, db) = open_test_db();
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO workflow_defs (def_id,name,created_at) VALUES ('d','d',1);
+         INSERT INTO workflow_def_versions (def_id,version,status,created_at)
+             VALUES ('d',1,'draft',1);
+         INSERT INTO workflow_nodes (def_id,version,node_key,kind) VALUES ('d',1,'s','start');
+         INSERT INTO runs (run_id,def_id,def_version,status,created_by,created_at,updated_at)
+             VALUES ('r','d',1,'waiting_input','test',1,1);
+         INSERT INTO node_runs (run_id,def_id,def_version,node_key,attempt,status)
+             VALUES ('r','d',1,'s',1,'awaiting_continue');",
+        )
+        .unwrap();
+    db.set_run_paused("r", true).unwrap();
+    assert_eq!(db.get_daemon_state("run_paused:r").unwrap(), None);
+    assert_eq!(db.paused_runs().unwrap(), ["r"]);
+    assert!(db.is_run_paused("r").unwrap());
+    for kind in ["node.ready", "node.completed", "user.command"] {
+        db.enqueue_event(&NewEvent::new(Some("r".into()), kind, "{}", kind, 1))
+            .unwrap();
+    }
+    let (claimed, skipped) = db.claim_eligible(3, 2, 30, |_| true).unwrap();
+    assert_eq!(skipped, 1);
+    assert_eq!(
+        claimed.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        ["node.completed", "user.command"]
+    );
+    db.set_daemon_state("run_paused:r", "1").unwrap();
+    db.set_run_paused("r", false).unwrap();
+    assert_eq!(
+        db.get_run("r").unwrap().unwrap().status,
+        super::runs::RunStatus::WaitingInput
+    );
+    assert_eq!(
+        db.get_daemon_state("run_paused:r").unwrap().as_deref(),
+        Some("1")
+    );
+    assert!(!db.is_run_paused("r").unwrap());
+    assert!(db.paused_runs().unwrap().is_empty());
+}
+
+#[test]
+fn socket_resume_cannot_bypass_wall_clock_limit() {
+    let (_dir, db) = open_test_db();
+    db.lock().unwrap().execute_batch(
+        r#"INSERT INTO workflow_defs (def_id,name,created_at) VALUES ('d','d',1);
+         INSERT INTO workflow_def_versions (def_id,version,status,created_at)
+             VALUES ('d',1,'draft',1);
+         INSERT INTO runs (run_id,def_id,def_version,status,created_by,created_at,updated_at,settings_json)
+             VALUES ('r','d',1,'paused','test',1,1,'{"max_wall_clock":1}');"#,
+    ).unwrap();
+    assert_eq!(db.apply_run_pause("r", false).unwrap(), Some(true));
+    assert!(db.is_run_paused("r").unwrap());
+    assert_eq!(db.get_daemon_state("run_paused:r").unwrap(), None);
+}
+
+#[tokio::test]
+async fn workflow_pause_after_claim_preserves_ready_for_resume() {
+    let (_dir, db) = open_test_db();
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO workflow_defs (def_id,name,created_at) VALUES ('d','d',1);
+         INSERT INTO workflow_def_versions (def_id,version,status,created_at)
+             VALUES ('d',1,'draft',1);
+         INSERT INTO workflow_nodes (def_id,version,node_key,kind) VALUES ('d',1,'s','start');
+         INSERT INTO runs (run_id,def_id,def_version,status,created_by,created_at,updated_at)
+             VALUES ('r','d',1,'running','test',1,1);
+         INSERT INTO node_runs (run_id,def_id,def_version,node_key,attempt,status)
+             VALUES ('r','d',1,'s',1,'ready');",
+        )
+        .unwrap();
+    db.enqueue_event(&NewEvent::new(
+        Some("r".into()),
+        "node.ready",
+        r#"{"node_key":"s","branch_id":"main","attempt":1}"#,
+        "start",
+        1,
+    ))
+    .unwrap();
+    let id = db.claim_batch(1, 2, 30).unwrap()[0].id;
+    db.set_run_paused("r", true).unwrap();
+    db.dispatch_workflow_ready(id, 3).await.unwrap();
+    db.set_run_paused("r", false).unwrap();
+    let claimed = db.claim_batch(1, 4, 30).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, id);
+    assert_eq!(claimed[0].attempts, 0);
+    assert_eq!(db.list_node_runs("r").unwrap()[0].started_at, None);
+}

@@ -2,6 +2,8 @@
 
 mod runner;
 
+pub(super) use runner::refresh_run_budget;
+
 pub use runner::{NewWorkflowRun, WorkflowEventApplication, WorkflowRunError};
 
 use super::{Db, SqliteStoreError};

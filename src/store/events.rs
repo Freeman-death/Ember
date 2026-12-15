@@ -48,6 +48,7 @@ use super::{Db, SqliteStoreError};
 use rusqlite::{params, OptionalExtension};
 
 mod enqueue;
+mod pause;
 pub(super) use enqueue::enqueue_event_on;
 
 pub const EVENT_STATUS_PENDING: &str = "pending";
@@ -382,13 +383,17 @@ impl Db {
         let mut skipped = 0;
         {
             let mut stmt = tx.prepare(
-                "SELECT id,run_id FROM events WHERE status='pending' AND available_at<=?1
+                "SELECT id,run_id,
+                 kind IN ('node.completed','node.failed','user.command','node.cancel_requested',
+                     'run.budget_paused','run.escalated','node.awaiting_continue','node.notify_audit')
+                 AND EXISTS (SELECT 1 FROM runs WHERE runs.run_id=events.run_id)
+                 FROM events WHERE status='pending' AND available_at<=?1
                  ORDER BY available_at,id",
             )?;
             let mut rows = stmt.query([now])?;
             while ids.len() < limit {
                 let Some(row) = rows.next()? else { break };
-                if paused(row.get::<_, Option<String>>(1)?.as_deref()) {
+                if paused(row.get::<_, Option<String>>(1)?.as_deref()) && !row.get::<_, bool>(2)? {
                     skipped += 1;
                 } else {
                     ids.push(row.get::<_, i64>(0)?);
@@ -530,15 +535,6 @@ impl Db {
         Ok(())
     }
 
-    // ---- pause flags (daemon_state) ----
-    //
-    // `global_paused` is the card's daemon_state key. Run-level pause
-    // has no `runs` table until T03 (whose `runs.status='paused'` the
-    // slice-5 control commands will own), so slice 3 records it as
-    // `run_paused:<run_id>` keys in the same table; the dispatcher
-    // only reads these helpers, so swapping the backing store when
-    // T03 lands does not change dispatcher behaviour.
-
     /// True when the `global_paused` daemon_state key is set ("1"/"true").
     pub fn is_global_paused(&self) -> Result<bool, SqliteStoreError> {
         Ok(daemon_state_truthy(
@@ -550,38 +546,31 @@ impl Db {
         self.set_daemon_state("global_paused", if paused { "1" } else { "0" })
     }
 
-    /// True when `run_paused:<run_id>` is set ("1"/"true").
+    /// An existing workflow always takes precedence over a stale legacy key.
     pub fn is_run_paused(&self, run_id: &str) -> Result<bool, SqliteStoreError> {
-        Ok(daemon_state_truthy(
-            self.get_daemon_state(&format!("run_paused:{run_id}"))?
-                .as_deref(),
-        ))
+        Ok(self.lock()?.query_row(
+            "SELECT COALESCE((SELECT status='paused' FROM runs WHERE run_id=?1),
+              EXISTS (SELECT 1 FROM daemon_state WHERE key='run_paused:'||?1 AND value IN ('1','true')))",
+            [run_id], |r| r.get(0),
+        )?)
     }
 
     pub fn set_run_paused(&self, run_id: &str, paused: bool) -> Result<(), SqliteStoreError> {
-        self.set_daemon_state(
-            &format!("run_paused:{run_id}"),
-            if paused { "1" } else { "0" },
-        )
+        self.apply_run_pause(run_id, paused).map(|_| ())
     }
 
-    /// Every run currently paused (`run_paused:<run_id>` set truthy).
-    /// Read-only view for the control socket's `status`.
+    /// Single snapshot for the dispatcher and the control socket.
     pub fn paused_runs(&self) -> Result<Vec<String>, SqliteStoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT key FROM daemon_state WHERE key LIKE 'run_paused:%' AND value IN ('1','true')",
+            "SELECT run_id FROM runs WHERE status='paused'
+             UNION ALL SELECT substr(key,12) FROM daemon_state
+             WHERE key GLOB 'run_paused:*' AND value IN ('1','true')
+               AND NOT EXISTS (SELECT 1 FROM runs WHERE run_id=substr(key,12))
+             ORDER BY 1",
         )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let key = row?;
-            if let Some(run_id) = key.strip_prefix("run_paused:") {
-                out.push(run_id.to_string());
-            }
-        }
-        out.sort();
-        Ok(out)
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     // ---- read-only views for the control socket (T01 slice 5) ----
