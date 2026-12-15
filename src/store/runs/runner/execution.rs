@@ -195,3 +195,58 @@ fn lookup(
         .flatten();
     Ok(raw.map(|text| serde_json::from_str(&text)).transpose()?)
 }
+
+impl Db {
+    // A lease covers both admission and publication. On redelivery, admission
+    // may be a no-op while publication still needs to run.
+    pub(crate) async fn dispatch_workflow_ready(
+        &self,
+        event_id: i64,
+        now: i64,
+    ) -> Result<(), WorkflowRunError> {
+        let event = read_workflow_event(&*self.lock()?, event_id)?;
+        let RunnerInput::Attempt(a, AttemptEvent::Ready) = event.input else {
+            return Err(WorkflowRunError::InvalidEvent);
+        };
+        let id = &event.run_id;
+        self.apply_event(event_id, now, true)?;
+        let (status, paused, active) = self
+            .lock()?
+            .query_row(
+                "SELECT n.status, r.status='paused', r.status IN ('running','waiting_input')
+             AND (n.branch_id='main' OR b.status='active')
+             FROM node_runs n JOIN runs r USING(run_id)
+             LEFT JOIN branch_tokens b USING(run_id,branch_id)
+             WHERE n.run_id=?1 AND n.node_key=?2 AND n.branch_id=?3 AND n.attempt=?4",
+                params![id, a.node_key, a.branch_id, a.attempt],
+                |r| {
+                    Ok((
+                        r.get::<_, NodeRunStatus>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(WorkflowRunError::NodeAttemptMissing)?;
+        if (paused && status == NodeRunStatus::Running) || status == NodeRunStatus::Ready {
+            self.release_claimed_event(event_id)?;
+            return Ok(());
+        }
+        if status == NodeRunStatus::Running && active {
+            match self
+                .execute_workflow_node(id, &a.node_key, &a.branch_id, a.attempt, now)
+                .await
+            {
+                // A pause or cancellation won the race with publication.
+                Err(WorkflowRunError::InvalidTransition) => {
+                    self.release_claimed_event(event_id)?;
+                }
+                other => {
+                    other?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

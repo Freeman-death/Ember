@@ -23,8 +23,8 @@
 //!   race can never delete a successor's socket.
 //!
 //! Pause is queue filtering (T01 D5), never an event status: a
-//! `run.pause` sets the `run_paused:<run_id>` flag the dispatcher already
-//! reads, and — per the D5 strengths — asks the [`TurnRunner`] seam to
+//! workflow changes `runs.status` and lets admitted work settle. Only
+//! legacy turns use daemon_state and ask the [`TurnRunner`] seam to
 //! interrupt the active turn softly (let the in-flight tool call finish,
 //! then `Session::request_interrupt`) or hard (`--now`: cancel now and
 //! persist the interruption). The `TurnRunner` is a seam because the
@@ -573,7 +573,14 @@ async fn pause_run(
     run_id: &str,
     now: bool,
 ) -> io::Result<serde_json::Value> {
-    state.db.set_run_paused(run_id, true).map_err(internal)?;
+    if state
+        .db
+        .apply_run_pause(run_id, true)
+        .map_err(internal)?
+        .is_some()
+    {
+        return Ok(serde_json::json!({ "run_id": run_id, "paused": true, "now": now }));
+    }
     if now {
         // Hard strength: persist the interruption and cancel the turn.
         state
@@ -592,7 +599,9 @@ async fn pause_run(
 }
 
 fn resume_run(state: &Arc<ControlState>, run_id: &str) -> io::Result<serde_json::Value> {
-    state.db.set_run_paused(run_id, false).map_err(internal)?;
+    if let Some(paused) = state.db.apply_run_pause(run_id, false).map_err(internal)? {
+        return Ok(serde_json::json!({ "run_id": run_id, "paused": paused }));
+    }
     // Clear any persisted hard-pause interruption.
     state
         .db

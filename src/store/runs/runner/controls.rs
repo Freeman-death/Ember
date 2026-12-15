@@ -78,6 +78,16 @@ pub(super) fn apply(
             let a = ctx.select(node_key.as_deref(), branch_id.as_deref(), true)?;
             ctx.activate(&a)?;
             branches::begin(conn, run, &a, now)?;
+            // Continue admits one attempt directly. Persist its wakeup before
+            // acknowledging the command so a crash cannot strand running work.
+            if conn.query_row(
+                "SELECT status='running' FROM node_runs WHERE run_id=?1 AND node_key=?2
+                 AND branch_id=?3 AND attempt=?4",
+                params![run.run_id, a.node_key, a.branch_id, a.attempt],
+                |r| r.get::<_, bool>(0),
+            )? {
+                ctx.notify(NODE_READY, &a)?;
+            }
         }
         Command::Skip {
             node_key,

@@ -106,3 +106,29 @@ fn finish_if_drained(conn: &Connection, run_id: &str, now: i64) -> Result<(), Wo
         params![run_id, status, now, (!running).then_some(now)],
     )?)
 }
+
+// Built-ins own no external process or thread. Once the cancellation
+// fence is committed, publication is impossible and they can drain now.
+pub(super) fn acknowledge(
+    conn: &Connection,
+    run: &RunRecord,
+    a: &NodeAttempt,
+    now: i64,
+) -> Result<WorkflowEventApplication, WorkflowRunError> {
+    let status: NodeRunStatus = conn.query_row(
+        "SELECT status FROM node_runs WHERE run_id=?1 AND node_key=?2 AND branch_id=?3 AND attempt=?4",
+        params![run.run_id,a.node_key,a.branch_id,a.attempt], |r| r.get(0)
+    ).optional()?.ok_or(WorkflowRunError::NodeAttemptMissing)?;
+    if status == NodeRunStatus::Cancelled {
+        return Ok(WorkflowEventApplication::Unchanged);
+    }
+    if status != NodeRunStatus::Running {
+        return Err(WorkflowRunError::InvalidTransition);
+    }
+    if run.status == RunStatus::Cancelling {
+        settle(conn, run, a, now)?;
+    } else if !branches::acknowledge_cancel(conn, run, &pinned_graph(conn, run)?, a, now)? {
+        return Err(WorkflowRunError::InvalidTransition);
+    }
+    Ok(WorkflowEventApplication::Applied)
+}

@@ -132,14 +132,14 @@ create more branches.
   quorum fails.
 - After a decision, pending and ready leftovers are cancelled immediately.
   Each running executor gets one durable `node.cancel_requested` event.
-  Its next completion or failure acknowledges cancellation. Only then,
+  The daemon or a racing result acknowledges cancellation. Only then,
   when all tokens have settled, can the parent queue one join attempt.
   Applying its readiness event routes `ok` or `fail` with the group ID
   and ordered branch statuses and outputs. An ordinary main-branch edge
   cannot replay a prior group to release another join.
 
 This slice supports sequential and repeated groups. Nested forks and
-ambiguous joins are rejected. Daemon delivery of executor interrupts belongs to step 7.
+ambiguous joins are rejected.
 
 ### Modes and controls (step 5)
 
@@ -172,13 +172,11 @@ planned for step 8.
   executor. Gates and branch coordinators cannot be skipped.
 - `pause` prevents starts while allowing running work to settle.
   `resume` derives running or waiting state from stored attempts.
-  Dispatcher pause filtering is part of step 7.
+  The dispatcher keeps readiness pending during pause.
 - `cancel` cancels held, ready and pending work and emits one
   `node.cancel_requested` per running attempt, reusing outstanding join
   requests. The run stays `cancelling` until every running executor
-  reports completion or failure. These reports acknowledge cancellation
-  without routing or refilling slots. Interrupt delivery and timeout
-  enforcement require the executor and daemon integration steps.
+  acknowledges cancellation, without routing or refilling slots.
 
 ### Built-in executors (issue #28, step 6)
 
@@ -212,8 +210,34 @@ the reducer.
   these implementations. Production never substitutes a fake executor.
 
 The built-ins finish synchronously. The trait reserves `Pending` for
-a future executor that owns a durable continuation. Daemon dispatch
-and socket or CLI invocation belong to steps 7 and 8.
+a future executor that owns a durable continuation. The daemon dispatches these executors through the existing queue.
+
+### Daemon dispatch and budgets (issue #28, step 7)
+
+The daemon registers workflow handlers alongside ingress. The lease on
+`node.ready` covers admission and publication. Reclaim can finish an
+interrupted publication without advancing a completed node. A continue
+command commits the selected running attempt's readiness event alongside
+its receipt. The built-ins own no external threads. Once cancellation
+blocks publication, the daemon can acknowledge the exact attempt
+immediately. Interrupts and timeouts for live worker threads belong
+with the executor that creates them in T04/T05.
+
+The existing pause and resume socket methods use `runs.status` for
+workflows. Legacy IDs retain their daemon-state keys. Global pause
+still blocks all claims. Per-run pause permits settlement, commands,
+cancellation and audit events. A ready claim caught by pause returns
+to pending without spending a retry.
+
+Usage sums provider input and output tokens and reported USD costs
+across distinct attempt thread IDs. Missing cost stays null. Run settings
+override pinned definition settings per key. `max_wall_clock` is a
+nonnegative integer in seconds since run creation, including waits.
+`max_cost_usd` is a nonnegative number. Reaching either limit pauses
+the run and records `run.budget_paused`. The daemon checks idle runs
+once per clock second when polling, and admission and resume recheck
+limits transactionally. Resuming under an exhausted limit pauses again.
+Notifications remain durable queue records until T12.
 
 ### Commands (control socket, CLI, channels)
 

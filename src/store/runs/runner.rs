@@ -1,6 +1,8 @@
 //! Connection-scoped persistence for the pure workflow reducer.
 
 mod branches;
+mod budget;
+pub(in crate::store) use budget::refresh as refresh_run_budget;
 mod cancel;
 mod controls;
 mod execution;
@@ -53,6 +55,8 @@ pub enum WorkflowRunError {
     RunMissing,
     #[error("workflow event was not found")]
     EventMissing,
+    #[error("invalid workflow budget")]
+    InvalidBudget,
     #[error("workflow event is invalid")]
     InvalidEvent,
     #[error("workflow node attempt was not found")]
@@ -104,9 +108,10 @@ impl Db {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = get_version(&tx, run.def_id, run.def_version)?;
-        if !version.is_some_and(|version| version.status == "published") {
-            return Err(WorkflowRunError::DefinitionNotPublished);
-        }
+        let version = version
+            .filter(|v| v.status == "published")
+            .ok_or(WorkflowRunError::DefinitionNotPublished)?;
+        budget::validate(run.settings, &version.settings_json)?;
         let mode = match run.mode {
             RunMode::Auto => "auto",
             RunMode::Step => "step",
@@ -146,11 +151,58 @@ impl Db {
         event_id: i64,
         now: i64,
     ) -> Result<WorkflowEventApplication, WorkflowRunError> {
+        self.apply_event(event_id, now, false)
+    }
+
+    fn apply_event(
+        &self,
+        event_id: i64,
+        now: i64,
+        dispatch_ready: bool,
+    ) -> Result<WorkflowEventApplication, WorkflowRunError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let event = read_workflow_event(&tx, event_id)?;
         let run = get_run_on(&tx, &event.run_id)?.ok_or(WorkflowRunError::RunMissing)?;
+        // Recheck in the admission transaction, including after a long queue wait.
+        let ready = matches!(event.input, RunnerInput::Attempt(_, AttemptEvent::Ready));
+        // Capture pause under the same lock as admission. A socket resume
+        // before the dispatcher releases its claim cannot lose the wakeup.
+        if dispatch_ready && ready && run.status == RunStatus::Paused {
+            return Ok(WorkflowEventApplication::Unchanged);
+        }
+        if matches!(event.input, RunnerInput::Command(_))
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_commands WHERE event_id=?1)",
+                [event_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(WorkflowEventApplication::Unchanged);
+        }
+        let admission = ready
+            || matches!(
+                event.input,
+                RunnerInput::Command(
+                    controls::Command::Continue { .. }
+                        | controls::Command::Skip { .. }
+                        | controls::Command::Rerun { .. }
+                        | controls::Command::Mode { .. }
+                )
+            );
+        if admission
+            && matches!(run.status, RunStatus::Running | RunStatus::WaitingInput)
+            && budget::refresh(&tx, &run.run_id, now)?
+        {
+            tx.commit()?;
+            return if ready {
+                Ok(WorkflowEventApplication::Unchanged)
+            } else {
+                Err(WorkflowRunError::InvalidTransition)
+            };
+        }
         let application = match event.input {
+            RunnerInput::CancelAttempt(a) => cancel::acknowledge(&tx, &run, &a, now)?,
             RunnerInput::Command(command) => controls::apply(&tx, &run, event_id, &command, now)?,
             RunnerInput::RunStarted => apply_start(&tx, &run, now)?,
             RunnerInput::Attempt(attempt, input) => {
@@ -159,6 +211,7 @@ impl Db {
         };
         if application == WorkflowEventApplication::Applied {
             controls::sync_status(&tx, &run.run_id)?;
+            budget::refresh(&tx, &run.run_id, now)?;
         }
         tx.commit()?;
         Ok(application)
@@ -181,6 +234,7 @@ struct FailedPayload {
 }
 
 enum RunnerInput {
+    CancelAttempt(NodeAttempt),
     Command(controls::Command),
     RunStarted,
     Attempt(NodeAttempt, AttemptEvent),
@@ -212,6 +266,7 @@ fn read_workflow_event(
     let (run_id, kind, payload) = row;
     let run_id = run_id.ok_or(WorkflowRunError::InvalidEvent)?;
     let input = match kind.as_str() {
+        "node.cancel_requested" => RunnerInput::CancelAttempt(parse_payload(&payload)?),
         "user.command" => RunnerInput::Command(parse_payload(&payload)?),
         RUN_STARTED => {
             parse_payload::<StartPayload>(&payload)?;
