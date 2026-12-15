@@ -47,6 +47,12 @@ impl From<infinity_provider_protocol::Usage> for UsageExtra {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HistoryMessage {
+    pub is_user: bool,
+    pub text: String,
+}
+
 /// One presentation event from a turn in progress. Summaries follow the
 /// driver's existing 400-char truncation; full payloads stay in the
 /// store, not the event.
@@ -56,7 +62,10 @@ pub enum UiEvent {
     TextDelta(String),
     /// A tool was called. `summary` is the truncated JSON args rendering
     /// the legacy CLI printed after the tool name.
-    ToolCall { name: String, summary: String },
+    ToolCall {
+        name: String,
+        summary: String,
+    },
     /// A tool produced a result. `name` is the oldest still-pending tool
     /// call's name (empty when none is tracked); `summary` is the
     /// truncated debug rendering of the display segments; `ok` is the
@@ -73,13 +82,20 @@ pub enum UiEvent {
     /// the producer, matching the legacy `[info]` line body).
     Notice(String),
     /// A subscription event / injected thread report line.
-    SubscriptionNotice { name: String, text: String },
+    SubscriptionNotice {
+        name: String,
+        text: String,
+    },
     /// History compaction was applied mid-turn.
     CompactionApplied,
     /// A tool server requested a user choice (the v1 CLI cannot answer).
-    UserChoiceRequired { prompt: String },
+    UserChoiceRequired {
+        prompt: String,
+    },
     /// A tool server requires OAuth authorization.
-    OAuthRequired { url: String },
+    OAuthRequired {
+        url: String,
+    },
     /// One completion round finished. `ttft` is round-start →
     /// first text/tool content; `stream` is first content → round end.
     /// Both are `Duration::ZERO` when the round produced no content.
@@ -91,6 +107,9 @@ pub enum UiEvent {
     /// The turn ended (final round with no pending tool call). The
     /// legacy CLI rendered this as a single stdout newline.
     TurnFinished,
+    SessionHistory(Vec<HistoryMessage>),
+    TurnFailed(String),
+    TurnCancelled,
 }
 
 /// Consumer of [`UiEvent`]s. Object-safe by design: the driver holds one

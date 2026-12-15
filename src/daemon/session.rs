@@ -24,6 +24,8 @@
 //! daemon-owned `/dev/tty` prompt; with no driver attached, ask-mode
 //! approvals fail closed (deny).
 
+mod effects;
+
 use crate::agent::Session;
 use crate::approver::{
     bound_args_hash, squash, write_audit, write_audit_bound, Approver, Decision, PROMPT_MAX_CHARS,
@@ -454,6 +456,7 @@ impl Actor {
                     }
                 } => {
                     self.turn = None;
+                    self.interrupt.store(false, Ordering::SeqCst);
                     hub.turn_active.store(false, Ordering::SeqCst);
                     self.session = res.and_then(Result::ok).flatten();
                     if self.session.is_none() {
@@ -486,7 +489,7 @@ impl Actor {
                 let result = start_turn(&mut self.session, &mut self.turn, hub, prompt);
                 let _ = reply.send(result);
             }
-            Queued::Effect(eff) => handle_effect(&self.session, eff, hub).await,
+            Queued::Effect(eff) => self.apply_effect(eff, hub).await,
         }
         true
     }
@@ -516,12 +519,11 @@ impl Actor {
         effect: Effect,
         hub: &Arc<SessionHub>,
     ) {
-        use std::sync::atomic::Ordering;
         if !is_driver(hub, &client_id, attach_id.as_deref()) {
             return;
         }
         if matches!(effect, Effect::Interrupt) {
-            self.interrupt.store(true, Ordering::SeqCst);
+            self.interrupt_active_turn();
         } else if matches!(effect, Effect::Quit) {
             if let Some(att) = attach_id {
                 let _ = hub.clear_driver_attach(&client_id, &att);
@@ -529,7 +531,17 @@ impl Actor {
         } else if self.turn.is_some() {
             self.queued.push_back(Queued::Effect(effect));
         } else {
-            handle_effect(&self.session, effect, hub).await;
+            self.apply_effect(effect, hub).await;
+        }
+    }
+
+    async fn apply_effect(&mut self, effect: Effect, hub: &SessionHub) {
+        if effects::handle_effect(self.session.as_mut(), effect, hub).await {
+            if let Some(session) = &self.session {
+                self.root_thread_id = session.thread_id();
+                let snapshot = build_snapshot(session, false).await;
+                hub.send_snapshot(snapshot.map_err(|error| snapshot_error(&error)));
+            }
         }
     }
 
@@ -539,7 +551,6 @@ impl Actor {
         hub: &Arc<SessionHub>,
     ) -> ActorStep {
         use crate::daemon::runtime::EngineCommand;
-        use std::sync::atomic::Ordering;
         match cmd {
             EngineCommand::Status { reply } => self.status(reply),
             EngineCommand::Interrupt { now, reply } => self.interrupt_all(now, reply),
@@ -572,7 +583,7 @@ impl Actor {
                 attach_id,
             } => {
                 if is_driver(hub, &client_id, attach_id.as_deref()) {
-                    self.interrupt.store(true, Ordering::SeqCst);
+                    self.interrupt_active_turn();
                 }
             }
             EngineCommand::SessionEffect {
@@ -592,15 +603,18 @@ impl Actor {
         });
     }
 
-    fn interrupt_all(&self, now: bool, reply: oneshot::Sender<()>) {
-        use std::sync::atomic::Ordering;
-        // Both strengths set the session interrupt flag; `now` (pause
-        // --now) skips any soft wait, which has no separate path here.
-        let _ = now;
-        if let Some(s) = self.session.as_ref() {
-            s.request_interrupt();
+    // A late interrupt must never cancel the next prompt. The actor also
+    // clears the flag when it joins a turn that already finished.
+    fn interrupt_active_turn(&self) {
+        if self.turn.is_some() {
+            self.interrupt
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        self.interrupt.store(true, Ordering::SeqCst);
+    }
+
+    fn interrupt_all(&self, _now: bool, reply: oneshot::Sender<()>) {
+        // Both pause strengths target the current session turn.
+        self.interrupt_active_turn();
         let _ = reply.send(());
     }
 
@@ -639,7 +653,7 @@ impl Actor {
         match hub.set_driver(&client_id, &attach_id, stream) {
             Ok(()) => {
                 let snap = match &self.session {
-                    Some(s) => build_snapshot(s, self.turn.is_some()).await,
+                    Some(s) => build_attach_snapshot(s).await,
                     None => Ok(SessionSnapshot {
                         root_thread_id: self.root_thread_id.clone(),
                         ..Default::default()
@@ -655,6 +669,15 @@ impl Actor {
             }
         }
     }
+}
+
+async fn build_attach_snapshot(
+    session: &Session,
+) -> Result<SessionSnapshot, crate::store::SqliteStoreError> {
+    let mut snapshot = build_snapshot(session, false).await?;
+    snapshot.history = Some(session.tui_history()?);
+    snapshot.provider_notice = session.tui_provider_notice().map(str::to_owned);
+    Ok(snapshot)
 }
 
 /// Run the session actor on the engine thread until shutdown. Owns
@@ -681,96 +704,11 @@ fn start_turn(
         return Err(AttachError::Unavailable);
     };
     hub.turn_active.store(true, Ordering::SeqCst);
-    let hub2 = hub.clone();
     *turn = Some(tokio::task::spawn_local(async move {
-        if let Err(e) = session.send_and_drive(&prompt).await {
-            hub2.send_ui(UiEventWire::Notice {
-                text: format!("turn failed: {e}"),
-            });
-            hub2.send_ui(UiEventWire::TurnFinished);
-        }
+        session.send_tui_turn(&prompt).await;
         Some(session)
     }));
     Ok(())
-}
-
-/// Idle-effect handling against the daemon session. Mirrors the
-/// in-process host's `handle_idle_effect` notices/semantics exactly;
-/// notices travel as `UiEvent`s to the attached driver.
-async fn handle_effect(session: &Option<Session>, eff: Effect, hub: &Arc<SessionHub>) {
-    let notice = |text: String| {
-        hub.send_ui(UiEventWire::Notice { text });
-    };
-    match eff {
-        Effect::PersistModel {
-            provider_id,
-            model_id,
-            ..
-        } => {
-            if let Some(s) = session {
-                if let Ok(mut guard) = s.selection.lock() {
-                    guard.provider_id = provider_id.clone();
-                    guard.model_id = Some(model_id.clone());
-                }
-                s.config.update_settings(|settings| {
-                    settings.provider_id = Some(provider_id.clone());
-                    settings.model_id = Some(model_id.clone());
-                });
-            }
-        }
-        Effect::ResumeSession(id) => {
-            if let Some(s) = session {
-                s.config
-                    .update_settings(|st| st.thread_id = Some(id.clone()));
-            }
-            let short: String = id.chars().take(8).collect();
-            notice(format!(
-                "session {short} saved — restart Ember to resume it (in-process switch not supported)"
-            ));
-        }
-        Effect::NewThread => {
-            if let Some(s) = session {
-                s.config.update_settings(|st| st.thread_id = None);
-            }
-            notice(
-                "saved thread cleared — restart Ember for a new thread (history kept)".to_string(),
-            );
-        }
-        Effect::StopChild(id) => {
-            if let Some(s) = session {
-                match s.stop_child(&id, "stopped by user via /stop").await {
-                    Ok(true) => notice(format!("stopped child {id}")),
-                    Ok(false) => notice(format!("child {id} was already closed")),
-                    Err(e) => notice(format!("failed to stop child {id}: {e}")),
-                }
-            }
-        }
-        Effect::PurgeThread(id) => {
-            if let Some(s) = session {
-                match s.purge_thread_scope(&id) {
-                    Ok(_) => notice(format!("purged thread {id} (tombstoned)")),
-                    Err(e) => notice(format!("failed to purge thread {id}: {e}")),
-                }
-            }
-        }
-        Effect::ActivateSkill(name) => {
-            if let Some(s) = session {
-                match s.activate_skill_for_current_thread(&name) {
-                    Ok(true) => notice(format!(
-                        "skill {name} activated for this thread; applies from next resolve"
-                    )),
-                    Ok(false) => notice(format!("skill {name} is already active for this thread")),
-                    Err(e) => notice(format!("failed to activate skill {name}: {e}")),
-                }
-            }
-        }
-        Effect::PurgeMemory(id) => {
-            notice(format!(
-                "memory row {id}: per-row purge unavailable (no tombstone API for single rows; /purge <thread> purges a whole scope)"
-            ));
-        }
-        Effect::SendPrompt(_) | Effect::Quit | Effect::Interrupt | Effect::ApprovalDecision(_) => {}
-    }
 }
 
 /// Error code for an attach rejection (control layer mapping).

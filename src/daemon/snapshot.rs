@@ -16,11 +16,16 @@ async fn collect_model_items(session: &Session) -> (Vec<ModelItemView>, Option<u
     let selection = session.current_selection();
     let mut items: Vec<ModelItemView> = Vec::new();
     let mut context_limit: Option<usize> = None;
-    for info in session.registry.infos().to_vec() {
+    for info in session.registry.infos() {
+        if info.id == crate::provider::OPENROUTER_PROVIDER_ID
+            && crate::config::resolve_openrouter_key().is_none()
+        {
+            continue;
+        }
         let Some(provider) = session.registry.get(&info.id) else {
             continue;
         };
-        let Ok(models) = tokio::time::timeout(Duration::from_secs(15), provider.list_models())
+        let Ok(models) = tokio::time::timeout(Duration::from_secs(2), provider.list_models())
             .await
             .unwrap_or_else(|_| Err("list_models timed out".into()))
         else {
@@ -166,6 +171,8 @@ pub(crate) async fn build_snapshot(
         context_limit,
         suppress_tps: session.config.fake_model,
         turn_active,
+        history: None,
+        provider_notice: None,
         model_items,
         context_segments: breakdown
             .segments

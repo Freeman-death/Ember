@@ -6,7 +6,7 @@ fn collect_usage_lines(session: &Session, thread_id: &str) -> Vec<String> {
     let mut usage_lines: Vec<String> = Vec::new();
     if let Ok(t) = session.db.usage_for_thread(thread_id) {
         usage_lines.push(format!(
-            "this thread: {} calls · in {} tok · out {} tok · cache-read {} · reasoning {} · cost {}",
+            "this thread: {} calls · in {} tok · out {} tok · cache-read {} tok · reasoning {} tok · cost {} USD",
             t.api_calls,
             t.input_tokens,
             t.output_tokens,
@@ -18,7 +18,7 @@ fn collect_usage_lines(session: &Session, thread_id: &str) -> Vec<String> {
     if let Ok(models) = session.db.usage_by_model() {
         for m in models.iter().take(10) {
             usage_lines.push(format!(
-                "{}: {} calls · in {} tok · out {} tok · cost {}",
+                "{}: {} calls · in {} tok · out {} tok · cost {} USD",
                 if m.model.is_empty() {
                     "(unknown)"
                 } else {

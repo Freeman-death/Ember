@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::tui::events::{UiEvent, UsageExtra};
+use crate::tui::events::{HistoryMessage, UiEvent, UsageExtra};
 
 use super::{Effect, ModelPicker, Overlay, RoundRecord, TranscriptLine};
 
@@ -30,9 +30,49 @@ impl super::App {
                 stream,
             } => self.on_round_finished(usage, ttft, stream),
             UiEvent::TurnFinished => self.on_turn_finished(),
+            UiEvent::SessionHistory(messages) => self.replace_history(messages),
+            UiEvent::TurnFailed(message) => {
+                if self.input.is_empty() {
+                    self.input = self.submitted_prompt.take().unwrap_or_default();
+                    self.cursor = self.input.len();
+                }
+                self.on_turn_finished();
+                self.push_notice(message);
+            }
+            UiEvent::TurnCancelled => {
+                self.on_turn_finished();
+                self.push_notice("Cancelled".into());
+            }
         }
         self.trim_transcript();
         Vec::new()
+    }
+
+    fn replace_history(&mut self, messages: Vec<HistoryMessage>) {
+        self.transcript.clear();
+        self.history.clear();
+        self.history_draft.clear();
+        self.history_idx = None;
+        self.scroll = 0;
+        self.menu_dismissed = false;
+        self.menu_selected = 0;
+        self.thinking.clear();
+        self.rounds.clear();
+        self.last_tps = None;
+        self.last_ttft = None;
+        self.ctx_used_tokens = 0;
+        for message in messages {
+            self.transcript.push(if message.is_user {
+                self.history.push(message.text.clone());
+                TranscriptLine::User(message.text)
+            } else {
+                TranscriptLine::Assistant(message.text)
+            });
+        }
+        if let Some(prompt) = &self.submitted_prompt {
+            self.history.push(prompt.clone());
+            self.transcript.push(TranscriptLine::User(prompt.clone()));
+        }
     }
 
     fn on_text_delta(&mut self, text: String) {
@@ -46,8 +86,8 @@ impl super::App {
     fn on_tool_call_event(&mut self, name: String, summary: String) {
         self.note_first_content();
         self.transcript.push(TranscriptLine::Tool {
+            summary: tool_target(&name, &summary),
             name,
-            summary: TranscriptLine::short_summary(&summary),
             detail: summary,
             ok: None,
         });
@@ -120,6 +160,8 @@ impl super::App {
 
     fn on_turn_finished(&mut self) {
         self.busy = false;
+        self.cancelling = false;
+        self.submitted_prompt = None;
         self.awaiting_first = false;
         // Assistant segment closed: next TextDelta starts fresh.
         if matches!(self.transcript.last(), Some(TranscriptLine::Assistant(_))) {
@@ -196,4 +238,17 @@ impl super::App {
             });
         }
     }
+}
+
+fn tool_target(name: &str, summary: &str) -> String {
+    if name == "run_delayed_job" {
+        if let Some(label) = serde_json::from_str::<serde_json::Value>(summary)
+            .ok()
+            .and_then(|args| args.get("label")?.as_str().map(str::to_owned))
+        {
+            return label;
+        }
+        return String::new();
+    }
+    TranscriptLine::short_summary(summary)
 }

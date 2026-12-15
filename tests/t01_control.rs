@@ -266,7 +266,7 @@ fn request_id_and_malformed_json_handling() {
     let path = wait_for_socket(dir.path());
 
     // A good request echoes the caller's id verbatim.
-    let good = raw_roundtrip(&path, "{\"v\":2,\"id\":\"abc-123\",\"cmd\":\"status\"}\n");
+    let good = raw_roundtrip(&path, "{\"v\":3,\"id\":\"abc-123\",\"cmd\":\"status\"}\n");
     let frame: ResponseEnvelope = serde_json::from_str(good.trim_end()).expect("frame parses");
     assert_eq!(frame.id, "abc-123");
     assert!(matches!(frame.body, protocol::Response::Reply { .. }));
@@ -278,7 +278,7 @@ fn request_id_and_malformed_json_handling() {
         bad.contains("\"code\":\"bad_request\""),
         "malformed line must answer bad_request, got {bad}"
     );
-    let unknown = raw_roundtrip(&path, "{\"v\":2,\"id\":\"u1\",\"cmd\":\"nope\"}\n");
+    let unknown = raw_roundtrip(&path, "{\"v\":3,\"id\":\"u1\",\"cmd\":\"nope\"}\n");
     assert!(
         unknown.contains("\"code\":\"bad_request\""),
         "got {unknown}"
@@ -299,9 +299,24 @@ fn request_id_and_malformed_json_handling() {
     assert_eq!(frame.v, protocol::PROTOCOL_VERSION);
     assert_eq!(frame.id, "v9");
 
+    let old_tui = raw_roundtrip(
+        &path,
+        "{\"v\":2,\"id\":\"old-tui\",\"cmd\":\"session.attach\",\"client_id\":\"old\"}\n",
+    );
+    let frame: ResponseEnvelope = serde_json::from_str(&old_tui).expect("old client frame");
+    assert_eq!(frame.v, protocol::PROTOCOL_VERSION);
+    assert_eq!(frame.id, "old-tui");
+    assert!(matches!(
+        frame.body,
+        protocol::Response::Error {
+            code: protocol::ErrorCode::VersionMismatch,
+            ..
+        }
+    ));
+
     // Oversized line is rejected with payload_too_large.
     let huge = format!(
-        "{{\"v\":2,\"id\":\"big\",\"cmd\":\"{}\"}}\n",
+        "{{\"v\":3,\"id\":\"big\",\"cmd\":\"{}\"}}\n",
         "x".repeat(100_000)
     );
     let oversized = raw_roundtrip(&path, &huge);
@@ -675,7 +690,7 @@ fn non_utf8_line_gets_bad_request_and_connection_survives() {
         );
         // Same connection: a valid request is still served.
         write_half
-            .write_all(b"{\"v\":2,\"id\":\"after-utf8\",\"cmd\":\"status\"}\n")
+            .write_all(b"{\"v\":3,\"id\":\"after-utf8\",\"cmd\":\"status\"}\n")
             .await
             .expect("write valid after bad");
         write_half.flush().await.expect("flush valid");

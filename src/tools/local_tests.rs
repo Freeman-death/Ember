@@ -450,6 +450,19 @@ fn shell_timeout_kills_grandchild() {
     assert_pid_dead(grandchild, "grandchild");
 }
 
+impl LocalTools {
+    fn approve_bound(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        thread_id: &str,
+        tool_call_id: &str,
+    ) -> bool {
+        self.approve_bound_result(tool, args, thread_id, tool_call_id)
+            .is_ok()
+    }
+}
+
 /// B5: `approve_bound` binds and returns the approver's decision verbatim.
 #[test]
 fn approve_bound_allow_and_deny() {

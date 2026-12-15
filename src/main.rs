@@ -86,8 +86,7 @@ fn main() {
     let cli = match cli::args::parse_cli(&args[1..]) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("{e}");
-            cli::args::print_help();
+            eprintln!("ember: {e}. See `ember --help`.");
             std::process::exit(2);
         }
     };

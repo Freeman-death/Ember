@@ -15,6 +15,8 @@ a status entry.
 
 ## Current focus
 
+- CLI and TUI review [#40](https://github.com/Freeman-death/Ember/issues/40) is claimed on `codex/40-ux`.
+
 - T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)).
 - T03 step 3 (routing and traversal guards) is claimed on `t03-routing-guards`.
 - Follow the release dependencies in [#31](https://github.com/Freeman-death/Ember/issues/31).

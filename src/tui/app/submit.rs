@@ -11,12 +11,15 @@ fn lines_or_fallback(supplied: &[String], fallback: &str) -> Vec<String> {
 impl super::App {
     /// Confirm the selected menu row: arg-taking commands complete
     /// the input (`/stop `); others replace input and submit.
-    pub(super) fn menu_confirm(&mut self) -> Vec<Effect> {
+    pub(super) fn menu_confirm(&mut self, execute: bool) -> Vec<Effect> {
         let matches = self.menu_matches();
         let Some(cmd) = matches.get(self.menu_selected).copied() else {
             return Vec::new();
         };
         let bare = cmd.split(' ').next().unwrap_or(cmd);
+        if !(execute && bare == self.input || crate::tui::render::command_menu_can_display(self)) {
+            return Vec::new();
+        }
         self.menu_dismissed = true;
         if COMMANDS_WITH_ARGS.contains(&bare) {
             self.input = format!("{bare} ");
@@ -25,7 +28,11 @@ impl super::App {
         } else {
             self.input = bare.to_string();
             self.cursor = self.input.len();
-            self.submit()
+            if execute {
+                self.submit()
+            } else {
+                Vec::new()
+            }
         }
     }
 
@@ -42,6 +49,7 @@ impl super::App {
         };
         self.history.push(text.clone());
         self.history_idx = None;
+        self.history_draft.clear();
         self.input.clear();
         self.cursor = 0;
         self.scroll = 0;
@@ -173,6 +181,8 @@ impl super::App {
     fn send_prompt(&mut self, text: String) -> Vec<Effect> {
         self.transcript.push(TranscriptLine::User(text.clone()));
         self.busy = true;
+        self.cancelling = false;
+        self.submitted_prompt = Some(text.clone());
         self.thinking.clear();
         self.turn_started_at = Some(self.clock.now());
         self.awaiting_first = true;
@@ -185,17 +195,23 @@ impl super::App {
         if self.history.is_empty() {
             return;
         }
-        let cur = self.history_idx.unwrap_or(self.history.len());
-        let next = (cur as i32 + dir).clamp(0, self.history.len() as i32) as usize;
-        self.history_idx = if next >= self.history.len() {
-            None
+        if self.history_idx.is_none() {
+            if dir > 0 {
+                return;
+            }
+            self.history_draft.clone_from(&self.input);
+        }
+        let current = self.history_idx.unwrap_or(self.history.len());
+        let next = current
+            .saturating_add_signed(dir as isize)
+            .min(self.history.len());
+        self.history_idx = (next < self.history.len()).then_some(next);
+        if let Some(index) = self.history_idx {
+            self.input.clone_from(&self.history[index]);
         } else {
-            Some(next)
-        };
-        self.input = self
-            .history_idx
-            .map(|i| self.history[i].clone())
-            .unwrap_or_default();
+            self.input = std::mem::take(&mut self.history_draft);
+        }
+        self.menu_dismissed = true;
         self.cursor = self.input.len();
     }
 

@@ -163,7 +163,7 @@ fn skill_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {
 fn usage_lines(conn: &Connection, thread_id: &str) -> Result<Vec<String>, SqliteStoreError> {
     let totals = usage_for_thread(conn, thread_id)?;
     let mut lines = vec![format!(
-        "this thread: {} calls · in {} tok · out {} tok · cache-read {} · reasoning {} · cost {}",
+        "this thread: {} calls · in {} tok · out {} tok · cache-read {} tok · reasoning {} tok · cost {} USD",
         totals.api_calls,
         totals.input_tokens,
         totals.output_tokens,
@@ -192,7 +192,7 @@ fn usage_lines(conn: &Connection, thread_id: &str) -> Result<Vec<String>, Sqlite
     for model in models {
         let (model, calls, input, output, cost) = model?;
         lines.push(format!(
-            "{}: {} calls · in {} tok · out {} tok · cost {}",
+            "{}: {} calls · in {} tok · out {} tok · cost {} USD",
             if model.is_empty() {
                 "(unknown)"
             } else {

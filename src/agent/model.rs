@@ -50,6 +50,16 @@ pub async fn initial_selection(
     cli_provider: Option<String>,
     cli_model: Option<String>,
 ) -> ModelSelection {
+    select_model(config, registry, cli_provider, cli_model, true).await
+}
+
+pub(super) async fn select_model(
+    config: &AppConfig,
+    registry: &ProviderRegistry,
+    cli_provider: Option<String>,
+    cli_model: Option<String>,
+    resolve_catalog: bool,
+) -> ModelSelection {
     let settings = config.current_settings();
     let provider_id = initial_provider_id(
         config.fake_model,
@@ -63,7 +73,7 @@ pub async fn initial_selection(
     if model_id.is_none() && provider_id == FAKE_PROVIDER_ID {
         model_id = Some(SCRIPTED_MODEL_ID.to_string());
     }
-    if model_id.is_none() {
+    if resolve_catalog && model_id.is_none() {
         if let Some(provider) = registry.get(&provider_id) {
             if let Ok(Ok(models)) =
                 tokio::time::timeout(Duration::from_secs(20), provider.list_models()).await

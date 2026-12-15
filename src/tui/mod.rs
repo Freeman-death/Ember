@@ -11,7 +11,7 @@
 //! `docs/design/p4-showcases/SHOWCASES.md`): freestyle monochrome ONLY
 //! (no hue/orange anywhere; emphasis = inversion/bold/density), ASCII-art
 //! EMBER logo only top-left (no title/version/workspace·model line under
-//! it), bare `› ` prompt (no placeholder text), no bottom-right `/help`
+//! it), bare `› ` prompt with empty-draft guidance above, no bottom-right `/help`
 //! hint, no caption/annotation text inside any frame, ctx meter shows
 //! `0%` from session start when the limit is known (hidden when unknown),
 //! approval `esc` = deny fail-closed. These govern M2+ rendering and are
@@ -28,5 +28,5 @@ pub use app::{
     FakeClock, MemoryItem, ModelItem, RealClock, SessionItem,
 };
 pub use approver::{ApprovalSlot, TuiApprover};
-pub use events::{UiEvent, UiSink, UsageExtra};
+pub use events::{HistoryMessage, UiEvent, UiSink, UsageExtra};
 pub use render::render as render_frame;

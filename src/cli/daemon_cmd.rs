@@ -65,7 +65,7 @@ pub(crate) fn run_daemon_cli(args: &[String]) -> i32 {
     }
     let _ = foreground;
     let cli = Cli::default();
-    let app = match super::build_config(&cli) {
+    let app = match super::build_config(&cli, false) {
         Ok(app) => app,
         Err(_) => {
             // Sanitized boundary: the raw error can embed configured

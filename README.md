@@ -28,11 +28,10 @@ Hermes-style `/model` picker.
 
 ## Install / update
 
-One line — requires an authenticated `gh` CLI (the repo and its releases
-are private):
+Install the public release with curl.
 
 ```sh
-gh api repos/Freeman-death/Ember/contents/scripts/install.sh -H "Accept: application/vnd.github.raw+json" | bash
+curl -fsSL https://raw.githubusercontent.com/Freeman-death/Ember/main/scripts/install.sh | bash
 ```
 
 This downloads the latest GitHub release for your platform (macOS arm64
@@ -42,7 +41,7 @@ update. Pin a version by appending the env to the pipe — `... |
 EMBER_VERSION=v0.1.0 bash` — or install elsewhere with
 `EMBER_INSTALL_DIR=/some/dir`. Then smoke-test with `ember --doctor`.
 
-No `gh` handy? Build from source instead (see Quick start below), or
+You can also build from source instead (see Quick start below), or
 run `./scripts/install.sh` from a checkout.
 
 ## Quick start
@@ -77,6 +76,25 @@ Slash commands include `/model` (fuzzy picker
 overlay), `/context`, `/usage`, `/sessions`, `/memory`, `/status`,
 `/tools`, `/skills`, `/skill
 <name>`, `/stop <id>`, `/purge <id>`, `/new`, `/help`, `/exit`.
+
+Use Up and Down for prompt history, including from an empty draft. Page Up
+and Page Down scroll the transcript. Slash suggestions rank exact names,
+prefixes, fuzzy names and then descriptions. Tab completes a command and
+Enter runs the selected match. In an approval, arrows and page keys scroll
+the request. Esc denies it even after a resize. Enlarge the terminal if
+the controls cannot fit.
+
+Use `/sessions` to switch conversations while idle and `/new` to start a clean
+thread. Ember restores recent conversation text when reopening a thread.
+`ember --resume` delivers pending job results for the saved thread and exits.
+
+CLI parsing errors exit 2 and write short diagnostics to stderr. Use
+`ember --help` for the full usage. Choose an existing workspace directory and
+a permission mode of `ask`, `allow`, or `deny`. An unavailable terminal,
+a policy denial and an interactive refusal have distinct explanations.
+A completed chat turn can still exit successfully after a tool fails.
+The offline scripted provider preserves filename case and limits tool-result
+continuations to the triggering turn.
 
 ## How it works
 
@@ -273,9 +291,6 @@ Recorded as implemented and exercised during the P0 build (re-run
 
 ## Known limitations (v1)
 
-- `/new` clears the saved thread and takes effect on restart;
-  mid-process thread swap is not yet wired (`/sessions` states
-  restart-required honestly rather than faking an in-process switch).
 - The TUI needs a TTY on stdin+stdout; piped/non-TTY runs use the
   legacy REPL and `--once` paths (byte-identical, T7 parity). The
   numbered-list model fallback likewise only applies off-TTY.

@@ -48,7 +48,7 @@ impl PromptLayout {
 
 /// Cursor cell for the host terminal (frame coordinates), if visible.
 pub fn cursor_position(app: &App, area: Rect) -> Option<(u16, u16)> {
-    if app.overlay.is_some() || area.width == 0 || area.height == 0 {
+    if app.overlay.is_some() || app.approval.is_some() || area.width == 0 || area.height < 4 {
         return None;
     }
     let layout = PromptLayout::new(app, area.width);
@@ -101,7 +101,18 @@ pub(super) fn fmt_num(n: usize) -> String {
     out
 }
 
-pub(super) fn bottom_line(app: &App, pal: Palette, waiting: Option<&str>) -> Line<'static> {
+pub(super) fn bottom_line(
+    app: &App,
+    pal: Palette,
+    waiting: Option<&str>,
+    width: u16,
+) -> Line<'static> {
+    if app.cancelling {
+        return Line::from(Span::styled("Cancelling…", pal.white_bold()));
+    }
+    if width < 60 {
+        return compact_bottom_line(app, pal, waiting, width);
+    }
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if !app.model_label.is_empty() {
         segments.push(vec![Span::styled(
@@ -153,6 +164,40 @@ pub(super) fn bottom_line(app: &App, pal: Palette, waiting: Option<&str>) -> Lin
             spans.push(Span::styled(" · ".to_string(), pal.muted()));
         }
         spans.extend(seg);
+    }
+    Line::from(spans)
+}
+
+fn compact_bottom_line(
+    app: &App,
+    pal: Palette,
+    waiting: Option<&str>,
+    width: u16,
+) -> Line<'static> {
+    let status = if let Some(wait) = waiting {
+        format!("thinking {wait}")
+    } else if let Some(limit) = app.context_limit {
+        format!(
+            "ctx {}%",
+            app.ctx_used_tokens.saturating_mul(100) / limit as u64
+        )
+    } else {
+        String::new()
+    };
+    let width = usize::from(width);
+    if app.model_label.is_empty() || width <= width_of(&status) + 4 {
+        return Line::from(Span::styled(status, pal.muted()));
+    }
+    let reserved = if status.is_empty() {
+        0
+    } else {
+        width_of(&status) + 3
+    };
+    let model = super::wrap::wrap_plain(&app.model_label, width - reserved);
+    let label = model.first().cloned().unwrap_or_default();
+    let mut spans = vec![Span::styled(label, pal.white_bold())];
+    if !status.is_empty() {
+        spans.push(Span::styled(format!(" · {status}"), pal.muted()));
     }
     Line::from(spans)
 }

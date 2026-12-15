@@ -2,7 +2,7 @@
 //!
 //! Each wire frame is one JSON object on one line (`\n`
 //! terminated, no embedded newlines): plain JSON Lines, so a human can
-//! `printf '{"v":2,…}\n' | nc -U <socket>` and read the answer. Every
+//! `printf '{"v":3,…}\n' | nc -U <socket>` and read the answer. Every
 //! envelope carries:
 //!
 //! * `v` — the protocol version ([`PROTOCOL_VERSION`]); a client and a
@@ -21,8 +21,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Wire version. Bumped only for an incompatible envelope change.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Wire version. Incompatible envelope or streamed event changes require a bump.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Largest accepted request line, in bytes. Wider than any real
 /// command; bounds a client that never sends `\n`.
@@ -34,8 +34,8 @@ pub const MAX_CONNECTIONS: usize = 32;
 /// A request line: version + caller id + the command.
 ///
 /// Serialised flat, e.g.
-/// `{"v":2,"id":"a1","cmd":"status"}` or
-/// `{"v":2,"id":"a2","cmd":"run.pause","run_id":"r1","now":true}`.
+/// `{"v":3,"id":"a1","cmd":"status"}` or
+/// `{"v":3,"id":"a2","cmd":"run.pause","run_id":"r1","now":true}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestEnvelope {
     pub v: u32,
@@ -341,8 +341,7 @@ impl RunsListResult {
 
 // ------------------------------------------------------- TUI session wire
 
-use crate::tui::{Effect, UiEvent, UsageExtra};
-use std::time::Duration;
+use crate::tui::{Effect, HistoryMessage, UsageExtra};
 
 /// Wire form of [`UsageExtra`] (plain counts, exactly as reported).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,115 +374,8 @@ impl From<UsageWire> for UsageExtra {
     }
 }
 
-/// Wire form of one [`UiEvent`]. Durations ride as whole milliseconds
-/// (the only precision the TUI displays); every other field is exact,
-/// so a daemon-streamed turn and an in-process turn produce identical
-/// client-side `UiEvent` sequences (modulo those display durations).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum UiEventWire {
-    TextDelta {
-        text: String,
-    },
-    ToolCall {
-        name: String,
-        summary: String,
-    },
-    ToolResult {
-        name: String,
-        summary: String,
-        ok: bool,
-    },
-    ThinkingDelta {
-        text: String,
-    },
-    Notice {
-        text: String,
-    },
-    SubscriptionNotice {
-        name: String,
-        text: String,
-    },
-    CompactionApplied,
-    UserChoiceRequired {
-        prompt: String,
-    },
-    OAuthRequired {
-        url: String,
-    },
-    RoundFinished {
-        usage: Option<UsageWire>,
-        ttft_ms: u64,
-        stream_ms: u64,
-    },
-    TurnFinished,
-}
-
-impl UiEventWire {
-    pub fn from_event(ev: &UiEvent) -> Self {
-        match ev {
-            UiEvent::TextDelta(t) => UiEventWire::TextDelta { text: t.clone() },
-            UiEvent::ToolCall { name, summary } => UiEventWire::ToolCall {
-                name: name.clone(),
-                summary: summary.clone(),
-            },
-            UiEvent::ToolResult { name, summary, ok } => UiEventWire::ToolResult {
-                name: name.clone(),
-                summary: summary.clone(),
-                ok: *ok,
-            },
-            UiEvent::ThinkingDelta(t) => UiEventWire::ThinkingDelta { text: t.clone() },
-            UiEvent::Notice(t) => UiEventWire::Notice { text: t.clone() },
-            UiEvent::SubscriptionNotice { name, text } => UiEventWire::SubscriptionNotice {
-                name: name.clone(),
-                text: text.clone(),
-            },
-            UiEvent::CompactionApplied => UiEventWire::CompactionApplied,
-            UiEvent::UserChoiceRequired { prompt } => UiEventWire::UserChoiceRequired {
-                prompt: prompt.clone(),
-            },
-            UiEvent::OAuthRequired { url } => UiEventWire::OAuthRequired { url: url.clone() },
-            UiEvent::RoundFinished {
-                usage,
-                ttft,
-                stream,
-            } => UiEventWire::RoundFinished {
-                usage: usage.map(UsageWire::from),
-                ttft_ms: ttft.as_millis() as u64,
-                stream_ms: stream.as_millis() as u64,
-            },
-            UiEvent::TurnFinished => UiEventWire::TurnFinished,
-        }
-    }
-
-    pub fn to_event(self) -> UiEvent {
-        match self {
-            UiEventWire::TextDelta { text } => UiEvent::TextDelta(text),
-            UiEventWire::ToolCall { name, summary } => UiEvent::ToolCall { name, summary },
-            UiEventWire::ToolResult { name, summary, ok } => {
-                UiEvent::ToolResult { name, summary, ok }
-            }
-            UiEventWire::ThinkingDelta { text } => UiEvent::ThinkingDelta(text),
-            UiEventWire::Notice { text } => UiEvent::Notice(text),
-            UiEventWire::SubscriptionNotice { name, text } => {
-                UiEvent::SubscriptionNotice { name, text }
-            }
-            UiEventWire::CompactionApplied => UiEvent::CompactionApplied,
-            UiEventWire::UserChoiceRequired { prompt } => UiEvent::UserChoiceRequired { prompt },
-            UiEventWire::OAuthRequired { url } => UiEvent::OAuthRequired { url },
-            UiEventWire::RoundFinished {
-                usage,
-                ttft_ms,
-                stream_ms,
-            } => UiEvent::RoundFinished {
-                usage: usage.map(UsageExtra::from),
-                ttft: Duration::from_millis(ttft_ms),
-                stream: Duration::from_millis(stream_ms),
-            },
-            UiEventWire::TurnFinished => UiEvent::TurnFinished,
-        }
-    }
-}
+mod ui;
+pub use ui::UiEventWire;
 
 /// Wire form of a TUI [`Effect`] a client asks the daemon to apply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,6 +505,10 @@ pub struct SessionSnapshot {
     pub context_limit: Option<usize>,
     pub suppress_tps: bool,
     pub turn_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<HistoryMessage>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_notice: Option<String>,
     #[serde(default)]
     pub model_items: Vec<ModelItemView>,
     /// `(label, bytes)` measured `/context` sections.
@@ -684,14 +580,14 @@ mod tests {
     fn request_round_trips_flat_with_version_and_id() {
         let req = RequestEnvelope::new("a1", Request::Status);
         let line = to_line(&req).expect("serialize");
-        assert_eq!(line.trim_end(), r#"{"v":2,"id":"a1","cmd":"status"}"#);
+        assert_eq!(line.trim_end(), r#"{"v":3,"id":"a1","cmd":"status"}"#);
         let back = parse_request(line.trim_end()).expect("parse");
         assert_eq!(back, req);
     }
 
     #[test]
     fn run_pause_defaults_now_false_and_keeps_run_id() {
-        let line = r#"{"v":2,"id":"p1","cmd":"run.pause","run_id":"r1"}"#;
+        let line = r#"{"v":3,"id":"p1","cmd":"run.pause","run_id":"r1"}"#;
         let back = parse_request(line).expect("parse");
         assert_eq!(
             back.cmd,
@@ -700,7 +596,7 @@ mod tests {
                 now: false
             }
         );
-        let line = r#"{"v":2,"id":"p2","cmd":"run.pause","run_id":"r1","now":true}"#;
+        let line = r#"{"v":3,"id":"p2","cmd":"run.pause","run_id":"r1","now":true}"#;
         let back = parse_request(line).expect("parse");
         assert_eq!(
             back.cmd,
@@ -713,7 +609,7 @@ mod tests {
 
     #[test]
     fn events_tail_optional_fields_default() {
-        let back = parse_request(r#"{"v":2,"id":"e","cmd":"events.tail"}"#).expect("parse");
+        let back = parse_request(r#"{"v":3,"id":"e","cmd":"events.tail"}"#).expect("parse");
         assert_eq!(
             back.cmd,
             Request::EventsTail {
@@ -722,7 +618,7 @@ mod tests {
             }
         );
         let back =
-            parse_request(r#"{"v":2,"id":"e","cmd":"events.tail","run_id":"r","follow":true}"#)
+            parse_request(r#"{"v":3,"id":"e","cmd":"events.tail","run_id":"r","follow":true}"#)
                 .expect("parse");
         assert_eq!(
             back.cmd,
@@ -741,7 +637,7 @@ mod tests {
             "garbage is a malformed request"
         );
         assert_eq!(
-            parse_request(r#"{"v":2,"id":"x","cmd":"nope"}"#),
+            parse_request(r#"{"v":3,"id":"x","cmd":"nope"}"#),
             Err(IncomingError::Malformed),
             "unknown command is malformed"
         );
@@ -750,6 +646,15 @@ mod tests {
         assert_eq!(
             parse_request(r#"{"v":99,"id":"x","cmd":"status"}"#),
             Err(IncomingError::VersionMismatch(99))
+        );
+    }
+
+    #[test]
+    fn old_session_client_is_rejected_before_attach() {
+        let request = r#"{"v":2,"id":"old","cmd":"session.attach","client_id":"old-tui"}"#;
+        assert_eq!(
+            parse_request(request),
+            Err(IncomingError::VersionMismatch(2))
         );
     }
 

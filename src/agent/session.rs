@@ -16,10 +16,11 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use super::budget::check_budget;
-use super::children::{reconcile_children_on_startup, stop_child_on_system};
-use super::model::{build_registry, initial_selection};
+use super::children::stop_child_on_system;
+use super::interactive::{interactive_error, InteractiveControl, InteractiveModelSource};
+use super::model::{build_registry, select_model};
 use super::prompt::EmberThreadConfigSource;
-use super::supervisor::supervisor_loop;
+use super::supervisor::finalize_session_startup;
 use super::SystemSlot;
 
 /// Session-layer errors (T00b follow-up; formerly
@@ -90,12 +91,11 @@ pub struct Session {
     /// it via [`Session::set_ui_sink`] in M2. A field (not a
     /// `drive_turn` parameter) so existing call sites and the
     /// timeout-cancel-safe `drive_until_quiet` retry loop are untouched.
-    ui_sink: Box<dyn UiSink>,
-    /// TUI ctrl+c interrupt (P4 M3, §5): set by the host loop, checked
-    /// between events in `drive_turn`. Takes effect only between
-    /// events — in-flight tools are not killed and approvals already
-    /// granted stand; partial assistant text is kept.
-    interrupt: Arc<AtomicBool>,
+    pub(super) ui_sink: Box<dyn UiSink>,
+    pub(super) interactive: InteractiveControl,
+    pub(super) supervisor_root: Arc<Mutex<String>>,
+    /// Set by the host and consumed at the interactive provider boundary.
+    pub(super) interrupt: Arc<AtomicBool>,
     /// Set by `drive_turn` when an interrupt ended the turn, so
     /// `drive_until_quiet` does not wait for/drain children after it.
     interrupted_turn: Arc<AtomicBool>,
@@ -161,41 +161,6 @@ async fn attach_or_launch_root(
     Ok(h)
 }
 
-#[allow(clippy::await_holding_lock)]
-fn spawn_stop_child_control_task(
-    system_slot: SystemSlot,
-    mut stop_rx: tokio::sync::mpsc::UnboundedReceiver<tools::subagent::StopChildRequest>,
-) {
-    // Stop-child control task (T00 Q7): owns interrupt delivery
-    // on the !Send system for the process lifetime. The slot
-    // guard is held across the interrupt awaits on purpose (sole
-    // owner of the system; other slot users use try_lock)
-    // — the same discipline the former in-tool spawn_local had.
-    tokio::task::spawn_local(async move {
-        while let Some(req) = stop_rx.recv().await {
-            let present = {
-                let guard = match system_slot.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                match guard.as_ref() {
-                    Some(system) => {
-                        let tid = ThreadId::from(req.thread_id.clone());
-                        if let Ok(Some(handle)) = system.thread_handle(&tid).await {
-                            let _ = handle
-                                .send_user_text("interrupt: stop requested by parent")
-                                .await;
-                        }
-                        true
-                    }
-                    None => false,
-                }
-            };
-            let _ = req.reply.send(present);
-        }
-    });
-}
-
 #[derive(Default)]
 struct TurnDriveState {
     stats: TurnStats,
@@ -203,6 +168,7 @@ struct TurnDriveState {
     pending_tool_names: VecDeque<String>,
     round_started_at: Option<Instant>,
     first_content_at: Option<Instant>,
+    defer_finish: bool,
 }
 
 fn finish_turn_round(
@@ -236,7 +202,9 @@ fn finish_turn_round(
         stream,
     });
     if state.pending_tool_calls == 0 {
-        ui_sink.emit(UiEvent::TurnFinished);
+        if !state.defer_finish {
+            ui_sink.emit(UiEvent::TurnFinished);
+        }
         return Ok(true);
     }
     Ok(false)
@@ -280,7 +248,9 @@ fn handle_turn_event(
             ui_sink.emit(UiEvent::ToolResult { name, summary, ok });
         }
         AgentEvent::CompletionFinished { usage } => {
-            return finish_turn_round(state, usage, budget, ui_sink);
+            let finished = finish_turn_round(state, usage, budget, ui_sink);
+            state.round_started_at = None;
+            return finished;
         }
         AgentEvent::Info { text } => ui_sink.emit(UiEvent::Notice(truncate(&text, 400))),
         AgentEvent::SubscriptionEvent { name, text } => ui_sink.emit(UiEvent::SubscriptionNotice {
@@ -303,51 +273,34 @@ fn handle_turn_event(
     Ok(false)
 }
 
-#[allow(clippy::await_holding_lock)]
-async fn finalize_session_startup(
-    system_slot: &SystemSlot,
-    db: &Db,
-    config: &AppConfig,
-    root_id: &str,
-    stop_rx: tokio::sync::mpsc::UnboundedReceiver<tools::subagent::StopChildRequest>,
-) {
-    // Restart reconciliation (P1 T6): children left open by a previous
-    // process are stopped with a synthesized parent report, and
-    // closed children whose report was lost in the crash get it
-    // redelivered — exactly once across repeated restarts. The slot
-    // guard is held across the awaits on purpose (sole owner of the
-    // !Clone system; supervisor not spawned yet, so no contention).
-    if let Ok(guard) = system_slot.lock() {
-        if let Some(system) = guard.as_ref() {
-            if let Err(e) = reconcile_children_on_startup(system, db, root_id).await {
-                eprintln!("[restart] child reconciliation failed: {e}");
-            }
-        }
-    }
-    // Budget supervisor for the process lifetime. `spawn_local` (not
-    // `spawn`): `LaunchingSystem` is !Send (Rc registry), and the
-    // router itself is already a local task, so Session::start
-    // already requires a LocalSet context.
-    let slot = system_slot.clone();
-    let db_clone = db.clone();
-    let budget = config.budget.clone();
-    let root_clone = root_id.to_string();
-    tokio::task::spawn_local(async move {
-        supervisor_loop(slot, db_clone, root_clone, budget).await;
-    });
-    spawn_stop_child_control_task(system_slot.clone(), stop_rx);
-}
-
 impl Session {
-    // SystemSlot is an Arc of Mutex over the !Send/!Sync LaunchingSystem:
-    // intended — the slot never leaves the local runtime thread.
-    #[allow(clippy::arc_with_non_send_sync)]
-    #[allow(clippy::await_holding_lock)]
     pub async fn start(
         config: AppConfig,
         approver: Arc<dyn Approver>,
         cli_provider: Option<String>,
         cli_model: Option<String>,
+    ) -> Result<Session, SessionError> {
+        Self::start_session(config, approver, cli_provider, cli_model, false).await
+    }
+
+    pub async fn start_for_tui(
+        config: AppConfig,
+        approver: Arc<dyn Approver>,
+        cli_provider: Option<String>,
+        cli_model: Option<String>,
+    ) -> Result<Session, SessionError> {
+        Self::start_session(config, approver, cli_provider, cli_model, true).await
+    }
+
+    // The !Send/!Sync system slot stays on its local runtime thread.
+    #[allow(clippy::arc_with_non_send_sync)]
+    #[allow(clippy::await_holding_lock)]
+    async fn start_session(
+        config: AppConfig,
+        approver: Arc<dyn Approver>,
+        cli_provider: Option<String>,
+        cli_model: Option<String>,
+        interactive_startup: bool,
     ) -> Result<Session, SessionError> {
         let db = Db::open(&config.db_path)?;
         // Slice-6 discovery: refresh the frontmatter-only registry
@@ -358,12 +311,23 @@ impl Session {
         }
         let (registry, scripted) = build_registry(&config);
         let selection = Arc::new(Mutex::new(
-            initial_selection(&config, &registry, cli_provider, cli_model).await,
+            select_model(
+                &config,
+                &registry,
+                cli_provider,
+                cli_model,
+                !interactive_startup,
+            )
+            .await,
         ));
-        let model_source = DynamicModelSource {
-            registry: registry.clone(),
-            selection: selection.clone(),
-            db: db.clone(),
+        let interactive = InteractiveControl::default();
+        let model_source = InteractiveModelSource {
+            source: DynamicModelSource {
+                registry: registry.clone(),
+                selection: selection.clone(),
+                db: db.clone(),
+            },
+            control: interactive.clone(),
         };
         let workspace = Arc::new(tools::local::Workspace::new(config.workspace.clone()));
         // The system slot is shared with the budget supervisor and
@@ -405,7 +369,9 @@ impl Session {
                 scripted.set_root_id(&root_id);
             }
         }
-        finalize_session_startup(&system_slot, &db, &config, &root_id, stop_rx).await;
+        let supervisor_root = Arc::new(Mutex::new(root_id));
+        finalize_session_startup(&system_slot, &db, &config, supervisor_root.clone(), stop_rx)
+            .await;
         Ok(Session {
             system_slot,
             stop_sender: stop_tx,
@@ -416,6 +382,8 @@ impl Session {
             scripted,
             config,
             ui_sink: Box::new(PlainSink::stdout_stderr()),
+            interactive,
+            supervisor_root,
             interrupt: Arc::new(AtomicBool::new(false)),
             interrupted_turn: Arc::new(AtomicBool::new(false)),
         })
@@ -550,12 +518,20 @@ impl Session {
     /// client. Note `close_thread` never produces a result, so it is not
     /// counted as pending.
     pub async fn drive_turn(&mut self) -> Result<TurnStats, SessionError> {
-        let mut state = TurnDriveState::default();
+        let interactive = self
+            .interactive
+            .active_for(self.handle.thread_id().as_str())
+            .is_some();
+        let mut state = TurnDriveState {
+            defer_finish: interactive,
+            ..Default::default()
+        };
+        let mut failure = None;
         let deadline_secs = self.config.budget.turn_timeout_secs;
         let started = now_unix();
         self.interrupted_turn.store(false, Ordering::SeqCst);
         loop {
-            if self.interrupt.swap(false, Ordering::SeqCst) {
+            if !interactive && self.interrupt.swap(false, Ordering::SeqCst) {
                 // §5 interrupt: stop between events, keep partial text
                 // (already in stats/transcript and persisted per-round
                 // upstream). In-flight tools are not killed; approvals
@@ -568,13 +544,35 @@ impl Session {
                 self.ui_sink.emit(UiEvent::TurnFinished);
                 break;
             }
-            if now_unix() - started > deadline_secs {
+            if !interactive && now_unix() - started > deadline_secs {
                 return Err(format!("turn timed out after {deadline_secs}s").into());
             }
             let event = match self.handle.recv().await {
                 Some(e) => e,
                 None => return Err("agent system closed the thread event stream".into()),
             };
+            if interactive {
+                match &event {
+                    AgentEvent::Info { text } => {
+                        if let Some(message) = interactive_error(text) {
+                            // Resolve errors happen before a round starts and
+                            // have no CompletionFinished. Stream failures must
+                            // cross Infinity's history commit barrier first.
+                            if state.round_started_at.is_none() {
+                                return Err(message.into());
+                            }
+                            failure = Some(message);
+                            continue;
+                        }
+                    }
+                    AgentEvent::CompletionFinished { .. } => {
+                        if let Some(message) = failure.take() {
+                            return Err(message.into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if handle_turn_event(
                 event,
                 &mut state,
@@ -777,11 +775,4 @@ impl Session {
             system.shutdown().await;
         }
     }
-}
-
-/// Recorded usage accumulator gets the `Usage` import used even if fields
-/// change shape during development.
-#[allow(dead_code)]
-fn _usage_marker(u: Usage) -> Usage {
-    u
 }
