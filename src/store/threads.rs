@@ -35,6 +35,32 @@ impl Db {
         Ok(out)
     }
 
+    pub(crate) fn is_selectable_root(&self, id: &str) -> Result<bool, SqliteStoreError> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM threads WHERE thread_id = ?1
+             AND parent_thread_id IS NULL AND root_thread_id = thread_id
+             AND deleted_at IS NULL AND is_compaction = 0)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn recent_thread_messages(
+        &self,
+        id: &str,
+    ) -> Result<Vec<InfinityMessage>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT message_json FROM (
+                 SELECT message_json, ord FROM messages
+                 WHERE thread_id = ?1 AND json_extract(message_json, '$.kind') IN ('user','assistant')
+                 ORDER BY ord DESC LIMIT 64
+             ) ORDER BY ord",
+        )?;
+        let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
     pub fn open_children_of_root(
         &self,
         root_thread_id: &str,

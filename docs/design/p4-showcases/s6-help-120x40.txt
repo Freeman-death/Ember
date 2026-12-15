@@ -3,15 +3,15 @@
 commands                                                shortcuts
 /model                                                  enter send
 /context                                                shift+enter newline
-/usage                                                  ctrl+c stop/exit
-/sessions                                               ctrl+g thinking
-/memory                                                 ctrl+o tool detail
-/tools                                                  ctrl+l clear view
-/skills                                                 alt+m/c/u/s/r overlays
-/status                                                 esc close
-/stop <id>
-/purge <id>
-/new
+/usage                                                  up/down prompt history
+/sessions                                               pgup/pgdn scroll transcript
+/memory                                                 tab complete slash command
+/tools                                                  ctrl+c stop/exit
+/skills                                                 ctrl+g thinking
+/status                                                 ctrl+o tool detail
+/stop <id>                                              ctrl+l clear view
+/purge <id>                                             alt+m/c/u/s/r overlays
+/new                                                    esc close
 /clear
 /help
 /quit, /exit
@@ -37,4 +37,4 @@ commands                                                shortcuts
 
 
 
-esc close · full tables scroll (§5)
+esc close · ↑/↓ or PgUp/PgDn scroll

@@ -46,11 +46,38 @@ pub(crate) type SharedApp = Arc<Mutex<FrameApp>>;
 pub(crate) struct FrameApp {
     app: App,
     dirty: bool,
+    viewport: Option<Size>,
+    approval_presented: bool,
 }
 
 impl FrameApp {
     pub(crate) fn shared(app: App) -> SharedApp {
-        Arc::new(Mutex::new(Self { app, dirty: true }))
+        Arc::new(Mutex::new(Self {
+            app,
+            dirty: true,
+            viewport: None,
+            approval_presented: false,
+        }))
+    }
+
+    fn set_viewport(&mut self, size: Size) {
+        if self.viewport != Some(size) {
+            self.viewport = Some(size);
+            self.approval_presented = false;
+            self.edit().set_viewport(size.width, size.height);
+        }
+    }
+
+    fn handle_input(&mut self, input: AppInput) -> Vec<ember::tui::Effect> {
+        use crossterm::event::KeyCode;
+        let approve = matches!(
+            &input,
+            AppInput::Key(key) if matches!(key.code, KeyCode::Char('y' | 'Y'))
+        );
+        if self.app.approval_active() && approve && !self.approval_presented {
+            return Vec::new();
+        }
+        self.edit().update(input)
     }
 
     pub(crate) fn edit(&mut self) -> &mut App {
@@ -113,7 +140,9 @@ impl DrawState {
         });
         match result {
             Ok(frame) => {
+                let mut app = lock_app(shared);
                 self.last = Some((frame.area.as_size(), waiting_label));
+                app.approval_presented = app.app.approval_active();
                 Ok(true)
             }
             Err(error) => {
@@ -167,6 +196,8 @@ fn run_ui_frame(
     draw: &mut DrawState,
 ) {
     use ember::tui::Effect;
+    let size = terminal.size().unwrap_or_else(|_| Size::new(0, 0));
+    lock_app(&ctx.app).set_viewport(size);
     let mut pending_view = None;
     if let Some(slot) = &ctx.slot {
         if !ctx
@@ -187,11 +218,12 @@ fn run_ui_frame(
             guard.edit().update(AppInput::Ui(ev));
         }
         if let Some(view) = pending_view {
+            guard.approval_presented = false;
             guard.edit().show_approval(view);
         }
         // Drain queued input without blocking long.
         while let Ok(input) = input_rx.try_recv() {
-            input_effects.extend(guard.edit().update(input));
+            input_effects.extend(guard.handle_input(input));
         }
     }
     for eff in input_effects {
@@ -200,19 +232,13 @@ fn run_ui_frame(
     let _ = draw.draw(terminal, &ctx.app);
     // Wait briefly for the next input (bounds redraw latency).
     if let Ok(input) = input_rx.recv_timeout(std::time::Duration::from_millis(50)) {
-        let mut guard = lock_app(&ctx.app);
-        for eff in guard.edit().update(input) {
-            if let Effect::ApprovalDecision(allow) = eff {
-                drop(guard);
-                if let Some(slot) = &ctx.slot {
-                    slot.decide(if allow {
-                        ember::approver::Decision::Allow
-                    } else {
-                        ember::approver::Decision::Deny
-                    });
-                }
-                break;
-            }
+        let size = terminal.size().unwrap_or_else(|_| Size::new(0, 0));
+        let effects = {
+            let mut guard = lock_app(&ctx.app);
+            guard.set_viewport(size);
+            guard.handle_input(input)
+        };
+        for eff in effects {
             forward_ui_effect(eff, ctx, quit);
         }
     }
@@ -271,13 +297,9 @@ pub(crate) fn spawn_ui_thread(ctx: UiFrameCtx) -> std::thread::JoinHandle<()> {
 fn spawn_turn_task(
     mut session: Session,
     prompt: String,
-    ui_tx: std::sync::mpsc::Sender<ember::tui::UiEvent>,
 ) -> tokio::task::JoinHandle<Option<Session>> {
     tokio::task::spawn_local(async move {
-        if let Err(e) = session.send_and_drive(&prompt).await {
-            let _ = ui_tx.send(ember::tui::UiEvent::Notice(format!("turn failed: {e}")));
-            let _ = ui_tx.send(ember::tui::UiEvent::TurnFinished);
-        }
+        session.send_tui_turn(&prompt).await;
         Some(session)
     })
 }
@@ -302,7 +324,7 @@ async fn handle_incoming_effect(eff: ember::tui::Effect, ctx: &mut TuiLoopCtx<'_
             if ctx.turn.is_some() || ctx.session_opt.is_none() {
                 ctx.queued.push_back(Effect::SendPrompt(prompt));
             } else if let Some(s) = ctx.session_opt.take() {
-                *ctx.turn = Some(spawn_turn_task(s, prompt, ctx.ui_tx.clone()));
+                *ctx.turn = Some(spawn_turn_task(s, prompt));
             }
         }
         Effect::Quit => {
@@ -321,7 +343,7 @@ async fn handle_incoming_effect(eff: ember::tui::Effect, ctx: &mut TuiLoopCtx<'_
             } else {
                 handle_idle_effect(
                     other,
-                    ctx.session_opt.as_ref(),
+                    ctx.session_opt.as_mut(),
                     ctx.selection_handle,
                     ctx.config_handle,
                     ctx.ui_tx,
@@ -414,7 +436,7 @@ async fn run_tui_event_loop(
 /// Handle a non-turn effect while the session is idle (main loop).
 async fn handle_idle_effect(
     eff: ember::tui::Effect,
-    session: Option<&Session>,
+    session: Option<&mut Session>,
     selection_handle: &Arc<Mutex<ember::provider::ModelSelection>>,
     config_handle: &AppConfig,
     ui_tx: &std::sync::mpsc::Sender<ember::tui::UiEvent>,
@@ -439,23 +461,20 @@ async fn handle_idle_effect(
                 settings.model_id = Some(model_id.clone());
             });
         }
-        Effect::ResumeSession(id) => {
-            // Honesty rule (P4 §5): `thread_handle` attach exists
-            // upstream, but the Session supervisor is bound to the
-            // launch root and attach replays history into the handle
-            // stream; an in-process swap is not safe in this slice.
-            // Persist the choice and say so plainly.
-            config_handle.update_settings(|s| s.thread_id = Some(id.clone()));
-            let short: String = id.chars().take(8).collect();
-            notice(format!(
-                "session {short} saved — restart Ember to resume it (in-process switch not supported)"
-            ));
-        }
-        Effect::NewThread => {
-            config_handle.update_settings(|s| s.thread_id = None);
-            notice(
-                "saved thread cleared — restart Ember for a new thread (history kept)".to_string(),
-            );
+        effect @ (Effect::ResumeSession(_) | Effect::NewThread) => {
+            if let Some(session) = session {
+                let target = match &effect {
+                    Effect::ResumeSession(id) => Some(id.as_str()),
+                    _ => None,
+                };
+                match session.select_tui_thread(target).await {
+                    Ok(history) => {
+                        let _ = ui_tx.send(ember::tui::UiEvent::SessionHistory(history));
+                        refresh_tui_snapshots(session, app).await;
+                    }
+                    Err(error) => notice(format!("Could not switch sessions. {error}")),
+                }
+            }
         }
         Effect::StopChild(id) => {
             if let Some(s) = session {
@@ -496,7 +515,6 @@ async fn handle_idle_effect(
         }
         Effect::SendPrompt(_) | Effect::Quit | Effect::Interrupt | Effect::ApprovalDecision(_) => {}
     }
-    let _ = app;
 }
 
 #[cfg(test)]
@@ -748,3 +766,6 @@ mod redraw_tests {
         assert!(!paint(&mut draw, &mut terminal, &app));
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

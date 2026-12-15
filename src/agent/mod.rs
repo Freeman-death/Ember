@@ -5,6 +5,7 @@
 pub mod budget;
 pub mod children;
 pub mod context;
+mod interactive;
 pub mod model;
 pub mod prompt;
 pub mod session;

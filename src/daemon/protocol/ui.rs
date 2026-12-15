@@ -1,5 +1,5 @@
 use super::UsageWire;
-use crate::tui::{UiEvent, UsageExtra};
+use crate::tui::{HistoryMessage, UiEvent, UsageExtra};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -45,6 +45,13 @@ pub enum UiEventWire {
         stream_ms: u64,
     },
     TurnFinished,
+    SessionHistory {
+        messages: Vec<HistoryMessage>,
+    },
+    TurnFailed {
+        message: String,
+    },
+    TurnCancelled,
 }
 
 impl UiEventWire {
@@ -81,6 +88,13 @@ impl UiEventWire {
                 stream_ms: stream.as_millis() as u64,
             },
             UiEvent::TurnFinished => UiEventWire::TurnFinished,
+            UiEvent::SessionHistory(messages) => UiEventWire::SessionHistory {
+                messages: messages.clone(),
+            },
+            UiEvent::TurnFailed(message) => UiEventWire::TurnFailed {
+                message: message.clone(),
+            },
+            UiEvent::TurnCancelled => UiEventWire::TurnCancelled,
         }
     }
 
@@ -109,6 +123,9 @@ impl UiEventWire {
                 stream: Duration::from_millis(stream_ms),
             },
             UiEventWire::TurnFinished => UiEvent::TurnFinished,
+            UiEventWire::SessionHistory { messages } => UiEvent::SessionHistory(messages),
+            UiEventWire::TurnFailed { message } => UiEvent::TurnFailed(message),
+            UiEventWire::TurnCancelled => UiEvent::TurnCancelled,
         }
     }
 }

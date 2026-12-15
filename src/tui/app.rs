@@ -64,8 +64,11 @@ pub struct App {
     pub(crate) cursor: usize, // byte index into `input`
     pub(crate) history: Vec<String>,
     pub(crate) history_idx: Option<usize>,
+    pub(crate) history_draft: String,
     pub(crate) scroll: u16,
     pub(crate) busy: bool,
+    pub(crate) cancelling: bool,
+    pub(crate) submitted_prompt: Option<String>,
     last_ctrl_c: Option<Instant>,
     // M3 state -----------------------------------------------------
     pub(crate) context_snapshot: Option<ContextSnapshot>,
@@ -75,6 +78,8 @@ pub struct App {
     pub(crate) tools_lines: Vec<String>,
     pub(crate) skills_lines: Vec<String>,
     pub(crate) approval: Option<ApprovalView>,
+    pub(crate) approval_scroll: usize,
+    pub(crate) viewport: (u16, u16),
     pub(crate) menu_dismissed: bool,
     pub(crate) menu_selected: usize,
     /// Clock stamp of turn start (§4 TTFT), while `awaiting_first`.
@@ -106,8 +111,11 @@ impl App {
             cursor: 0,
             history: Vec::new(),
             history_idx: None,
+            history_draft: String::new(),
             scroll: 0,
             busy: false,
+            cancelling: false,
+            submitted_prompt: None,
             last_ctrl_c: None,
             context_snapshot: None,
             usage_lines: Vec::new(),
@@ -116,6 +124,8 @@ impl App {
             tools_lines: Vec::new(),
             skills_lines: Vec::new(),
             approval: None,
+            approval_scroll: 0,
+            viewport: (0, 0),
             menu_dismissed: false,
             menu_selected: 0,
             turn_started_at: None,
@@ -162,6 +172,17 @@ impl App {
     /// Raise the approval dialog (host feeds this from `TuiApprover`).
     pub fn show_approval(&mut self, view: ApprovalView) {
         self.approval = Some(view);
+        self.approval_scroll = 0;
+    }
+
+    pub fn set_viewport(&mut self, width: u16, height: u16) {
+        if self.viewport == (width, height) {
+            return;
+        }
+        self.viewport = (width, height);
+        self.approval_scroll = self
+            .approval_scroll
+            .min(crate::tui::render::approval_scroll_limit(self));
     }
 
     pub fn approval_active(&self) -> bool {
@@ -179,7 +200,7 @@ impl App {
     /// Elapsed waiting-for-first-content time (the §4 ticking TTFT
     /// timer), only while busy and before first text/tool content.
     pub fn waiting_elapsed(&self) -> Option<Duration> {
-        if self.busy && self.awaiting_first {
+        if self.busy && self.awaiting_first && !self.cancelling {
             self.turn_started_at
                 .map(|t| self.clock.now().saturating_duration_since(t))
         } else {
@@ -187,26 +208,46 @@ impl App {
         }
     }
 
-    /// Fuzzy matches for the slash-command menu over the current
-    /// input (first word only). Empty when the menu is inactive.
+    /// Rank command names before descriptions, preserving catalogue order within each rank.
     pub fn menu_matches(&self) -> Vec<&'static str> {
-        if self.menu_dismissed || !self.input.starts_with('/') || self.input.contains(' ') {
+        if !self.menu_open() {
             return Vec::new();
         }
-        let q = self.input[1..].to_lowercase();
-        COMMANDS
+        let query = self.input.to_lowercase();
+        let needle = &query[1..];
+        let mut ranked: Vec<_> = COMMANDS
             .iter()
-            .filter(|(name, desc, _)| {
-                q.is_empty()
-                    || is_subsequence(&q, &name.to_lowercase())
-                    || is_subsequence(&q, &format!("{name} {desc}").to_lowercase())
+            .filter_map(|(name, desc, _)| {
+                let bare = name.split(' ').next().unwrap_or(name);
+                let rank = if bare == query {
+                    0
+                } else if bare.starts_with(&query) {
+                    1
+                } else if is_subsequence(needle, &bare[1..]) {
+                    2
+                } else if is_subsequence(needle, desc) {
+                    3
+                } else {
+                    return None;
+                };
+                Some((rank, *name))
             })
-            .map(|(name, _, _)| *name)
-            .collect()
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        ranked.into_iter().map(|(_, name)| name).collect()
+    }
+
+    pub(crate) fn menu_open(&self) -> bool {
+        !self.menu_dismissed
+            && self.input.starts_with('/')
+            && !self.input.contains(char::is_whitespace)
+            && self.overlay.is_none()
+            && self.approval.is_none()
+            && !self.busy
     }
 
     pub fn menu_active(&self) -> bool {
-        !self.menu_matches().is_empty() && self.overlay.is_none() && !self.busy
+        !self.menu_matches().is_empty()
     }
 
     fn note_first_content(&mut self) {

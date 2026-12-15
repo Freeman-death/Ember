@@ -110,8 +110,10 @@ not open the database: they talk to the daemon over a Unix domain socket.
   file is stale and safe to replace; only the socket this process bound
   (matched by device + inode) is removed on exit.
 * Framing uses JSON Lines, one JSON object per newline-terminated line.
-  For example, `printf '{"v":2,"id":"a1","cmd":"status"}\n' | nc -U <data-dir>/ember.sock`.
-  Protocol version 2 requires upgrading the client and daemon together.
+  For example, `printf '{"v":3,"id":"a1","cmd":"status"}\n' | nc -U <data-dir>/ember.sock`.
+  Protocol version 3 adds conversation history, turn failure, and cancellation
+  events for the TUI. Upgrade the client and daemon together. Version 2
+  clients receive a version mismatch before attaching.
   The caller's `id` is echoed in every response frame. Requests are limited
   to 64 KiB per line and response lines to 128 KiB, excluding the newline.
   Missing newlines are rejected. Malformed request lines and version

@@ -41,7 +41,15 @@ pub(super) fn transcript_display_lines(
                     Some(false) => "✗",
                     None => "·",
                 };
-                let body = format!("{glyph} {name} {summary}").trim_end().to_string();
+                let body = if name == "run_delayed_job" && ok.is_none() {
+                    if summary.is_empty() {
+                        "Waiting for job".to_string()
+                    } else {
+                        format!("Waiting for job: {summary}")
+                    }
+                } else {
+                    format!("{glyph} {name} {summary}").trim_end().to_string()
+                };
                 out.extend(wrap_styled(
                     vec![Line::from(Span::styled(body, pal.muted()))],
                     width,

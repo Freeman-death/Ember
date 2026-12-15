@@ -1,6 +1,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Widget};
 
 use crate::tui::app::{App, ApprovalView};
 
@@ -8,24 +9,16 @@ use super::palette::Palette;
 use super::put_line;
 use super::wrap::{width_of, wrap_plain};
 
-fn approval_first_token(summary: &str) -> String {
-    // Derive a path/command hint: JSON args portion after the tool name.
-    let json_start = summary.find('{').unwrap_or(summary.len());
-    if json_start < summary.len() {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&summary[json_start..]) {
-            for key in ["path", "command", "file"] {
-                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                    return s.to_string();
-                }
-            }
-        }
-    }
-    if let Some(start) = summary.find('"') {
-        if let Some(end) = summary[start + 1..].find('"') {
-            return summary[start + 1..start + 1 + end].to_string();
-        }
-    }
-    String::new()
+fn approval_target(view: &ApprovalView) -> Option<(&'static str, String)> {
+    let (label, key) = match view.tool.as_str() {
+        "write" | "edit" => ("path", "path"),
+        "shell" => ("command", "command"),
+        "run_delayed_job" => ("job", "label"),
+        _ => return None,
+    };
+    let start = view.summary.find('{')?;
+    let args: serde_json::Value = serde_json::from_str(&view.summary[start..]).ok()?;
+    Some((label, args.get(key)?.as_str()?.to_owned()))
 }
 
 /// F3 (QA rework): diff preview lines derived purely from the pending
@@ -77,20 +70,17 @@ fn approval_diff_lines(view: &crate::tui::app::ApprovalView) -> Vec<String> {
 }
 
 fn approval_rows(view: &ApprovalView, pal: Palette, inner_w: usize) -> Vec<Line<'static>> {
-    let hint = approval_first_token(&view.summary);
+    let target = approval_target(view);
     let mut rows: Vec<Line<'static>> = Vec::new();
-    let line1 = if hint.is_empty() {
-        format!("approve {}?", view.tool)
-    } else {
-        format!("approve {}?  {hint}", view.tool)
-    };
+    let line1 = format!("approve {}?", view.tool);
     rows.push(Line::from(Span::styled(line1, pal.white())));
-    let line2 = if hint.is_empty() {
-        format!("tool: {}", view.tool)
-    } else {
-        format!("tool: {}   path: {hint}", view.tool)
-    };
-    rows.push(Line::from(Span::styled(line2, pal.muted())));
+    let line2 = target.map_or_else(
+        || format!("tool: {}", view.tool),
+        |(label, value)| format!("tool: {}   {label}: {value}", view.tool),
+    );
+    if width_of(&line2) <= inner_w {
+        rows.push(Line::from(Span::styled(line2, pal.muted())));
+    }
     let args_wrapped = wrap_plain(&view.summary, inner_w.saturating_sub(6).max(8));
     for (i, w) in args_wrapped.iter().enumerate() {
         let text = if i == 0 {
@@ -203,25 +193,115 @@ fn draw_approval_box(
     }
 }
 
-/// Approval dialog (S3 shape): bordered box in the transcript area,
-/// full args wrapped, `y` inverted, esc-deny fail-closed line.
-pub(super) fn render_approval(
-    buf: &mut Buffer,
-    area: Rect,
-    pal: Palette,
-    app: &App,
-    transcript_h: u16,
-) {
+fn compact_rows(view: &ApprovalView, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in approval_diff_lines(view) {
+        rows.extend(wrap_plain(&line, width));
+    }
+    rows.extend(wrap_plain(&format!("args: {}", view.summary), width));
+    rows
+}
+
+pub(super) fn approval_fits(width: u16, height: u16) -> bool {
+    width >= 24 && height >= 4
+}
+
+pub(super) fn approval_scroll_limit(view: &ApprovalView, width: u16, height: u16) -> usize {
+    if !approval_fits(width, height) {
+        return 0;
+    }
+    compact_rows(view, usize::from(width))
+        .len()
+        .saturating_sub(usize::from(height - 3))
+}
+
+fn render_compact(buf: &mut Buffer, area: Rect, pal: Palette, view: &ApprovalView, scroll: usize) {
+    Clear.render(area, buf);
+    let rows = compact_rows(view, usize::from(area.width));
+    let count = usize::from(area.height - 3);
+    let start = scroll.min(rows.len().saturating_sub(count));
+    let end = (start + count).min(rows.len());
+    let header = format!("approve {}?", view.tool);
+    put_line(
+        buf,
+        area.x,
+        area.y,
+        area.width,
+        &Line::from(Span::styled(header, pal.white_bold())),
+    );
+    for (row, line) in rows[start..end].iter().enumerate() {
+        put_line(
+            buf,
+            area.x,
+            area.y + 1 + row as u16,
+            area.width,
+            &Line::from(Span::styled(line.clone(), pal.white())),
+        );
+    }
+    let foot = if rows.len() > count {
+        format!("↑/↓ scroll {end}/{}", rows.len())
+    } else {
+        String::new()
+    };
+    put_line(
+        buf,
+        area.x,
+        area.bottom() - 2,
+        area.width,
+        &Line::from(Span::styled(foot, pal.muted())),
+    );
+    put_line(
+        buf,
+        area.x,
+        area.bottom() - 1,
+        area.width,
+        &Line::from(Span::styled("y approve · n/esc deny", pal.reversed())),
+    );
+}
+
+/// Keep decisions visible and give the arguments and diff their own scroll area when needed.
+pub(super) fn render_approval(buf: &mut Buffer, area: Rect, pal: Palette, app: &App) {
     let Some(view) = &app.approval else { return };
-    if area.width < 16 || transcript_h < 4 {
+    if area.height == 0 {
         return;
     }
-    let outer_w = (area.width as usize).saturating_sub(8).max(8);
-    let x = area.x + 4;
-    let inner_w = outer_w.saturating_sub(4).max(1);
+    if !approval_fits(area.width, area.height) {
+        put_line(
+            buf,
+            area.x,
+            area.y,
+            area.width,
+            &Line::from(Span::styled("Terminal too small", pal.white_bold())),
+        );
+        if area.height > 1 {
+            put_line(
+                buf,
+                area.x,
+                area.y + 1,
+                area.width,
+                &Line::from(Span::styled("Esc deny", pal.muted())),
+            );
+        }
+        return;
+    }
+    let outer_w = usize::from(area.width).saturating_sub(8);
+    let inner_w = outer_w.saturating_sub(4);
     let rows = approval_rows(view, pal, inner_w);
-    let dlg_h = rows.len() as u16 + 2;
-    let top = area.y + transcript_h.saturating_sub(dlg_h + 1);
+    let dlg_h = rows.len() + 2;
+    let diff_h: usize = approval_diff_lines(view)
+        .iter()
+        .map(|line| wrap_plain(line, usize::from(area.width)).len())
+        .sum();
+    if area.width < 60 || app.approval_scroll > 0 || dlg_h + diff_h > usize::from(area.height) {
+        render_compact(buf, area, pal, view, app.approval_scroll);
+        return;
+    }
+    let dlg_h = dlg_h as u16;
+    let top = area.y
+        + area
+            .height
+            .saturating_sub(dlg_h.saturating_add(1))
+            .max(diff_h as u16);
     draw_approval_diff(buf, area, pal, view, top);
     draw_approval_box(
         buf,
@@ -230,11 +310,11 @@ pub(super) fn render_approval(
         rows,
         ApprovalBoxLayout {
             outer_w,
-            x,
+            x: area.x + 4,
             inner_w,
             top,
             dlg_h,
-            transcript_h,
+            transcript_h: area.height,
         },
     );
 }

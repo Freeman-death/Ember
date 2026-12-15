@@ -19,14 +19,19 @@ pub(crate) fn tui_tty_available() -> bool {
 }
 
 async fn collect_tui_model_items(
-    session: &Session,
+    registry: &ember::provider::ProviderRegistry,
     selection: &ember::provider::ModelSelection,
 ) -> (Vec<ember::tui::ModelItem>, Option<usize>) {
     use ember::tui::{format_context_len, ModelItem};
     let mut model_items: Vec<ModelItem> = Vec::new();
     let mut context_limit: Option<usize> = None;
-    for info in session.registry.infos().to_vec() {
-        let Some(provider) = session.registry.get(&info.id) else {
+    for info in registry.infos() {
+        if info.id == ember::provider::OPENROUTER_PROVIDER_ID
+            && ember::config::resolve_openrouter_key().is_none()
+        {
+            continue;
+        }
+        let Some(provider) = registry.get(&info.id) else {
             continue;
         };
         let Ok(models) =
@@ -69,7 +74,7 @@ pub(crate) async fn run_tui(
     mut session: Session,
     approval_slot: Option<Arc<ember::tui::ApprovalSlot>>,
 ) -> (Option<Session>, i32) {
-    use ember::tui::{App, AppConfig, Effect};
+    use ember::tui::{App, AppConfig, Effect, UiEvent};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<ember::tui::UiEvent>();
@@ -85,18 +90,20 @@ pub(crate) async fn run_tui(
     let selection_handle = session.selection.clone();
     let config_handle = session.config.clone();
 
-    let (model_items, context_limit) = collect_tui_model_items(&session, &selection).await;
     let no_color = std::env::var_os("NO_COLOR").is_some();
-    let mut app = App::with_real_clock(
+    let app = App::with_real_clock(
         AppConfig {
-            model_label,
-            context_limit,
+            model_label: model_label.clone(),
+            context_limit: None,
             // F2/§4: --fake uses the scripted provider ⇒ TPS absent.
             suppress_tps: config_handle.fake_model,
         },
         no_color,
     );
-    app.set_model_items(model_items);
+    let _ = ui_tx.send(match session.tui_history() {
+        Ok(history) => UiEvent::SessionHistory(history),
+        Err(_) => UiEvent::Notice("Could not load saved conversation history.".into()),
+    });
     let app = FrameApp::shared(app);
     refresh_tui_snapshots(&session, &app).await;
 
@@ -111,6 +118,22 @@ pub(crate) async fn run_tui(
         shutdown: ui_shutdown.clone(),
     });
 
+    let catalog = tokio::task::spawn_local({
+        let registry = session.registry.clone();
+        let current_selection = selection_handle.clone();
+        let app = app.clone();
+        async move {
+            let (items, limit) = collect_tui_model_items(&registry, &selection).await;
+            let mut frame = super::tui_driver::lock_app(&app);
+            frame.edit().set_model_items(items);
+            if current_selection.lock().is_ok_and(|current| {
+                current.provider_id == selection.provider_id
+                    && current.model_id == selection.model_id
+            }) {
+                frame.edit().set_model(model_label, limit);
+            }
+        }
+    });
     let session_opt = super::tui_driver::InProcessTuiDriver::run(
         session,
         selection_handle,
@@ -122,6 +145,7 @@ pub(crate) async fn run_tui(
     )
     .await;
 
+    catalog.abort();
     ui_shutdown.store(true, Ordering::SeqCst);
     if let Some(slot) = &approval_slot {
         slot.close();

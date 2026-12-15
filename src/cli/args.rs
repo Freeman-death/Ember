@@ -24,9 +24,10 @@ pub(crate) struct Cli {
 pub(crate) fn print_help() {
     println!("Ember {VERSION} — personal coding agent on the Hydro Infinity runtime\n");
     println!("Usage:");
-    println!("  ember                          interactive REPL");
+    println!("  ember                          interactive TUI on a terminal, line-based REPL with piped input or output");
     println!("  ember --once \"<prompt>\"        send one prompt and exit");
     println!("  ember --resume                 deliver pending job results for the saved thread, then exit");
+    println!("                                  Use /sessions in the TUI to reopen conversation history.");
     println!("  ember daemon [--foreground] [--http <host:port>]  run the durable event-queue worker (control socket <data-dir>/ember.sock, SIGTERM drains <=30s)");
     println!("  ember status                  daemon health, pause state and event tallies");
     println!(
@@ -84,8 +85,52 @@ enum FlagStep {
     Bare(String),
 }
 
-fn step_cli_flag(args: &[String], i: usize, cli: &mut Cli, want_once: &mut bool) -> FlagStep {
+fn step_cli_flag(
+    args: &[String],
+    i: usize,
+    cli: &mut Cli,
+    want_once: &mut bool,
+) -> Result<FlagStep, String> {
     let a = args[i].as_str();
+    let (key, inline_value) = match a.split_once('=') {
+        Some((key, value)) => (key, Some(value)),
+        None => (a, None),
+    };
+    if matches!(
+        key,
+        "--limit" | "--workspace" | "--provider" | "--model" | "--permission-mode"
+    ) {
+        let value = inline_value
+            .or_else(|| {
+                args.get(i + 1)
+                    .map(String::as_str)
+                    .filter(|arg| !arg.starts_with("--") && *arg != "-h")
+            })
+            .filter(|arg| !arg.is_empty())
+            .ok_or_else(|| format!("{key} requires a value"))?;
+        match key {
+            "--limit" => {
+                cli.models_limit = value
+                    .parse()
+                    .map_err(|_| "--limit requires a nonnegative integer")?;
+            }
+            "--workspace" => cli.workspace = Some(PathBuf::from(value)),
+            "--provider" => cli.provider = Some(value.to_owned()),
+            "--model" => cli.model = Some(value.to_owned()),
+            "--permission-mode" => {
+                if !valid_permission_mode(value) {
+                    return Err("--permission-mode must be ask, allow, or deny".into());
+                }
+                cli.permission_mode = Some(value.to_owned());
+            }
+            _ => return Err(format!("unknown argument: {key}")),
+        }
+        return Ok(if inline_value.is_some() {
+            FlagStep::ConsumedOne
+        } else {
+            FlagStep::ConsumedTwo
+        });
+    }
     match a {
         "-h" | "--help" | "help" => cli.help = true,
         "--once" => *want_once = true,
@@ -97,45 +142,14 @@ fn step_cli_flag(args: &[String], i: usize, cli: &mut Cli, want_once: &mut bool)
         "--check" => cli.update_check = true,
         "--force" => cli.update_force = true,
         "--version" => cli.version = true,
-        "--limit" => {
-            cli.models_limit = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(50);
-            return FlagStep::ConsumedTwo;
-        }
-        "--workspace" => {
-            cli.workspace = args.get(i + 1).map(PathBuf::from);
-            return FlagStep::ConsumedTwo;
-        }
-        "--provider" => {
-            cli.provider = args.get(i + 1).cloned();
-            return FlagStep::ConsumedTwo;
-        }
-        "--model" => {
-            cli.model = args.get(i + 1).cloned();
-            return FlagStep::ConsumedTwo;
-        }
-        "--permission-mode" => {
-            cli.permission_mode = args.get(i + 1).cloned();
-            return FlagStep::ConsumedTwo;
-        }
-        other if other.starts_with("--limit=") => {
-            cli.models_limit = other.trim_start_matches("--limit=").parse().unwrap_or(50);
-        }
-        other if other.starts_with("--workspace=") => {
-            cli.workspace = Some(PathBuf::from(other.trim_start_matches("--workspace=")));
-        }
-        other if other.starts_with("--provider=") => {
-            cli.provider = Some(other.trim_start_matches("--provider=").to_string());
-        }
-        other if other.starts_with("--model=") => {
-            cli.model = Some(other.trim_start_matches("--model=").to_string());
-        }
-        other if other.starts_with("--permission-mode=") => {
-            cli.permission_mode = Some(other.trim_start_matches("--permission-mode=").to_string());
-        }
-        other if other.starts_with("--") => return FlagStep::UnknownFlag(other.to_string()),
-        other => return FlagStep::Bare(other.to_string()),
+        other if other.starts_with("--") => return Ok(FlagStep::UnknownFlag(other.to_string())),
+        other => return Ok(FlagStep::Bare(other.to_string())),
     }
-    FlagStep::ConsumedOne
+    Ok(FlagStep::ConsumedOne)
+}
+
+pub(super) fn valid_permission_mode(mode: &str) -> bool {
+    matches!(mode, "ask" | "allow" | "deny")
 }
 
 fn finalize_cli(mut cli: Cli, want_once: bool, prompt_words: &[String]) -> Result<Cli, String> {
@@ -178,7 +192,7 @@ pub(crate) fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut want_once = false;
     let mut i = 0;
     while i < args.len() {
-        match step_cli_flag(args, i, &mut cli, &mut want_once) {
+        match step_cli_flag(args, i, &mut cli, &mut want_once)? {
             FlagStep::ConsumedOne => i += 1,
             FlagStep::ConsumedTwo => i += 2,
             FlagStep::UnknownFlag(other) => return Err(format!("unknown argument: {other}")),

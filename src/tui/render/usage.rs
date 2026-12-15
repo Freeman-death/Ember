@@ -57,7 +57,10 @@ pub(super) fn render_usage(buf: &mut Buffer, area: Rect, pal: Palette, app: &App
     if !app.usage_lines.is_empty() {
         content.push(Line::raw(""));
         for l in &app.usage_lines {
-            content.push(Line::from(Span::styled(l.clone(), pal.muted())));
+            let line = calendar_usage_line(l);
+            for row in super::wrap::wrap_plain(&line, usize::from(area.width)) {
+                content.push(Line::from(Span::styled(row, pal.muted())));
+            }
         }
     }
     let body_h = (area.height.saturating_sub(1)) as usize;
@@ -72,4 +75,34 @@ pub(super) fn render_usage(buf: &mut Buffer, area: Rect, pal: Palette, app: &App
         area.width,
         &Line::from(Span::styled("esc close".to_string(), pal.muted())),
     );
+}
+
+fn calendar_usage_line(line: &str) -> String {
+    let date = line
+        .strip_prefix("day ")
+        .and_then(|text| text.split_once(':'))
+        .and_then(|(day, counts)| Some((utc_day_date(day.parse().ok()?)?, counts)));
+    date.map_or_else(
+        || line.to_owned(),
+        |(day, counts)| format!("{day} UTC:{counts}"),
+    )
+}
+
+/// Convert Unix days to a civil date in the proleptic Gregorian calendar.
+fn utc_day_date(day: i64) -> Option<String> {
+    if !(-719_528..=2_932_896).contains(&day) {
+        return None;
+    }
+    let days = day + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = (month_from_march + 2) % 12 + 1;
+    let year = year + i64::from(month <= 2);
+    Some(format!("{year:04}-{month:02}-{day:02}"))
 }

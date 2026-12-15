@@ -416,7 +416,7 @@ fn engine_main(
     local.block_on(&runtime, async move {
         // Constructed *and* used here: the session's Infinity system
         // lives in this LocalSet for the daemon's lifetime.
-        let session = match Session::start(config, approver, None, None).await {
+        let session = match Session::start_for_tui(config, approver, None, None).await {
             Ok(session) => session,
             Err(e) => {
                 let message = e.to_string();

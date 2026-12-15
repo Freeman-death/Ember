@@ -119,6 +119,21 @@ pub(crate) async fn run_tui_client(socket_path: &Path) -> i32 {
     };
     let app = build_app(&snapshot);
     apply_snapshot(&app, &snapshot);
+    {
+        let mut frame = lock_app(&app);
+        if let Some(history) = snapshot.history {
+            frame.edit().update(ember::tui::AppInput::Ui(
+                ember::tui::UiEvent::SessionHistory(history),
+            ));
+        }
+        if let Some(notice) = snapshot.provider_notice {
+            frame
+                .edit()
+                .update(ember::tui::AppInput::Ui(ember::tui::UiEvent::Notice(
+                    notice,
+                )));
+        }
+    }
 
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<ember::tui::UiEvent>();
     let (effect_tx, mut effect_rx) = tokio::sync::mpsc::unbounded_channel::<Effect>();
@@ -214,11 +229,9 @@ fn bridge_error(
     message: &str,
 ) {
     if matches!(command, ember::daemon::client::SessionCommandKind::Prompt) {
-        let _ = ui_tx.send(ember::tui::UiEvent::Notice(format!(
-            "prompt rejected: {message}"
+        let _ = ui_tx.send(ember::tui::UiEvent::TurnFailed(format!(
+            "Prompt rejected. {message}"
         )));
-        // Clear the UI's turn-waiting state; no turn ran.
-        let _ = ui_tx.send(ember::tui::UiEvent::TurnFinished);
     } else {
         let _ = ui_tx.send(ember::tui::UiEvent::Notice(format!(
             "daemon command failed ({code:?}): {message}"
@@ -242,10 +255,9 @@ async fn drive_effects(
                 match eff {
                     Effect::SendPrompt(prompt) => {
                         if let Err(e) = handle.prompt(&prompt) {
-                            let _ = ui_tx.send(ember::tui::UiEvent::Notice(format!(
-                                "prompt rejected: {e}"
+                            let _ = ui_tx.send(ember::tui::UiEvent::TurnFailed(format!(
+                                "Could not send the prompt. {e}"
                             )));
-                            let _ = ui_tx.send(ember::tui::UiEvent::TurnFinished);
                         }
                     }
                     Effect::Interrupt => {

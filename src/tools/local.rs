@@ -13,7 +13,7 @@
 //!   (`crate::sys::env`; extra names via `EMBER_SHELL_ENV_ALLOW`),
 //! * outputs are truncated, shell runs time out.
 
-use crate::approver::{Approver, Decision};
+use crate::approver::{ApprovalDenial, Approver};
 use crate::store::Db;
 use async_trait::async_trait;
 use infinity_agent_core::system::local::ChannelSender;
@@ -193,19 +193,16 @@ pub struct LocalTools {
 impl LocalTools {
     /// Bound approval (P1 T7): the decision binds
     /// `(tool, args_json, thread_id, tool_call_id)` in prompt + audit.
-    fn approve_bound(
+    fn approve_bound_result(
         &self,
         tool: &str,
         args: &serde_json::Value,
         thread_id: &str,
         tool_call_id: &str,
-    ) -> bool {
+    ) -> Result<(), ApprovalDenial> {
         let summary = format!("{tool} {}", serde_json::to_string(args).unwrap_or_default());
-        matches!(
-            self.approver
-                .approve_bound(tool, &summary, thread_id, tool_call_id),
-            Decision::Allow
-        )
+        self.approver
+            .approve_bound_result(tool, &summary, thread_id, tool_call_id)
     }
 
     fn do_read(&self, args: &serde_json::Value) -> String {
@@ -554,18 +551,15 @@ macro_rules! sync_impl {
                         return Some(result(id, gate_error));
                     }
                 }
-                if $mutating
-                    && !self.0.approve_bound(
+                if $mutating {
+                    if let Err(denial) = self.0.approve_bound_result(
                         $tool_name,
                         args,
                         context.group_id.as_str(),
                         id.as_str(),
-                    )
-                {
-                    return Some(result(
-                        id,
-                        format!("Error: user denied {} tool execution", $tool_name),
-                    ));
+                    ) {
+                        return Some(result(id, denial.tool_error($tool_name)));
+                    }
                 }
                 let cloned_args = args.clone();
                 let tools = self.0.clone_shallow();

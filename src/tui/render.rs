@@ -32,6 +32,7 @@ pub use wrap::wrap_plain;
 
 use approval::render_approval;
 use context::render_context;
+pub(crate) use help::help_scroll_limit;
 use help::render_help;
 use lines::render_lines_overlay;
 use memory::render_memory;
@@ -53,7 +54,7 @@ pub const LOGO_ROWS: [&str; 6] = [
 ];
 
 fn put_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: &Line<'static>) {
-    if width == 0 {
+    if width == 0 || y < buf.area.y || y >= buf.area.bottom() {
         return;
     }
     buf.set_line(x, y, line, width);
@@ -145,23 +146,50 @@ fn command_menu_line(cmd: &str, is_selected: bool, pal: Palette) -> Line<'static
 }
 
 /// Command menu rows (above the prompt block).
-fn render_command_menu(
-    buf: &mut Buffer,
-    app: &App,
-    area: Rect,
-    pal: Palette,
-    menu_rows: &[&str],
-    transcript_h: u16,
-) {
-    let menu_h = (menu_rows.len().min(8)) as u16;
-    if menu_h == 0 {
+fn render_command_menu(buf: &mut Buffer, app: &App, area: Rect, pal: Palette, menu_rows: &[&str]) {
+    if area.height == 0 {
         return;
     }
-    for (i, cmd) in menu_rows.iter().take(menu_h as usize).enumerate() {
-        let y = area.y + transcript_h + i as u16;
-        let line = command_menu_line(cmd, i == app.menu_selected, pal);
-        put_line(buf, area.x, y, area.width, &line);
+    if menu_rows.is_empty() {
+        put_line(
+            buf,
+            area.x,
+            area.y,
+            area.width,
+            &Line::from(Span::styled("No matches", pal.muted())),
+        );
+        return;
     }
+    let start = (app.menu_selected + 1)
+        .saturating_sub(usize::from(area.height))
+        .min(menu_rows.len().saturating_sub(usize::from(area.height)));
+    for (row, cmd) in menu_rows
+        .iter()
+        .skip(start)
+        .take(usize::from(area.height))
+        .enumerate()
+    {
+        let line = command_menu_line(cmd, start + row == app.menu_selected, pal);
+        put_line(buf, area.x, area.y + row as u16, area.width, &line);
+    }
+}
+
+pub(crate) fn command_menu_can_display(app: &App) -> bool {
+    let (width, height) = app.viewport;
+    width > 2 && height > PromptLayout::new(app, width).height() as u16 + 3
+}
+
+pub(crate) fn approval_fits(app: &App) -> bool {
+    let (width, height) = app.viewport;
+    let prompt = PromptLayout::new(app, width).height() as u16 + 3;
+    approval::approval_fits(width, height.saturating_sub(prompt))
+}
+
+pub(crate) fn approval_scroll_limit(app: &App) -> usize {
+    let Some(view) = &app.approval else { return 0 };
+    let (width, height) = app.viewport;
+    let prompt = PromptLayout::new(app, width).height() as u16 + 3;
+    approval::approval_scroll_limit(view, width, height.saturating_sub(prompt))
 }
 
 fn render_prompt_block(
@@ -209,7 +237,7 @@ fn render_prompt_block(
         area.x,
         area.y + area.height - 1,
         area.width,
-        &bottom_line(app, pal, waiting),
+        &bottom_line(app, pal, waiting, area.width),
     );
 }
 
@@ -227,30 +255,58 @@ pub fn render_with_waiting_label(app: &App, area: Rect, waiting: Option<&str>) -
     let pal = Palette {
         no_color: app.no_color,
     };
-    if render_active_overlay(&mut buf, app, area, pal) {
+    if app.approval.is_none() && render_active_overlay(&mut buf, app, area, pal) {
         return buf;
     }
     let layout = PromptLayout::new(app, area.width);
-    let input_rows = layout.height() as u16;
-    // Prompt block is always the last input_rows+3 rows; hairlines
-    // never move (more input ⇒ transcript shrinks, block grows up).
-    let block_h = input_rows + 3;
-    // Slash-command menu (§5): rows directly above the prompt block,
-    // shrinking the transcript area (transcript itself preserved).
-    let menu_rows: Vec<&str> = if app.menu_active() {
-        app.menu_matches()
+    let block_h = layout.height() as u16 + 3;
+    let space = area.height.saturating_sub(block_h);
+    let menu_open = app.menu_open();
+    let menu_rows = app.menu_matches();
+    let menu_h = if menu_open {
+        (menu_rows.len().clamp(1, 8) as u16).min(space)
     } else {
-        Vec::new()
+        0
     };
-    let menu_h = (menu_rows.len().min(8)) as u16;
-    let transcript_h = area.height.saturating_sub(block_h + menu_h);
-    let block_top = area.y + transcript_h + menu_h;
+    let hint =
+        !menu_open && app.approval.is_none() && !app.busy && app.input.is_empty() && space > 0;
+    let transcript_h = space - menu_h - u16::from(hint);
     render_transcript_pane(&mut buf, app, area, pal, transcript_h);
-    render_command_menu(&mut buf, app, area, pal, &menu_rows, transcript_h);
-    // Approval dialog (modal over the transcript, under the prompt).
-    if app.approval.is_some() {
-        render_approval(&mut buf, area, pal, app, transcript_h);
+    if menu_open {
+        let menu_area = Rect::new(area.x, area.y + transcript_h, area.width, menu_h);
+        render_command_menu(&mut buf, app, menu_area, pal, &menu_rows);
     }
-    render_prompt_block(&mut buf, app, area, pal, block_top, &layout, waiting);
+    if hint {
+        let text = if area.width >= 38 {
+            "Type a message · / commands · ? help"
+        } else {
+            "Type a message · / · ? help"
+        };
+        put_line(
+            &mut buf,
+            area.x,
+            area.y + transcript_h,
+            area.width,
+            &Line::from(Span::styled(text, pal.muted())),
+        );
+    }
+    if app.approval.is_some() {
+        if transcript_h == 0 {
+            render_approval(
+                &mut buf,
+                Rect::new(area.x, area.y, area.width, area.height.min(3)),
+                pal,
+                app,
+            );
+            return buf;
+        }
+        render_approval(
+            &mut buf,
+            Rect::new(area.x, area.y, area.width, transcript_h),
+            pal,
+            app,
+        );
+    }
+    render_prompt_block(&mut buf, app, area, pal, area.y + space, &layout, waiting);
     buf
 }

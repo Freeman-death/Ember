@@ -179,6 +179,9 @@ fn describe(ev: &UiEvent) -> String {
         UiEvent::OAuthRequired { url } => format!("OAuth({url})"),
         UiEvent::RoundFinished { .. } => "RoundFinished".into(),
         UiEvent::TurnFinished => "TurnFinished".into(),
+        UiEvent::SessionHistory(messages) => format!("SessionHistory({messages:?})"),
+        UiEvent::TurnFailed(message) => format!("TurnFailed({message})"),
+        UiEvent::TurnCancelled => "TurnCancelled".into(),
     }
 }
 
@@ -397,6 +400,12 @@ fn ui_event_wire_roundtrip() {
             stream: Duration::ZERO,
         },
         UiEvent::TurnFinished,
+        UiEvent::SessionHistory(vec![ember::tui::HistoryMessage {
+            is_user: true,
+            text: "Saved prompt".into(),
+        }]),
+        UiEvent::TurnFailed("Check connectivity, then retry.".into()),
+        UiEvent::TurnCancelled,
     ];
     for ev in events {
         let wire = UiEventWire::from_event(&ev);
@@ -446,6 +455,40 @@ fn client_and_inprocess_streams_match() {
     assert_eq!(
         got, expected,
         "daemon-client stream must match the in-process stream"
+    );
+}
+
+#[test]
+fn idle_interrupt_does_not_cancel_next_prompt() {
+    let dir = short_data_dir("idle");
+    let daemon = spawn_daemon(dir.path(), &[("EMBER_PERMISSION_MODE", "deny")]);
+    let sock = wait_for_socket(dir.path());
+    let terminal = rt().block_on(async {
+        let (mut client, snapshot) = SessionClient::connect_attach(&sock, "idle")
+            .await
+            .expect("attach");
+        assert!(!snapshot.turn_active);
+        client.interrupt().expect("late interrupt");
+        client.prompt("fresh turn").expect("prompt");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = client.events.recv().await {
+                if let SessionEvent::Ui(
+                    outcome @ (UiEvent::TurnFinished
+                    | UiEvent::TurnFailed(_)
+                    | UiEvent::TurnCancelled),
+                ) = event
+                {
+                    return Some(outcome);
+                }
+            }
+            None
+        })
+        .await
+    });
+    stop_daemon(daemon);
+    assert!(
+        matches!(terminal, Ok(Some(UiEvent::TurnFinished))),
+        "{terminal:?}"
     );
 }
 

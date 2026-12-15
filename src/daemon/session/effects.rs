@@ -1,11 +1,14 @@
 use super::SessionHub;
 use crate::{agent::Session, daemon::protocol::UiEventWire, tui::Effect};
-use std::sync::Arc;
 
 /// Idle-effect handling against the daemon session. Mirrors the
 /// in-process host's `handle_idle_effect` notices/semantics exactly;
 /// notices travel as `UiEvent`s to the attached driver.
-pub(super) async fn handle_effect(session: &Option<Session>, eff: Effect, hub: &Arc<SessionHub>) {
+pub(super) async fn handle_effect(
+    session: Option<&mut Session>,
+    eff: Effect,
+    hub: &SessionHub,
+) -> bool {
     let notice = |text: String| {
         hub.send_ui(UiEventWire::Notice { text });
     };
@@ -26,23 +29,20 @@ pub(super) async fn handle_effect(session: &Option<Session>, eff: Effect, hub: &
                 });
             }
         }
-        Effect::ResumeSession(id) => {
-            if let Some(s) = session {
-                s.config
-                    .update_settings(|st| st.thread_id = Some(id.clone()));
+        effect @ (Effect::ResumeSession(_) | Effect::NewThread) => {
+            if let Some(session) = session {
+                let target = match &effect {
+                    Effect::ResumeSession(id) => Some(id.as_str()),
+                    _ => None,
+                };
+                match session.select_tui_thread(target).await {
+                    Ok(messages) => {
+                        hub.send_ui(UiEventWire::SessionHistory { messages });
+                        return true;
+                    }
+                    Err(error) => notice(format!("Could not switch sessions. {error}")),
+                }
             }
-            let short: String = id.chars().take(8).collect();
-            notice(format!(
-                "session {short} saved — restart Ember to resume it (in-process switch not supported)"
-            ));
-        }
-        Effect::NewThread => {
-            if let Some(s) = session {
-                s.config.update_settings(|st| st.thread_id = None);
-            }
-            notice(
-                "saved thread cleared — restart Ember for a new thread (history kept)".to_string(),
-            );
         }
         Effect::StopChild(id) => {
             if let Some(s) = session {
@@ -79,4 +79,5 @@ pub(super) async fn handle_effect(session: &Option<Session>, eff: Effect, hub: &
         }
         Effect::SendPrompt(_) | Effect::Quit | Effect::Interrupt | Effect::ApprovalDecision(_) => {}
     }
+    false
 }
