@@ -19,7 +19,7 @@ use super::budget::check_budget;
 use super::children::{reconcile_children_on_startup, stop_child_on_system};
 use super::model::{build_registry, initial_selection};
 use super::prompt::EmberThreadConfigSource;
-use super::supervisor::supervisor_loop;
+use super::supervisor::{spawn_stop_child_control_task, supervisor_loop};
 use super::SystemSlot;
 
 /// Session-layer errors (T00b follow-up; formerly
@@ -159,41 +159,6 @@ async fn attach_or_launch_root(
     let tid = h.thread_id().as_str().to_string();
     config.update_settings(|s| s.thread_id = Some(tid));
     Ok(h)
-}
-
-#[allow(clippy::await_holding_lock)]
-fn spawn_stop_child_control_task(
-    system_slot: SystemSlot,
-    mut stop_rx: tokio::sync::mpsc::UnboundedReceiver<tools::subagent::StopChildRequest>,
-) {
-    // Stop-child control task (T00 Q7): owns interrupt delivery
-    // on the !Send system for the process lifetime. The slot
-    // guard is held across the interrupt awaits on purpose (sole
-    // owner of the system; other slot users use try_lock)
-    // — the same discipline the former in-tool spawn_local had.
-    tokio::task::spawn_local(async move {
-        while let Some(req) = stop_rx.recv().await {
-            let present = {
-                let guard = match system_slot.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                match guard.as_ref() {
-                    Some(system) => {
-                        let tid = ThreadId::from(req.thread_id.clone());
-                        if let Ok(Some(handle)) = system.thread_handle(&tid).await {
-                            let _ = handle
-                                .send_user_text("interrupt: stop requested by parent")
-                                .await;
-                        }
-                        true
-                    }
-                    None => false,
-                }
-            };
-            let _ = req.reply.send(present);
-        }
-    });
 }
 
 #[derive(Default)]

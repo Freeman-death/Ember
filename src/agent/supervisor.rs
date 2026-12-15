@@ -1,5 +1,6 @@
 use crate::config::BudgetConfig;
 use crate::store::{now_unix, Db};
+use crate::tools::subagent::StopChildRequest;
 use infinity_agent_core::system::local::ThreadHandle;
 use infinity_agent_core::system::AgentEvent;
 use infinity_agent_core::ThreadId;
@@ -223,4 +224,39 @@ pub(super) async fn supervisor_loop(
             }
         }
     }
+}
+
+#[allow(clippy::await_holding_lock)]
+pub(super) fn spawn_stop_child_control_task(
+    system_slot: SystemSlot,
+    mut stop_rx: tokio::sync::mpsc::UnboundedReceiver<StopChildRequest>,
+) {
+    // Stop-child control task (T00 Q7): owns interrupt delivery
+    // on the !Send system for the process lifetime. The slot
+    // guard is held across the interrupt awaits on purpose (sole
+    // owner of the system; other slot users use try_lock)
+    // — the same discipline the former in-tool spawn_local had.
+    tokio::task::spawn_local(async move {
+        while let Some(req) = stop_rx.recv().await {
+            let present = {
+                let guard = match system_slot.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                match guard.as_ref() {
+                    Some(system) => {
+                        let tid = ThreadId::from(req.thread_id.clone());
+                        if let Ok(Some(handle)) = system.thread_handle(&tid).await {
+                            let _ = handle
+                                .send_user_text("interrupt: stop requested by parent")
+                                .await;
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            };
+            let _ = req.reply.send(present);
+        }
+    });
 }
