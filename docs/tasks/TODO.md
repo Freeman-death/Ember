@@ -4,7 +4,7 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-Verified against `development` at `24d9368` on 2026-12-13.
+Verified against `development` at `2f554a3` on 2026-12-15.
 
 ## How to use this ledger
 
@@ -15,13 +15,11 @@ a status entry.
 
 ## Current focus
 
-- CLI and TUI review [#40](https://github.com/Freeman-death/Ember/issues/40) is claimed on `codex/40-ux`.
-
-- T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)).
-- T03 step 3 (routing and traversal guards) is claimed on `t03-routing-guards`.
-- Follow the release dependencies in [#31](https://github.com/Freeman-death/Ember/issues/31).
-- Check `MIGRATIONS` in `src/migrate.rs` before choosing a migration number.
-  Migration 0006 is already used by the workflow edge upgrade.
+- **Next: [#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 4** — implement split, foreach and join after routing landed in [PR #78](https://github.com/Freeman-death/Ember/pull/78).
+- T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)). Finish T03 before [#30](https://github.com/Freeman-death/Ember/issues/30) T05, then [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
+- [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
+- CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
+- Migrations through 0009 are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
 
 ## Phase 0 — foundations (complete)
 
@@ -86,8 +84,11 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 
 - [x] Migration 0009 and the runs/node-runs/traversals store ([#74](https://github.com/Freeman-death/Ember/pull/74))
 - [x] Pure transactional runner reducer with deterministic event dedup keys ([#77](https://github.com/Freeman-death/Ember/pull/77))
-- [ ] Output-port routing + atomic traversal guards and `on_exhausted`
+- [x] Output-port routing + atomic traversal guards and `on_exhausted` ([#78](https://github.com/Freeman-death/Ember/pull/78))
 - [ ] Split/foreach/join branch tokens, concurrency caps, failure-aware settlement
+  - Default `settings_json.max_concurrency` to dispatcher concurrency.
+  - Test five foreach items with one failure. Verify the cap and require `join all` to emit `fail` only after all five settle.
+  - Verify `join any` cooperatively cancels remaining branches.
 - [ ] Auto/step/breakpoints/continue/rerun/skip/cooperative cancel
 - [ ] Real basic executors; explicit-failure `command`/`agent` stubs (no fake success)
 - [ ] Daemon handlers, `runs.status` pause backing, usage aggregation/budget pause
@@ -95,7 +96,7 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 
 ### #30 — T05: agent roles + workflow agents (before #29)
 
-Default prompt storage is tracked in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
+Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
 - [ ] Next available migration and versioned role store and rebuilt role/run metadata tables
 - [ ] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
