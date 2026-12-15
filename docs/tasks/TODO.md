@@ -4,7 +4,7 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-Verified against `development` at `b84936f` on 2026-12-15.
+Verified against `development` at `13f9b23` on 2026-12-15.
 
 ## How to use this ledger
 
@@ -15,11 +15,11 @@ a status entry.
 
 ## Current focus
 
-- **[#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 4** — split, foreach and join on `codex/t03-branch-tokens`. Step 5 covers modes and run controls.
+- **[#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 5** — modes and run controls on `codex/t03-run-controls`. Step 6 covers basic executors and explicit failure for unsupported nodes.
 - T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)). Finish T03 before [#30](https://github.com/Freeman-death/Ember/issues/30) T05, then [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
-- Step 4 uses migration 0010. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
+- Step 5 uses migration 0011. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
 
 ## Phase 0 — foundations (complete)
 
@@ -85,11 +85,13 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 - [x] Migration 0009 and the runs/node-runs/traversals store ([#74](https://github.com/Freeman-death/Ember/pull/74))
 - [x] Pure transactional runner reducer with deterministic event dedup keys ([#77](https://github.com/Freeman-death/Ember/pull/77))
 - [x] Output-port routing + atomic traversal guards and `on_exhausted` ([#78](https://github.com/Freeman-death/Ember/pull/78))
-- [ ] Split/foreach/join branch tokens, concurrency caps, failure-aware settlement
+- [x] Split/foreach/join branch tokens, concurrency caps, failure-aware settlement ([#81](https://github.com/Freeman-death/Ember/pull/81))
   - Default `settings_json.max_concurrency` to dispatcher concurrency.
   - Test five foreach items with one failure. Verify the cap and require `join all` to emit `fail` only after all five settle.
   - Verify `join any` cooperatively cancels remaining branches.
-- [ ] Auto/step/breakpoints/continue/rerun/skip/cooperative cancel
+- [ ] Auto/step, breakpoints, continue, rerun, skip, pause/resume and cooperative cancel
+  - Verify one-token continuation, immutable attempt history and replay after reopening.
+  - Check that cancellation waits for running executors and blocks branch refill.
 - [ ] Real basic executors; explicit-failure `command`/`agent` stubs (no fake success)
 - [ ] Daemon handlers, `runs.status` pause backing, usage aggregation/budget pause
 - [ ] Run CLI + socket methods; no client-side orchestration

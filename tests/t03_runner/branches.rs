@@ -34,7 +34,7 @@ fn branching(wait_for: &Value) -> WorkflowDraft {
     flow
 }
 
-fn foreach(items: &str) -> WorkflowDraft {
+pub(super) fn foreach(items: &str) -> WorkflowDraft {
     let mut flow = branching(&json!({"mode":"all"}));
     add_node(&mut flow, "fan", "foreach", &json!({"items":items}));
     add_node(&mut flow, "work", "command", &json!({"command":"fixture"}));
@@ -46,7 +46,7 @@ fn foreach(items: &str) -> WorkflowDraft {
     flow
 }
 
-fn before_fan(
+pub(super) fn before_fan(
     path: &Path,
     flow: &WorkflowDraft,
     input: &Value,
@@ -118,7 +118,7 @@ fn attempt_payload(db: &Db, id: i64) -> Value {
     serde_json::from_str(&event.payload_json).unwrap()
 }
 
-fn settle_event(db: &Db, ready_id: i64, failed: bool) -> i64 {
+pub(super) fn settle_event(db: &Db, ready_id: i64, failed: bool) -> i64 {
     let mut payload = attempt_payload(db, ready_id);
     let kind = if failed {
         payload["error"] = json!("branch failed");
@@ -258,7 +258,7 @@ fn assert_five_results(db: &Db, tasks: &Value) {
     );
 }
 
-fn split(wait_for: &Value) -> WorkflowDraft {
+pub(super) fn split(wait_for: &Value) -> WorkflowDraft {
     let mut flow = branching(wait_for);
     add_node(&mut flow, "fan", "split", &json!({}));
     for name in ["a", "b", "c", "d"] {
@@ -270,7 +270,7 @@ fn split(wait_for: &Value) -> WorkflowDraft {
     flow
 }
 
-fn split_ids(db: &Db) -> Vec<i64> {
+pub(super) fn split_ids(db: &Db) -> Vec<i64> {
     ["a", "b", "c", "d"]
         .into_iter()
         .flat_map(|key| ready(db, key))
@@ -600,4 +600,75 @@ fn intermediate_nodes_retain_the_slot_and_failure_until_the_join() {
         apply(&db, settle_event(&db, record, false), 63);
     }
     assert_join(&db, "fail", "failure");
+}
+
+#[test]
+fn step_continue_releases_one_branch_and_join_any_cancels_held_siblings() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = before_fan(
+        &temp.path().join("db"),
+        &split(&json!({"mode":"any"})),
+        &json!({}),
+        &json!({}),
+        &json!({}),
+    );
+    let stale = ready(&db, "fan")[0];
+    apply(
+        &db,
+        enqueue(
+            &db,
+            "user.command",
+            "step",
+            &json!({"command":"mode","mode":"step"}),
+        ),
+        50,
+    );
+    replay(&db, stale, 51);
+    apply(
+        &db,
+        enqueue(&db, "user.command", "fan", &json!({"command":"continue"})),
+        52,
+    );
+    let held = || {
+        db.list_node_runs(RUN_ID)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.status == NodeRunStatus::AwaitingContinue)
+            .collect::<Vec<_>>()
+    };
+    let siblings = held();
+    assert_eq!(siblings.len(), 2);
+    assert!(split_ids(&db).is_empty());
+    let selected = &siblings[1];
+    let release = enqueue(
+        &db,
+        "user.command",
+        "branch",
+        &json!({"command":"continue",
+        "node_key":selected.node_key,"branch_id":selected.branch_id}),
+    );
+    apply(&db, release, 53);
+    replay(&db, release, 54);
+    assert_eq!(held(), [siblings[0].clone()]);
+    let done = enqueue(
+        &db,
+        "node.completed",
+        "selected",
+        &json!({"node_key":selected.node_key,
+        "branch_id":selected.branch_id,"attempt":1,"port":"ok","output":42}),
+    );
+    apply(&db, done, 55);
+    assert_eq!(held().len(), 1);
+    assert_eq!(held()[0].node_key, "join");
+    assert!(db
+        .list_node_runs(RUN_ID)
+        .unwrap()
+        .iter()
+        .any(|a| a.branch_id == siblings[0].branch_id && a.status == NodeRunStatus::Cancelled));
+    apply(
+        &db,
+        enqueue(&db, "user.command", "join", &json!({"command":"continue"})),
+        56,
+    );
+    assert_eq!(held()[0].node_key, "finish");
 }

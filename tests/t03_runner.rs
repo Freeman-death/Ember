@@ -661,3 +661,12 @@ mod branches;
 
 #[path = "t03_runner/rejoin.rs"]
 mod rejoin;
+
+#[path = "t03_runner/cancel.rs"]
+mod cancel;
+
+#[path = "t03_runner/controls.rs"]
+mod controls;
+
+#[path = "t03_runner/legacy_controls.rs"]
+mod legacy_controls;

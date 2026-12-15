@@ -26,6 +26,7 @@
 //! * `0008` adds the published legacy workflow definitions.
 //! * `0009` adds version-pinned workflow runs, node attempts, and edge counters.
 //! * `0010` tracks each fan-out attempt and its durable branch tokens.
+//! * `0011` records applied workflow commands, rerun lineage and holds.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -111,6 +112,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "workflow_branch_tokens",
         sql: include_str!("migrations/0010_workflow_branch_tokens.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "workflow_controls",
+        sql: include_str!("migrations/0011_workflow_controls.sql"),
     },
 ];
 
@@ -396,7 +402,7 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 10);
+        assert_eq!(applied, 11);
         // Data + rerun: rows survive a second run (idempotence).
         conn.execute(
             "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -724,13 +730,13 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 10);
+        assert_eq!(applied, 11);
         // Re-running open is idempotent.
         run(&mut conn).expect("rerun migrations");
         let applied2: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count after rerun");
-        assert_eq!(applied2, 10);
+        assert_eq!(applied2, 11);
     }
 
     #[test]

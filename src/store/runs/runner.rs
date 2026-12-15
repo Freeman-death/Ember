@@ -1,6 +1,8 @@
 //! Connection-scoped persistence for the pure workflow reducer.
 
 mod branches;
+mod cancel;
+mod controls;
 
 use super::{get_run_on, Db, NodeRunStatus, RunMode, RunRecord, RunStatus, SqliteStoreError};
 use crate::store::events::enqueue_event_on;
@@ -148,11 +150,15 @@ impl Db {
         let event = read_workflow_event(&tx, event_id)?;
         let run = get_run_on(&tx, &event.run_id)?.ok_or(WorkflowRunError::RunMissing)?;
         let application = match event.input {
+            RunnerInput::Command(command) => controls::apply(&tx, &run, event_id, &command, now)?,
             RunnerInput::RunStarted => apply_start(&tx, &run, now)?,
             RunnerInput::Attempt(attempt, input) => {
                 apply_attempt(&tx, &run, &attempt, &input, now)?
             }
         };
+        if application == WorkflowEventApplication::Applied {
+            controls::sync_status(&tx, &run.run_id)?;
+        }
         tx.commit()?;
         Ok(application)
     }
@@ -174,6 +180,7 @@ struct FailedPayload {
 }
 
 enum RunnerInput {
+    Command(controls::Command),
     RunStarted,
     Attempt(NodeAttempt, AttemptEvent),
 }
@@ -204,6 +211,7 @@ fn read_workflow_event(
     let (run_id, kind, payload) = row;
     let run_id = run_id.ok_or(WorkflowRunError::InvalidEvent)?;
     let input = match kind.as_str() {
+        "user.command" => RunnerInput::Command(parse_payload(&payload)?),
         RUN_STARTED => {
             parse_payload::<StartPayload>(&payload)?;
             RunnerInput::RunStarted
@@ -295,6 +303,17 @@ fn insert_ready_attempt(
     input_json: Option<&str>,
     now: i64,
 ) -> Result<(), WorkflowRunError> {
+    insert_attempt(conn, run, attempt, input_json, now, false)
+}
+
+fn insert_attempt(
+    conn: &Connection,
+    run: &RunRecord,
+    attempt: &NodeAttempt,
+    input_json: Option<&str>,
+    now: i64,
+    after_rerun: bool,
+) -> Result<(), WorkflowRunError> {
     expect_changed(conn.execute(
         "INSERT INTO node_runs (run_id, def_id, def_version, node_key, branch_id, attempt, status,
                                 input_json)
@@ -309,7 +328,9 @@ fn insert_ready_attempt(
             input_json,
         ],
     )?)?;
-    enqueue_follow_up(conn, &run.run_id, NODE_READY, attempt, now)?;
+    if !controls::hold_if_needed(conn, run, attempt, now, after_rerun)? {
+        enqueue_follow_up(conn, &run.run_id, NODE_READY, attempt, now)?;
+    }
     Ok(())
 }
 
@@ -338,6 +359,10 @@ fn apply_attempt(
         .ok_or(WorkflowRunError::InvalidTransition)?;
     match transition {
         AttemptTransition::Unchanged => return Ok(WorkflowEventApplication::Unchanged),
+        // A ready row from before migration 0011 has not passed admission yet.
+        AttemptTransition::Begin if controls::hold_if_needed(conn, run, attempt, now, false)? => {
+            touch_run(conn, &run.run_id, now)?;
+        }
         AttemptTransition::Begin => {
             expect_changed(conn.execute(
                 "UPDATE node_runs SET status = 'running', started_at = ?5
@@ -396,7 +421,13 @@ fn apply_settlement(
     settlement: &Settlement<'_>,
     now: i64,
 ) -> Result<(), WorkflowRunError> {
-    if run.status != RunStatus::Running {
+    if run.status == RunStatus::Cancelling {
+        return cancel::settle(conn, run, attempt, now);
+    }
+    if !matches!(
+        run.status,
+        RunStatus::Running | RunStatus::WaitingInput | RunStatus::Paused
+    ) {
         return Err(WorkflowRunError::InvalidTransition);
     }
     let graph = pinned_graph(conn, run)?;
@@ -430,7 +461,14 @@ fn apply_settlement(
             }) {
                 return Err(WorkflowRunError::InvalidPinnedGraph);
             }
-            insert_ready_attempt(conn, run, &next, output.as_deref(), now)?;
+            insert_attempt(
+                conn,
+                run,
+                &next,
+                output.as_deref(),
+                now,
+                controls::is_rerun(conn, run, attempt)?,
+            )?;
             touch_run(conn, &run.run_id, now)
         }
     }
@@ -508,7 +546,7 @@ fn finish_run(
     };
     expect_changed(conn.execute(
         "UPDATE runs SET status = ?2, updated_at = ?3, finished_at = ?3
-         WHERE run_id = ?1 AND status = 'running'",
+         WHERE run_id = ?1 AND status IN ('running','waiting_input','paused')",
         params![run_id, status, now],
     )?)?;
     if outcome == EndOutcome::Escalated {

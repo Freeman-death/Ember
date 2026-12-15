@@ -337,3 +337,84 @@ fn workflow_branch_groups_bind_each_traversal_to_its_run_and_attempt() {
         .execute("UPDATE branch_tokens SET status = 'unknown'", [])
         .is_err());
 }
+
+#[test]
+fn workflow_controls_upgrade_and_replay_preserve_receipts_and_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ember.db");
+    let mut conn = fixture(&path);
+    let previous = MIGRATIONS.partition_point(|migration| migration.version < 11);
+    assert_eq!(MIGRATIONS[previous - 1].version, 10);
+    run_with_migrations(&mut conn, &MIGRATIONS[..previous]).unwrap();
+    add_run(&conn, "r", "legacy-app", 1).unwrap();
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 1).unwrap();
+    run(&mut conn).unwrap();
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 2).unwrap();
+    conn.execute_batch(
+        "INSERT INTO workflow_commands(event_id,run_id,applied_at) VALUES (41,'r',8);
+         INSERT INTO workflow_reruns(run_id,node_key,branch_id,attempt,predecessor_attempt)
+         VALUES ('r','design','main',2,1);
+         INSERT INTO workflow_holds(run_id,node_key,branch_id,attempt,reason)
+         VALUES ('r','design','main',2,'rerun');",
+    )
+    .unwrap();
+    let changes = conn.total_changes();
+    conn.execute_batch(MIGRATIONS[previous].sql).unwrap();
+    run(&mut conn).unwrap();
+    assert_eq!(conn.total_changes(), changes);
+    drop(conn);
+
+    let mut conn = fixture(&path);
+    run(&mut conn).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workflow_commands
+         JOIN workflow_reruns USING(run_id)
+         JOIN workflow_holds USING(run_id,node_key,branch_id,attempt)
+         WHERE event_id=41 AND applied_at=8 AND attempt=2
+         AND predecessor_attempt=1 AND reason='rerun'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(!conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .exists([])
+        .unwrap());
+}
+
+#[test]
+fn workflow_controls_bind_receipts_and_hold_reasons_to_exact_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = fixture(&dir.path().join("ember.db"));
+    run(&mut conn).unwrap();
+    for run_id in ["r", "other"] {
+        add_run(&conn, run_id, "legacy-app", 1).unwrap();
+    }
+    for (branch, attempt) in [("left", 1), ("left", 2), ("right", 2)] {
+        add_node(&conn, "r", "legacy-app", 1, "design", branch, attempt).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO workflow_commands(event_id,run_id,applied_at) VALUES (7,'r',10);
+         INSERT INTO workflow_holds(run_id,node_key,branch_id,attempt,reason)
+         VALUES ('r','design','left',1,'step'), ('r','design','right',2,'breakpoint');
+         INSERT INTO workflow_reruns(run_id,node_key,branch_id,attempt,predecessor_attempt)
+         VALUES ('r','design','left',2,1);",
+    )
+    .unwrap();
+    for invalid in [
+        "INSERT INTO workflow_commands(event_id,run_id,applied_at) VALUES (7,'other',11)",
+        "UPDATE workflow_commands SET run_id='missing'",
+        "UPDATE workflow_holds SET attempt=3",
+        "UPDATE workflow_holds SET reason='unknown'",
+        "UPDATE workflow_holds SET run_id='other'",
+        "UPDATE workflow_reruns SET attempt=3",
+        "UPDATE workflow_reruns SET join_group_id=99",
+        "UPDATE workflow_reruns SET branch_id='right'",
+        "UPDATE workflow_reruns SET predecessor_attempt=2",
+    ] {
+        assert!(conn.execute(invalid, []).is_err(), "{invalid}");
+    }
+}
