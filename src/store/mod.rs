@@ -22,6 +22,7 @@ pub mod events;
 pub mod jobs;
 pub mod memory;
 pub mod messages;
+pub mod roles;
 pub mod runs;
 pub mod scopes;
 pub mod skills;
@@ -46,6 +47,7 @@ pub use events::{
     EVENT_STATUS_PENDING, WEBHOOK_CALLBACK_KIND, WEBHOOK_TELEGRAM_KIND,
 };
 pub use messages::{SqliteConversationStore, SqliteStateStore};
+pub use roles::AgentRoleRecord;
 pub(crate) use snapshot_sources::SnapshotDbSources;
 
 pub fn now_unix() -> i64 {

@@ -110,6 +110,12 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 
 ### #30 — T05: agent roles + workflow agents (before #29)
 
+Step 1 in progress on [t05-versioned-agent-roles](https://github.com/Freeman-death/Ember/tree/t05-versioned-agent-roles).
+Migration 0012 adds versioned roles and preserves the existing thread and run
+records. Independent tests cover stale edits, rollback, pinned versions and invalid
+settings. Static review and a populated SQLite upgrade check passed. Rust CI and
+merge evidence are pending. Runtime permissions and automatic approvals are unchanged.
+
 Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
 - [ ] Next available migration and versioned role store and rebuilt role/run metadata tables
