@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 pub const DEFAULT_AGENT_PROFILE_ID: &str = "default";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentProfile {
     pub profile_id: String,
     pub name: String,
@@ -14,6 +14,28 @@ pub struct AgentProfile {
 }
 
 impl Db {
+    /// Bound the response before loading a legacy row into the editor.
+    pub(crate) fn editor_profile(&self, id: &str) -> Result<AgentProfile, SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let bytes: i64 = tx
+            .query_row(
+                "SELECT length(CAST(name AS BLOB)) + length(CAST(system_prompt AS BLOB))
+                  + length(CAST(worker_preamble AS BLOB))
+             FROM agent_profiles WHERE profile_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(SqliteStoreError::AgentProfileUnavailable)?;
+        if bytes > 256 * 1024 {
+            return Err(SqliteStoreError::ResponseTooLarge);
+        }
+        let profile = agent_profile_on_connection(&tx, id)?;
+        tx.commit()?;
+        Ok(profile)
+    }
+
     pub fn create_agent_profile(
         &self,
         id: &str,
