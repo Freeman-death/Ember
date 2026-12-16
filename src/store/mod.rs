@@ -340,6 +340,7 @@ impl Db {
         // former SCHEMA batch + ad-hoc ALTER/rebuild blocks. 0001 is
         // the old SCHEMA verbatim; 0002/0003 are the old ad-hoc repairs.
         crate::migrate::run(&mut conn)?;
+        crate::agent::roles::seed_roles(&mut conn)?;
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),

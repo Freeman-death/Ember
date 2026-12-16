@@ -16,11 +16,11 @@ a status entry.
 ## Current focus
 
 - **Next: [T19 slice 1](T19-evaluation-harness.md)** — establish the offline benchmark after T03, before T05. See the [implementation order](00-INDEX.md#implementation-order).
-- Then start [#30](https://github.com/Freeman-death/Ember/issues/30) T05 role storage alongside [T20 slices 1–2](T20-agent-safety.md).
+- [#30](https://github.com/Freeman-death/Ember/issues/30) T05 storage merged. Seed roles next and coordinate [T20 slices 1–2](T20-agent-safety.md).
 - T02 ([#27](https://github.com/Freeman-death/Ember/issues/27)) and all eight steps of T03 ([#28](https://github.com/Freeman-death/Ember/issues/28)) are merged. T05 precedes [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
-- Migrations through 0011 are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
+- Migrations through 0012 are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
 
 ## Phase 0 — foundations (complete)
 
@@ -110,17 +110,17 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 
 ### #30 — T05: agent roles + workflow agents (before #29)
 
-Step 1 in progress in [PR #109](https://github.com/Freeman-death/Ember/pull/109).
-Migration 0012 adds versioned roles and preserves the existing thread and run
-records. Independent tests cover stale edits, rollback, pinned versions and invalid
-settings. Static review, populated SQLite upgrade and pinned replay passed.
-[Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49806776273) passed
-on `895c03a`. The follow-up adds a raw SQL replay regression. Full native
-verification and merge remain pending. Runtime permissions are unchanged.
+Step 1 merged in [PR #109](https://github.com/Freeman-death/Ember/pull/109)
+(`e33ceb5`). [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49807336193)
+passed all six new role and migration regressions. Independent review passed.
+
+Step 2 on [t05-role-seeds](https://github.com/Freeman-death/Ember/tree/t05-role-seeds)
+imports the existing main prompt and five specialist roles. Runtime routing and
+tool permissions remain unchanged.
 
 Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
-- [ ] Next available migration and versioned role store and rebuilt role/run metadata tables
+- [x] Migration 0012, versioned role store and rebuilt role/run metadata tables
 - [ ] Land T20 slice 1 with T05 — classify tools and check registry coverage.
 - [ ] Land T20 slice 2 with T05 — propagate trust labels and taint through approval checks.
 - [ ] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
@@ -133,13 +133,12 @@ Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember
 
 ### #29 — T04: P2 gates/evidence/rework on graph nodes
 
-Step 1 in progress on [t04-evidence-extraction](https://github.com/Freeman-death/Ember/tree/t04-evidence-extraction).
-The extraction keeps the public API and existing P2 tests unchanged. A separate
-regression checks evidence and approval isolation for runs with identical hashes.
-Static review passed. CI and merge evidence are pending. Steps requiring reviewer
-identity still depend on #30. The baseline at `d5422bc` has 20 P2 tests.
+Step 1 merged in [PR #108](https://github.com/Freeman-death/Ember/pull/108)
+(`c4447e0`). [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49717651237)
+passed all 20 P2 tests and the new cross-run isolation regression.
+Independent review passed. Reviewer identity still depends on #30.
 
-- [ ] Pure extraction to `src/workflow/evidence.rs`; preserve all 20 current P2 tests
+- [x] Pure extraction to `src/workflow/evidence.rs`; preserve all 20 current P2 tests
 - [ ] Next available migration and transactional legacy workflow/stage/evidence migration
 - [ ] Revision-scoped evidence model; re-snapshot invalidates prior approvals
 - [ ] Confined command executor with additive `env_allow`, timeout, hashed logs/tail
