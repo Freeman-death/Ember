@@ -13,9 +13,9 @@ commands                                                shortcuts
 /purge <id>                                             alt+m/c/u/s/r overlays
 /new                                                    esc close
 /clear
+/profile
 /help
 /quit, /exit
-
 
 
 

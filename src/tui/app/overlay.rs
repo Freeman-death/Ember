@@ -120,6 +120,7 @@ pub const HELP_COMMANDS: &[&str] = &[
     "/purge <id>",
     "/new",
     "/clear",
+    "/profile",
     "/help",
     "/quit, /exit",
 ];
