@@ -49,6 +49,7 @@ pub enum Effect {
     /// Answer the pending approval dialog (`true` = allow). Esc/`n`
     /// produce `false` (fail-closed, D3).
     ApprovalDecision(bool),
+    ProfileAction(crate::tui::profile_action::ProfileAction),
     ListProfiles,
     SwitchProfile(String),
     /// Select and reopen the saved thread.
@@ -88,6 +89,7 @@ pub enum Overlay {
         scroll: u16,
     },
     Profiles {
+        editor: Option<Box<super::profile::Editor>>,
         ids: Vec<String>,
         active: String,
         selected: usize,

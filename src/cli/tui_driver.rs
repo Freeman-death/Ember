@@ -447,7 +447,8 @@ async fn handle_idle_effect(
         let _ = ui_tx.send(ember::tui::UiEvent::Notice(text));
     };
     match eff {
-        Effect::ListProfiles
+        Effect::ProfileAction(_)
+        | Effect::ListProfiles
         | Effect::SwitchProfile(_)
         | Effect::ResumeSession(_)
         | Effect::NewThread => {

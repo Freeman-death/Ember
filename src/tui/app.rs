@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 mod clock;
 mod keys;
 mod overlay;
+pub mod profile;
 mod submit;
 mod types;
 mod update;
@@ -292,6 +293,15 @@ impl App {
         match input {
             AppInput::Key(k) => self.update_key(k),
             AppInput::Paste(text) => {
+                if self.approval.is_none() {
+                    if let Some(Overlay::Profiles {
+                        editor: Some(form), ..
+                    }) = &mut self.overlay
+                    {
+                        form.insert(&text);
+                        return vec![];
+                    }
+                }
                 if !self.busy && self.overlay.is_none() && self.approval.is_none() {
                     let mut draft = text.replace("\r\n", "\n").replace('\r', "\n");
                     draft.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));

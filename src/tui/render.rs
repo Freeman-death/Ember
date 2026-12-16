@@ -74,6 +74,10 @@ fn render_active_overlay(buf: &mut Buffer, app: &App, area: Rect, pal: Palette) 
         }
         Overlay::Usage { scroll } => render_usage(buf, area, pal, app, *scroll),
         Overlay::Profiles {
+            editor: Some(form), ..
+        } => sessions::render_editor(buf, area, pal, form),
+        Overlay::Profiles {
+            editor: None,
             ids,
             active,
             selected,

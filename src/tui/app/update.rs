@@ -30,6 +30,7 @@ impl super::App {
                 stream,
             } => self.on_round_finished(usage, ttft, stream),
             UiEvent::TurnFinished => self.on_turn_finished(),
+            UiEvent::ProfileResult(result) => self.profile_result(result),
             UiEvent::ProfilesUnavailable => {
                 if matches!(self.overlay, Some(Overlay::Profiles { .. })) {
                     self.overlay = None;
@@ -48,6 +49,7 @@ impl super::App {
                     } else {
                         let selected = ids.iter().position(|id| id == &active).unwrap_or(0);
                         self.overlay = Some(Overlay::Profiles {
+                            editor: None,
                             ids,
                             active,
                             selected,

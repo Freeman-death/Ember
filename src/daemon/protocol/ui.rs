@@ -45,6 +45,9 @@ pub enum UiEventWire {
         stream_ms: u64,
     },
     TurnFinished,
+    ProfileResult {
+        result: crate::tui::profile_action::ProfileResult,
+    },
     ProfilesUnavailable,
     Profiles {
         ids: Vec<String>,
@@ -93,6 +96,9 @@ impl UiEventWire {
                 stream_ms: stream.as_millis() as u64,
             },
             UiEvent::TurnFinished => UiEventWire::TurnFinished,
+            UiEvent::ProfileResult(result) => Self::ProfileResult {
+                result: result.clone(),
+            },
             UiEvent::ProfilesUnavailable => Self::ProfilesUnavailable,
             UiEvent::Profiles { ids, active } => Self::Profiles {
                 ids: ids.clone(),
@@ -133,6 +139,7 @@ impl UiEventWire {
                 stream: Duration::from_millis(stream_ms),
             },
             UiEventWire::TurnFinished => UiEvent::TurnFinished,
+            UiEventWire::ProfileResult { result } => UiEvent::ProfileResult(result),
             UiEventWire::ProfilesUnavailable => UiEvent::ProfilesUnavailable,
             UiEventWire::Profiles { ids, active } => UiEvent::Profiles { ids, active },
             UiEventWire::SessionHistory { messages } => UiEvent::SessionHistory(messages),

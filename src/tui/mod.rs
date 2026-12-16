@@ -21,6 +21,7 @@ pub mod app;
 pub mod approver;
 pub mod events;
 pub mod plain_sink;
+pub mod profile_action;
 pub mod render;
 
 pub use app::{
@@ -38,6 +39,11 @@ pub async fn selection_effect(
     effect: &Effect,
 ) -> (UiEvent, bool) {
     match effect {
+        Effect::ProfileAction(action) => {
+            let result = profile_action::profile_action(session, action);
+            let refresh = matches!(result, profile_action::ProfileResult::Saved(_));
+            (UiEvent::ProfileResult(result), refresh)
+        }
         Effect::ListProfiles => {
             let active = session.profile_id();
             match session.db.profile_picker_ids() {

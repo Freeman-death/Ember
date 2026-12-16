@@ -143,6 +143,7 @@ impl super::App {
                     return Some(Vec::new());
                 }
                 self.overlay = Some(super::Overlay::Profiles {
+                    editor: None,
                     ids: Vec::new(),
                     active: String::new(),
                     selected: 0,

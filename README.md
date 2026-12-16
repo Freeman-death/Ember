@@ -104,6 +104,15 @@ chosen prompt and the selection persists across restarts. The picker also
 works with a running daemon that supports this command. Finish the current
 turn and any worker activity before switching.
 
+Press **n** in the picker to create a profile or **e** to edit the highlighted
+one. Tab and Shift+Tab move between fields. Enter inserts a newline in prompt
+fields. Paste multiline text, use Ctrl+U to clear the current field, Ctrl+S
+to save, or Esc to discard. Existing IDs are fixed. For new profiles, a
+blank name uses the ID and a blank worker preamble copies the default's.
+Saving returns to the picker with the saved row highlighted. Press Enter
+to switch. The form supports up to 56 KiB of JSON-encoded data including
+field names and escapes. Use the file-based CLI below for larger prompts.
+
 The picker supports up to 1,024 IDs of 4 KiB each, totaling at most 1 MiB.
 
 Run `ember profile list` to see prompt profile IDs. The asterisk marks the

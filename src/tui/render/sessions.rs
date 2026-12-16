@@ -88,7 +88,7 @@ pub(super) fn render_profiles(
     let title = if ids.is_empty() {
         "/profile   loading…"
     } else {
-        "/profile   ↑↓ select · enter switch · esc cancel"
+        "/profile  ↑↓ select · enter switch · n new · e edit · esc cancel"
     };
     put_line(
         buf,
@@ -114,5 +114,81 @@ pub(super) fn render_profiles(
             area.width,
             &Line::styled(text, style),
         );
+    }
+}
+
+pub(super) fn render_editor(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: Palette,
+    form: &crate::tui::app::profile::Editor,
+) {
+    let title = if form.editing {
+        "Edit profile"
+    } else {
+        "New profile"
+    };
+    let mut lines = vec![Line::styled(title, pal.white_bold())];
+    let labels = ["ID", "Name", "System prompt", "Worker preamble"];
+    for (i, label) in labels.iter().enumerate() {
+        let text = &form.fields[i];
+        let preview = if text.is_empty() {
+            match i {
+                1 => "(defaults to ID)".into(),
+                3 => "(inherits default)".into(),
+                _ => String::new(),
+            }
+        } else {
+            text.chars()
+                .take(100)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        };
+        let style = if i == form.field {
+            pal.reversed()
+        } else {
+            pal.muted()
+        };
+        lines.push(Line::styled(format!("{label}: {preview}"), style));
+    }
+    let value = &form.fields[form.field];
+    let mut input = value.clone();
+    input.insert(form.cursor, '▏');
+    let width = usize::from(area.width.max(1));
+    let mut rows = Vec::new();
+    let mut cursor_row = 0;
+    let mut row = String::new();
+    let mut cols = 0;
+    for (pos, c) in input.char_indices() {
+        let c = if c == '\t' { ' ' } else { c };
+        let size = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if c == '\n' || cols + size > width {
+            rows.push(std::mem::take(&mut row));
+            cols = 0;
+        }
+        if pos == form.cursor {
+            cursor_row = rows.len();
+        }
+        if !c.is_control() {
+            row.push(c);
+            cols += size;
+        }
+    }
+    rows.push(row);
+    let available = usize::from(area.height.saturating_sub(8));
+    let start = (cursor_row + 1).saturating_sub(available);
+    lines.push(Line::raw(""));
+    lines.extend(rows.into_iter().skip(start).take(available).map(Line::raw));
+    let status = if form.pending {
+        "Working…"
+    } else {
+        &form.error
+    };
+    lines.push(Line::styled(status.to_owned(), pal.white_bold()));
+    lines.push(Line::raw(
+        "Tab field · Enter newline · Ctrl+U clear · Ctrl+S save · Esc cancel",
+    ));
+    for (y, line) in (area.y..area.bottom()).zip(lines) {
+        put_line(buf, area.x, y, area.width, &line);
     }
 }

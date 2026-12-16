@@ -1286,3 +1286,61 @@ fn profile_picker_highlights_current_and_confirms_or_cancels() {
         }
     }
 }
+
+#[test]
+fn profile_picker_opens_create_form() {
+    let (mut app, _) = fixture_app(false);
+    submit(&mut app, "/profile");
+    app.update_ui(UiEvent::Profiles {
+        ids: vec!["default".into()],
+        active: "default".into(),
+    });
+    app.update_key(key(KeyCode::Char('n')));
+    assert!(rows(&render(&app, 80, 24))
+        .join("\n")
+        .contains("New profile"));
+}
+
+#[test]
+fn profile_draft_handles_paste_rejection_and_cancel() {
+    use ember::tui::{
+        profile_action::{ProfileAction, ProfileResult},
+        AppInput,
+    };
+    let (mut app, _) = fixture_app(false);
+    submit(&mut app, "/profile");
+    app.update_ui(UiEvent::Profiles {
+        ids: vec!["default".into()],
+        active: "default".into(),
+    });
+    app.update_key(key(KeyCode::Char('n')));
+    app.update(AppInput::Paste("test".into()));
+    app.update_key(key(KeyCode::Tab));
+    app.update_key(key(KeyCode::Tab));
+    app.update(AppInput::Paste("First\r\nRésumé".into()));
+    let effects = app.update_key(ctrl_key(KeyCode::Char('s')));
+    let [Effect::ProfileAction(ProfileAction::Create(profile))] = effects.as_slice() else {
+        panic!("missing create")
+    };
+    assert_eq!(profile.system_prompt, "First\nRésumé");
+    app.update_ui(UiEvent::ProfileResult(ProfileResult::Error(
+        "Duplicate".into(),
+    )));
+    assert!(rows(&render(&app, 80, 24)).join("\n").contains("Duplicate"));
+    assert_eq!(app.update_key(ctrl_key(KeyCode::Char('s'))), effects);
+    app.update_ui(UiEvent::ProfileResult(ProfileResult::Saved("test".into())));
+    assert_eq!(
+        app.update_key(key(KeyCode::Char('e'))),
+        vec![Effect::ProfileAction(ProfileAction::Load("test".into()))]
+    );
+    app.update_ui(UiEvent::ProfileResult(ProfileResult::Loaded(
+        profile.clone(),
+    )));
+    assert!(rows(&render(&app, 80, 24)).join("\n").contains("First"));
+    app.update_key(key(KeyCode::Esc));
+    assert_eq!(
+        app.update_key(key(KeyCode::Enter)),
+        vec![Effect::SwitchProfile("test".into())]
+    );
+    assert!(app.input().is_empty());
+}
