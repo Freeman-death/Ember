@@ -480,10 +480,14 @@ mod tests {
     #[test]
     fn detach_at_dir_dup_fd_not_inherited_by_child() {
         use std::collections::HashSet;
-        fn parent_fds() -> HashSet<String> {
+        // Descriptor numbers are reused while other tests run. Match only
+        // handles to our unique directory, excluding the /proc iterator.
+        fn parent_fds(target: &std::path::Path) -> HashSet<String> {
             std::fs::read_dir("/proc/self/fd")
                 .expect("read /proc/self/fd")
-                .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+                .flatten()
+                .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|path| path == target))
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .collect()
         }
         let dir = tempfile::tempdir().expect("td");
@@ -495,13 +499,15 @@ mod tests {
         for _ in 0..20 {
             keep_alive.push(std::fs::File::open("/dev/null").expect("open /dev/null"));
         }
-        let before = parent_fds();
+        let target = dir.path().canonicalize().expect("canonical temp dir");
+        let before = parent_fds(&target);
+        assert_eq!(before.len(), 1, "expected the original directory handle");
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg("ls /proc/self/fd")
             .stdin(std::process::Stdio::null());
         detach_at_dir(&mut cmd, &handle).expect("detach_at_dir");
-        let after = parent_fds();
+        let after = parent_fds(&target);
         let new_fds: Vec<&String> = after.difference(&before).collect();
         assert!(
             !new_fds.is_empty(),
