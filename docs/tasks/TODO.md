@@ -4,7 +4,7 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-Verified against `development` at `bd577b7` on 2026-12-15.
+Verified against `development` at `0cdffa5` on 2026-12-16.
 
 ## How to use this ledger
 
@@ -15,8 +15,8 @@ a status entry.
 
 ## Current focus
 
-- **Next: [#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 8** — expose run controls and inspection through the CLI and socket. Keep orchestration in the daemon. Steps 1–7 are merged.
-- T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)). Finish T03 before [#30](https://github.com/Freeman-death/Ember/issues/30) T05, then [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
+- **Next: [#30](https://github.com/Freeman-death/Ember/issues/30) T05 step 1** — add the versioned role store and role/run metadata using the next available migration. Check `MIGRATIONS` before assigning a number.
+- T02 ([#27](https://github.com/Freeman-death/Ember/issues/27)) and all eight steps of T03 ([#28](https://github.com/Freeman-death/Ember/issues/28)) are merged. T05 precedes [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
 - Migrations through 0011 are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
@@ -98,7 +98,9 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 - [x] Daemon handlers, `runs.status` pause backing, usage accounting and budget pauses ([#86](https://github.com/Freeman-death/Ember/pull/86), `bd577b7`)
   - All 63 runner tests passed, including daemon restart, two-branch pause/resume, cancellation and idle budget enforcement.
   - Full native CI, [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49666249869) and 20/20 restart runs passed. Built-ins acknowledge cancellation immediately. Live worker interrupts and timeouts belong with T04/T05 executors.
-- [ ] Run CLI + socket methods; no client-side orchestration
+- [x] Run CLI and owner socket methods ([#88](https://github.com/Freeman-death/Ember/pull/88), `0cdffa5`). The daemon owns orchestration.
+  - All 64 runner and 8 CLI tests passed, including version pinning, step/rerun recovery, selector validation and ASCII graph inspection.
+  - Full native CI, [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49684376011), 20/20 restart checks and 160/160 concurrent socket probes passed. [PR evidence](https://github.com/Freeman-death/Ember/pull/88) covers all seven T03 acceptance cases.
 
 ### #30 — T05: agent roles + workflow agents (before #29)
 
