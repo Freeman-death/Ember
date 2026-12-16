@@ -5,6 +5,7 @@ T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
 Verified against `development` at `b0f2568` on 2026-12-16.
+- [ ] Add create and edit forms to the live `/profile` picker.
 
 - [ ] Add `ember profile create` and `ember profile edit` for local prompt profiles ([PR #114](https://github.com/Freeman-death/Ember/pull/114)).
 
