@@ -134,8 +134,8 @@ pub(super) fn render_editor(
         let text = &form.fields[i];
         let preview = if text.is_empty() {
             match i {
-                1 => "(defaults to ID)".into(),
-                3 => "(inherits default)".into(),
+                1 if !form.editing => "(defaults to ID)".into(),
+                3 if !form.editing => "(inherits default)".into(),
                 _ => String::new(),
             }
         } else {

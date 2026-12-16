@@ -11,7 +11,7 @@ const TOO_LARGE: &str = "Profile exceeds the 56 KiB encoded form limit. Use embe
 pub enum ProfileAction {
     Load(String),
     Create(AgentProfile),
-    Edit(AgentProfile),
+    Edit(AgentProfile, [u8; 32]),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,7 +24,7 @@ pub enum ProfileResult {
 pub fn validate_action(action: &ProfileAction) -> Result<(), String> {
     let id = match action {
         ProfileAction::Load(id) => id,
-        ProfileAction::Create(p) | ProfileAction::Edit(p) => &p.profile_id,
+        ProfileAction::Create(p) | ProfileAction::Edit(p, _) => &p.profile_id,
     };
     if id.trim().is_empty() || id.len() > 4096 || id.contains(char::is_control) {
         return Err("Enter a profile ID of up to 4096 bytes without control characters.".into());
@@ -33,7 +33,7 @@ pub fn validate_action(action: &ProfileAction) -> Result<(), String> {
     if creating && id.starts_with('-') {
         return Err("Choose an ID that does not start with a dash.".into());
     }
-    if let ProfileAction::Create(p) | ProfileAction::Edit(p) = action {
+    if let ProfileAction::Create(p) | ProfileAction::Edit(p, _) = action {
         if !(creating && p.name.is_empty())
             && (p.name.trim().is_empty() || p.name.contains(char::is_control))
         {
@@ -94,14 +94,9 @@ fn execute(db: &Db, action: &ProfileAction) -> Result<ProfileResult, String> {
                 })?;
             Ok(ProfileResult::Saved(p.profile_id.clone()))
         }
-        ProfileAction::Edit(p) => {
-            db.edit_agent_profile(
-                &p.profile_id,
-                Some(&p.name),
-                Some(&p.system_prompt),
-                Some(&p.worker_preamble),
-            )
-            .map_err(|e| e.to_string())?;
+        ProfileAction::Edit(p, revision) => {
+            db.save_editor_profile(p, revision)
+                .map_err(|e| e.to_string())?;
             Ok(ProfileResult::Saved(p.profile_id.clone()))
         }
     }
@@ -135,13 +130,31 @@ mod tests {
             execute(&db, &load).unwrap(),
             ProfileResult::Loaded(draft.clone())
         );
+        let revision = draft.revision();
         draft.worker_preamble = "Read carefully".into();
-        execute(&db, &ProfileAction::Edit(draft.clone())).unwrap();
+        execute(&db, &ProfileAction::Edit(draft.clone(), revision)).unwrap();
         let mut invalid = draft.clone();
         invalid.system_prompt = " ".into();
-        assert!(execute(&db, &ProfileAction::Edit(invalid)).is_err());
+        assert!(execute(&db, &ProfileAction::Edit(invalid, draft.revision())).is_err());
         assert_eq!(execute(&db, &load).unwrap(), ProfileResult::Loaded(draft));
         assert_eq!(db.selected_agent_profile_id().unwrap(), "default");
+    }
+
+    #[test]
+    fn stale_form_cannot_overwrite_a_concurrent_cli_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ember.db");
+        let db = Db::open(&path).unwrap();
+        let mut draft = db.editor_profile("default").unwrap();
+        let revision = draft.revision();
+        draft.name = "New name".into();
+        let other = Db::open(&path).unwrap();
+        other
+            .edit_agent_profile("default", None, Some("Newer prompt"), None)
+            .unwrap();
+        let newer = other.agent_profile("default").unwrap();
+        assert!(execute(&db, &ProfileAction::Edit(draft, revision)).is_err());
+        assert_eq!(db.agent_profile("default").unwrap(), newer);
     }
 
     #[test]
@@ -152,7 +165,7 @@ mod tests {
         let mut edited = original.clone();
         edited.system_prompt = "line\n".repeat(10000);
         assert_eq!(
-            execute(&db, &ProfileAction::Edit(edited)),
+            execute(&db, &ProfileAction::Edit(edited, original.revision())),
             Err(TOO_LARGE.into())
         );
         assert_eq!(db.agent_profile("default").unwrap(), original);

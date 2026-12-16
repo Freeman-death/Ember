@@ -109,6 +109,8 @@ one. Tab and Shift+Tab move between fields. Enter inserts a newline in prompt
 fields. Paste multiline text, use Ctrl+U to clear the current field, Ctrl+S
 to save, or Esc to discard. Existing IDs are fixed. For new profiles, a
 blank name uses the ID and a blank worker preamble copies the default's.
+If another writer changes the profile, saving keeps your draft open and
+reports the conflict. Cancel and reopen to load the latest version.
 Saving returns to the picker with the saved row highlighted. Press Enter
 to switch. The form supports up to 56 KiB of JSON-encoded data including
 field names and escapes. Use the file-based CLI below for larger prompts.

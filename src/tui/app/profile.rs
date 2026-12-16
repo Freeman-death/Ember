@@ -9,6 +9,7 @@ pub struct Editor {
     pub field: usize,
     pub cursor: usize,
     pub editing: bool,
+    pub revision: [u8; 32],
     pub pending: bool,
     pub error: String,
 }
@@ -45,7 +46,7 @@ impl Editor {
             worker_preamble,
         };
         let action = if self.editing {
-            ProfileAction::Edit(profile)
+            ProfileAction::Edit(profile, self.revision)
         } else {
             ProfileAction::Create(profile)
         };
@@ -138,6 +139,7 @@ impl super::App {
         }
         match result {
             ProfileResult::Loaded(p) => {
+                form.revision = p.revision();
                 form.fields = [p.profile_id, p.name, p.system_prompt, p.worker_preamble];
                 form.field = 1;
                 form.cursor = form.fields[1].len();

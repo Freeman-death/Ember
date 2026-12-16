@@ -13,11 +13,35 @@ pub struct AgentProfile {
     pub worker_preamble: String,
 }
 
+impl AgentProfile {
+    /// Length prefixes distinguish fields even when their contents overlap.
+    pub fn revision(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for value in [
+            &self.profile_id,
+            &self.name,
+            &self.system_prompt,
+            &self.worker_preamble,
+        ] {
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        hash.finalize().into()
+    }
+}
+
 impl Db {
     /// Bound the response before loading a legacy row into the editor.
     pub(crate) fn editor_profile(&self, id: &str) -> Result<AgentProfile, SqliteStoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        let profile = Self::read_editor_profile(&tx, id)?;
+        tx.commit()?;
+        Ok(profile)
+    }
+
+    fn read_editor_profile(tx: &Connection, id: &str) -> Result<AgentProfile, SqliteStoreError> {
         let bytes: i64 = tx
             .query_row(
                 "SELECT length(CAST(name AS BLOB)) + length(CAST(system_prompt AS BLOB))
@@ -31,9 +55,30 @@ impl Db {
         if bytes > 256 * 1024 {
             return Err(SqliteStoreError::ResponseTooLarge);
         }
-        let profile = agent_profile_on_connection(&tx, id)?;
+        agent_profile_on_connection(tx, id)
+    }
+
+    pub(crate) fn save_editor_profile(
+        &self,
+        p: &AgentProfile,
+        revision: &[u8; 32],
+    ) -> Result<(), SqliteStoreError> {
+        let mut conn = self.lock()?;
+        // Reserve the writer before comparing so another process cannot
+        // change the row between the revision check and the update.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::read_editor_profile(&tx, &p.profile_id)?.revision() != *revision {
+            return Err(SqliteStoreError::ProfileConflict);
+        }
+        Self::update_profile(
+            &tx,
+            &p.profile_id,
+            Some(&p.name),
+            Some(&p.system_prompt),
+            Some(&p.worker_preamble),
+        )?;
         tx.commit()?;
-        Ok(profile)
+        Ok(())
     }
 
     pub fn create_agent_profile(
@@ -90,7 +135,18 @@ impl Db {
         prompt: Option<&str>,
         worker: Option<&str>,
     ) -> Result<(), SqliteStoreError> {
-        let changed = self.lock()?.execute(
+        let conn = self.lock()?;
+        Self::update_profile(&conn, id, name, prompt, worker)
+    }
+
+    fn update_profile(
+        conn: &Connection,
+        id: &str,
+        name: Option<&str>,
+        prompt: Option<&str>,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let changed = conn.execute(
             "UPDATE agent_profiles SET name=coalesce(?2, name),
              system_prompt=coalesce(?3, system_prompt),
              worker_preamble=coalesce(?4, worker_preamble) WHERE profile_id=?1",

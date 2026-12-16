@@ -1524,10 +1524,10 @@ fn daemon_profile_form_creates_loads_and_edits_without_switching() {
                 ),
                 (
                     ProfileAction::Load("demo".into()),
-                    ProfileResult::Loaded(profile),
+                    ProfileResult::Loaded(profile.clone()),
                 ),
                 (
-                    ProfileAction::Edit(edited.clone()),
+                    ProfileAction::Edit(edited.clone(), profile.revision()),
                     ProfileResult::Saved("demo".into()),
                 ),
                 (
