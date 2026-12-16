@@ -16,7 +16,7 @@ a status entry.
 ## Current focus
 
 - **Next: [T19 slice 1](T19-evaluation-harness.md)** — establish the offline benchmark after T03, before T05. See the [implementation order](00-INDEX.md#implementation-order).
-- [#30](https://github.com/Freeman-death/Ember/issues/30) T05 storage merged. Seed roles next and coordinate [T20 slices 1–2](T20-agent-safety.md).
+- [#30](https://github.com/Freeman-death/Ember/issues/30) T05 steps 1–2 merged. Next, resolve per-thread prompts and models and coordinate [T20 slices 1–2](T20-agent-safety.md).
 - T02 ([#27](https://github.com/Freeman-death/Ember/issues/27)) and all eight steps of T03 ([#28](https://github.com/Freeman-death/Ember/issues/28)) are merged. T05 precedes [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
@@ -114,16 +114,18 @@ Step 1 merged in [PR #109](https://github.com/Freeman-death/Ember/pull/109)
 (`e33ceb5`). [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49807336193)
 passed all six new role and migration regressions. Independent review passed.
 
-Step 2 on [t05-role-seeds](https://github.com/Freeman-death/Ember/tree/t05-role-seeds)
-imports the existing main prompt and five specialist roles. Runtime routing and
-tool permissions remain unchanged.
+Step 2 merged in [PR #110](https://github.com/Freeman-death/Ember/pull/110)
+(`ff8641a`). Independent review and [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49808754017)
+passed, including four seed tests. The main role preserves the installed prompt
+and specialist roles start with no granted tools. Full native Mac checks and
+screenshots remain unverified. Runtime routing is the next step.
 
 Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
 - [x] Migration 0012, versioned role store and rebuilt role/run metadata tables
 - [ ] Land T20 slice 1 with T05 — classify tools and check registry coverage.
 - [ ] Land T20 slice 2 with T05 — propagate trust labels and taint through approval checks.
-- [ ] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
+- [x] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
 - [ ] Role-aware prompt/model resolution with explicit unknown-model failure
 - [ ] Advertised and runtime tool permission enforcement (built-ins included)
 - [ ] Structured `complete_node` validation + deduped completion event
