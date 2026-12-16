@@ -98,13 +98,21 @@ continuations to the triggering turn.
 
 ### Agent prompt profiles
 
+In the TUI, enter `/profile`, move with ↑ or ↓ and press Enter to switch.
+Esc cancels. The current conversation stays open. The next turn uses the
+chosen prompt and the selection persists across restarts. The picker also
+works with a running daemon that supports this command. Finish the current
+turn and any worker activity before switching.
+
+The picker supports up to 1,024 IDs of 4 KiB each, totaling at most 1 MiB.
+
 Run `ember profile list` to see prompt profile IDs. The asterisk marks the
 profile selected for the next agent session. Run `ember profile use <id>` to
 select an existing profile in the same database Ember uses for conversations
 (`EMBER_DB` or the database in `EMBER_DATA_DIR`). Use `ember profile use default`
 to select the default profile again.
 
-The new selection applies when you next start Ember in-process or restart
+A CLI selection applies when you next start Ember in-process or restart
 its daemon. An already running agent keeps its loaded profile across thread
 switches and uses it for new workers in that session. Profile selection
 changes the root prompt and worker preamble. Tool permissions and

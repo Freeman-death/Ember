@@ -1262,3 +1262,27 @@ fn issue_40_enter_honors_selection_over_exact_command() {
         .join("\n")
         .contains("demo skill"));
 }
+
+#[test]
+fn profile_picker_highlights_current_and_confirms_or_cancels() {
+    let (mut app, _) = fixture_app(false);
+    for confirm in [false, true] {
+        assert_eq!(submit(&mut app, "/profile"), vec![Effect::ListProfiles]);
+        app.update_ui(UiEvent::Profiles {
+            ids: vec!["default".into(), "focused".into()],
+            active: "focused".into(),
+        });
+        assert!(rows(&render(&app, 80, 24))
+            .iter()
+            .any(|line| line.contains("focused") && line.contains("active")));
+        if confirm {
+            app.update_key(key(KeyCode::Up));
+            assert_eq!(
+                app.update_key(key(KeyCode::Enter)),
+                vec![Effect::SwitchProfile("default".into())]
+            );
+        } else {
+            assert!(app.update_key(key(KeyCode::Esc)).is_empty());
+        }
+    }
+}

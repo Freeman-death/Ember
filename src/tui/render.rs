@@ -73,6 +73,11 @@ fn render_active_overlay(buf: &mut Buffer, app: &App, area: Rect, pal: Palette) 
             }
         }
         Overlay::Usage { scroll } => render_usage(buf, area, pal, app, *scroll),
+        Overlay::Profiles {
+            ids,
+            active,
+            selected,
+        } => sessions::render_profiles(buf, area, pal, ids, active, *selected),
         Overlay::Sessions { selected } => render_sessions(buf, area, pal, app, *selected),
         Overlay::Memory { selected, expanded } => {
             render_memory(buf, area, pal, app, *selected, *expanded);
