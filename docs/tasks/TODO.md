@@ -6,6 +6,8 @@ Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
 Verified against `development` at `b0f2568` on 2026-12-16.
 
+- [ ] Add `ember profile create` and `ember profile edit` for local prompt profiles ([PR #114](https://github.com/Freeman-death/Ember/pull/114)).
+
 - [ ] Agent prompt profile switcher ([PR #113](https://github.com/Freeman-death/Ember/pull/113)). Add a persisted selection
   for interactive agent prompts, expose it through the local CLI, and verify
   restart and daemon snapshot behavior.

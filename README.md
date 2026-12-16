@@ -102,7 +102,7 @@ Run `ember profile list` to see prompt profile IDs. The asterisk marks the
 profile selected for the next agent session. Run `ember profile use <id>` to
 select an existing profile in the same database Ember uses for conversations
 (`EMBER_DB` or the database in `EMBER_DATA_DIR`). Use `ember profile use default`
-to restore the shipped profile.
+to select the default profile again.
 
 The new selection applies when you next start Ember in-process or restart
 its daemon. An already running agent keeps its loaded profile across thread
@@ -110,10 +110,25 @@ switches and uses it for new workers in that session. Profile selection
 changes the root prompt and worker preamble. Tool permissions and
 workflow role definitions follow their existing rules.
 
-Custom profiles are existing rows in the `agent_profiles` SQLite table.
-To provision one with SQLite tooling, insert a new row with a unique
-`profile_id`, a `name`, a `system_prompt`, and a `worker_preamble` before
-selecting it. The CLI exposes listing and selection.
+Write your root prompt in `root.txt`, then create and select a profile.
+Use `edit` to update individual fields, such as the worker instructions in
+`worker.txt`.
+
+```sh
+ember profile create focused --prompt-file root.txt --name "Focused work"
+ember profile use focused
+ember profile edit focused --worker-preamble-file worker.txt
+ember profile edit focused --prompt-file revised-root.txt
+```
+
+Creation requires a unique ID and `--prompt-file`. The name defaults to the ID.
+Omit `--worker-preamble-file` to copy the current default profile's worker
+preamble. Both commands accept the same three flags. An edit requires at
+least one field and preserves all omitted fields. Neither command switches
+profiles. Supply nonblank UTF-8 text files up to 64 KiB each. Newlines are
+preserved. When you edit a profile in use, newly loaded workers can pick up
+the new text while running threads still use cached prompts. Restart Ember
+or its daemon to apply the edits consistently.
 
 ## How it works
 
