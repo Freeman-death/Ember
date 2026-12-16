@@ -74,8 +74,16 @@ fn open(path: &Path, flow: &WorkflowDraft) -> Db {
     let db = Db::open(path).unwrap();
     db.create_workflow_definition(DEF_ID, "Executors", "", flow)
         .unwrap();
-    db.publish_workflow_definition(DEF_ID, 1, &BTreeSet::from(["developer".to_owned()]))
-        .unwrap();
+    db.publish_workflow_definition(
+        DEF_ID,
+        1,
+        &BTreeSet::from([
+            "developer".to_owned(),
+            "architect".to_owned(),
+            "engineer".to_owned(),
+        ]),
+    )
+    .unwrap();
     let started = start(&db, RUN_ID, 1).unwrap();
     db.apply_workflow_event(started, 20).unwrap();
     db
@@ -294,3 +302,6 @@ async fn controls_gate_execution_and_reruns_have_independent_results() {
     ));
     assert_eq!(events(&db), before);
 }
+
+#[path = "agent_execution.rs"]
+mod agent_execution;

@@ -2,6 +2,7 @@ pub mod errors;
 pub mod job;
 pub mod local;
 pub mod memory;
+mod run;
 pub mod skill;
 pub mod subagent;
 pub mod workflow;
@@ -72,6 +73,7 @@ pub fn all_tools(
         stop_sender,
     }) as Box<dyn Tool<ChannelSender>>);
     tools.push(Box::new(memory::RememberTool { db: db.clone() }) as Box<dyn Tool<ChannelSender>>);
+    run::register(&mut tools, db, approver, &data_dir);
     let shell = workflow::WorkflowToolShell {
         db: db.clone(),
         approver: approver.clone(),
@@ -111,4 +113,10 @@ pub const TOOL_NAMES: &[&str] = &[
     "workflow_approve",
     "workflow_promote",
     "workflow_preview",
+    "run_start",
+    "run_status",
+    "run_command",
 ];
+
+mod policy;
+pub(crate) use policy::workflow_tools;

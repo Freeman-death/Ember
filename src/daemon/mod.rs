@@ -43,6 +43,7 @@ pub mod session_conn;
 pub mod snapshot;
 mod transport;
 mod workflow;
+mod workflow_agents;
 pub mod workflow_defs;
 mod workflow_runs;
 

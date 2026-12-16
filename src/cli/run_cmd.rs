@@ -9,10 +9,11 @@ use std::io::{self, Read, Write};
 use thiserror::Error;
 
 const USAGE: &str = "usage: ember run <command> (requires ember daemon)
+  approvals | decide REQUEST_ID allow|deny
   start DEF [--input FILE|JSON] [--mode auto|step]
   list | status ID | graph ID | logs ID NODE
   continue ID [NODE] [--branch-id BRANCH]
-  rerun ID NODE [--branch-id BRANCH] [--prompt-file FILE] [--role-version N]
+  rerun ID NODE [--branch-id BRANCH] [--prompt-file FILE] [--role-version N] [--model MODEL]
   skip ID NODE --port PORT [--branch-id BRANCH]
   mode ID auto|step
   pause ID | resume ID | cancel ID";
@@ -148,6 +149,15 @@ fn options<'a>(
 
 fn parse(args: &[&str]) -> Result<Request, Error> {
     use Request::*;
+    if args == ["approvals"] {
+        return Ok(RunApprovals);
+    }
+    if let ["decide", id, decision @ ("allow" | "deny")] = args {
+        return Ok(RunDecide {
+            request_id: positional(id)?,
+            allow: *decision == "allow",
+        });
+    }
     if args == ["list"] {
         return Ok(RunsList);
     }
@@ -198,25 +208,38 @@ fn parse(args: &[&str]) -> Result<Request, Error> {
                 branch_id: opts.get("--branch-id").copied().map(String::from),
             })
         }
-        ("rerun", [node, flags @ ..]) => {
-            let opts = options(flags, &["--branch-id", "--role-version", "--prompt-file"])?;
-            let role_version = opts
-                .get("--role-version")
-                .map(|v| v.parse::<i64>().ok().filter(|n| *n > 0).ok_or(Error::Args))
-                .transpose()?;
-            Ok(RunRerun {
-                run_id,
-                node_key: positional(node)?,
-                role_version,
-                prompt_override: opts
-                    .get("--prompt-file")
-                    .map(|f| read_file(f))
-                    .transpose()?,
-                branch_id: opts.get("--branch-id").copied().map(String::from),
-            })
-        }
+        ("rerun", [node, flags @ ..]) => rerun(run_id, node, flags),
         _ => Err(Error::Args),
     }
+}
+
+fn rerun(run_id: String, node: &str, flags: &[&str]) -> Result<Request, Error> {
+    let opts = options(
+        flags,
+        &["--branch-id", "--role-version", "--prompt-file", "--model"],
+    )?;
+    let role_version = opts
+        .get("--role-version")
+        .map(|v| v.parse::<i64>().ok().filter(|n| *n > 0).ok_or(Error::Args))
+        .transpose()?;
+    let model_override = opts.get("--model").copied().map(String::from);
+    if model_override
+        .as_ref()
+        .is_some_and(|id| id.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+        return Err(Error::Args);
+    }
+    Ok(Request::RunRerun {
+        run_id,
+        node_key: positional(node)?,
+        role_version,
+        model_override,
+        prompt_override: opts
+            .get("--prompt-file")
+            .map(|f| read_file(f))
+            .transpose()?,
+        branch_id: opts.get("--branch-id").copied().map(String::from),
+    })
 }
 
 #[cfg(test)]
@@ -236,6 +259,14 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn rerun_model_is_one_explicit_catalog_identifier() {
+        assert!(
+            matches!(parse(&["rerun","id","node","--model","catalog/alpha"]),Ok(Request::RunRerun{model_override:Some(model),..}) if model=="catalog/alpha")
+        );
+        assert!(parse(&["rerun", "id", "node", "--model", " "]).is_err());
     }
 
     #[test]

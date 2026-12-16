@@ -31,6 +31,7 @@ pub mod ingress;
 pub mod migrate;
 pub mod picker;
 pub mod provider;
+pub mod safety;
 #[cfg(feature = "security")]
 pub mod security;
 #[cfg(feature = "security")]

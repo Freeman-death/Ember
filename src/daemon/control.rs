@@ -485,6 +485,8 @@ where
         }
         Request::RunsList
         | Request::RunStart { .. }
+        | Request::RunApprovals
+        | Request::RunDecide { .. }
         | Request::RunStatus { .. }
         | Request::RunGraph { .. }
         | Request::RunLogs { .. }

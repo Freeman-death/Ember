@@ -6,6 +6,7 @@ pub(in crate::store) use budget::refresh as refresh_run_budget;
 mod cancel;
 mod controls;
 mod execution;
+pub(crate) use execution::AgentJob;
 
 use super::{get_run_on, Db, NodeRunStatus, RunMode, RunRecord, RunStatus, SqliteStoreError};
 use crate::store::events::enqueue_event_on;

@@ -67,6 +67,13 @@ impl<F: FnMut(&str) -> bool> ReferenceCheck<'_, F> {
         let mut parts = reference.trim().split('.');
         let root = parts.next();
         let next = parts.next();
+        if root == Some("item") && matches!(self.node.config, NodeConfig::Agent(_)) {
+            return if next.is_none_or(segment) && parts.all(segment) {
+                Ok(())
+            } else {
+                Err(self.malformed())
+            };
+        }
         let producer = match (root, next) {
             (Some("run"), Some("input")) => None,
             (Some("nodes"), Some(key)) if segment(key) && parts.next() == Some("output") => {

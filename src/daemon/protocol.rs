@@ -82,6 +82,10 @@ pub enum Request {
         #[serde(default = "auto_mode")]
         mode: String,
     },
+    #[serde(rename = "run.approvals")]
+    RunApprovals,
+    #[serde(rename = "run.decide")]
+    RunDecide { request_id: String, allow: bool },
     #[serde(rename = "run.status")]
     RunStatus { run_id: String },
     #[serde(rename = "run.continue")]
@@ -97,6 +101,8 @@ pub enum Request {
         branch_id: Option<String>,
         prompt_override: Option<String>,
         role_version: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model_override: Option<String>,
     },
     #[serde(rename = "run.skip")]
     RunSkip {
@@ -624,6 +630,8 @@ pub fn parse_request(line: &str) -> Result<RequestEnvelope, IncomingError> {
     if matches!(
         env.cmd,
         Request::RunStart { .. }
+            | Request::RunApprovals
+            | Request::RunDecide { .. }
             | Request::RunStatus { .. }
             | Request::RunContinue { .. }
             | Request::RunSkip { .. }

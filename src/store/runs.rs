@@ -1,6 +1,7 @@
 //! Stored state for version-pinned workflow runs.
 
 mod runner;
+pub(crate) use runner::AgentJob;
 
 pub(super) use runner::refresh_run_budget;
 

@@ -119,6 +119,7 @@ fn root_summaries(conn: &Connection) -> Result<Vec<ThreadSummary>, SqliteStoreEr
          (SELECT message_json FROM messages WHERE thread_id=t.thread_id ORDER BY ord ASC LIMIT 1) \
          FROM threads t LEFT JOIN messages m ON m.thread_id=t.thread_id \
          WHERE t.parent_thread_id IS NULL AND t.deleted_at IS NULL AND t.is_compaction=0 \
+                 AND NOT EXISTS (SELECT 1 FROM thread_scopes s WHERE s.thread_id=t.thread_id AND s.run_id IS NOT NULL) \
          GROUP BY t.thread_id ORDER BY COALESCE(MAX(m.rowid),0) DESC, t.thread_id ASC",
     )?;
     let rows = stmt.query_map([], |row| {
