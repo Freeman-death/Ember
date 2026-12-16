@@ -126,8 +126,9 @@ Omit `--worker-preamble-file` to copy the current default profile's worker
 preamble. Both commands accept the same three flags. An edit requires at
 least one field and preserves all omitted fields. Neither command switches
 profiles. Supply nonblank UTF-8 text files up to 64 KiB each. Newlines are
-preserved. After editing a profile in use, restart Ember or its daemon to
-refresh all cached thread prompts.
+preserved. When you edit a profile in use, newly loaded workers can pick up
+the new text while running threads still use cached prompts. Restart Ember
+or its daemon to apply the edits consistently.
 
 ## How it works
 
