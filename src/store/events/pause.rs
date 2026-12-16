@@ -31,6 +31,12 @@ impl Db {
                 )?;
             }
             Some("running" | "waiting_input" | "paused") => {
+                if Self::legacy_workflow_on(&tx, run_id)? {
+                    return Err(SqliteStoreError::Database {
+                        operation: "set workflow pause",
+                        kind: "legacy workflow is read-only",
+                    });
+                }
                 tx.execute(
                     "UPDATE runs SET updated_at=?2, status=CASE WHEN ?3 THEN 'paused'
                      WHEN EXISTS (SELECT 1 FROM node_runs WHERE run_id=?1 AND status='awaiting_continue')

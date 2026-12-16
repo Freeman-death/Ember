@@ -61,3 +61,41 @@ fn identical_revision_does_not_share_evidence_or_approvals_across_runs() {
     approve(&second).expect("second approval");
     assert!(approval(&second).is_some());
 }
+
+#[test]
+fn legacy_run_is_visible_but_cannot_be_resumed_by_the_graph_runner() {
+    use ember::store::{runs::RunStatus, EnqueueResult, NewEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Db::open(&path).unwrap();
+    let id = workflow::create_run(&db, "service", "preview", "builder").unwrap();
+    let run = db
+        .get_run(&id)
+        .unwrap()
+        .expect("new P2 run has a graph projection");
+    assert_eq!(run.def_id, "legacy-service");
+    assert_eq!(run.status, RunStatus::Paused);
+    let attempts = db.list_node_runs(&id).unwrap();
+    assert_eq!(attempts.len(), 6);
+    assert!(db.list_events(Some(&id), 100).unwrap().is_empty());
+    let event = NewEvent::new(
+        Some(id.clone()),
+        "user.command",
+        r#"{"command":"resume"}"#,
+        "unexpected-resume",
+        100,
+    );
+    let EnqueueResult::Inserted(event_id) = db.enqueue_event(&event).unwrap() else {
+        panic!("duplicate fixture")
+    };
+    assert!(matches!(
+        db.apply_workflow_event(event_id, 101),
+        Err(ember::store::runs::WorkflowRunError::LegacyRun)
+    ));
+    assert!(db.set_run_paused(&id, false).is_err());
+    drop(db);
+    let reopened = Db::open(&path).unwrap();
+    assert_eq!(reopened.get_run(&id).unwrap(), Some(run));
+    assert_eq!(reopened.list_node_runs(&id).unwrap(), attempts);
+    assert_eq!(reopened.list_events(Some(&id), 100).unwrap().len(), 1);
+}

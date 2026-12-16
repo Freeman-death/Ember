@@ -2,10 +2,25 @@
 
 - **Milestone:** M1 Core · **Depends on:** T02, T03 · **Blocks:** —
 - **Size:** M
-- **Status:** not started. (This repo copy merges the vault card
-  below with the T00b A3 placeholder requirement recorded here
-  previously: workflow command nodes take a per-workflow
-  `env_allow` list — see Technical requirements.)
+- **Status** — Step 1 merged in #108. Step 2 is under review.
+
+## Step 2 compatibility
+
+Migration 0017 projects legacy app and service histories into graph runs.
+The current artifact lives in a one-to-one `run_artifacts` extension to
+avoid rebuilding the graph's dependent tables. Branch `main`, attempt 1
+represents each existing stage. Legacy actor names never confer T05 roles.
+
+The legacy CLI still owns these runs. Nonterminal histories appear paused
+in graph inspection. Creating or updating one through the legacy API updates
+its graph records in the same transaction without enqueueing work. Graph
+commands and daemon resume cannot advance those records.
+
+If a user owns a seed name, Ember creates a separate `ember-p2-app` or
+`ember-p2-service` definition when needed. Unresolvable name conflicts,
+duplicate run IDs or orphaned evidence stop the transaction. Back up the
+database and resolve conflicting identities before retrying. No existing
+definition or historical decision is overwritten.
 
 ## Summary
 

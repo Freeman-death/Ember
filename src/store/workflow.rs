@@ -7,6 +7,17 @@ use super::{
 use rusqlite::{params, OptionalExtension};
 
 impl Db {
+    // A P2 run stays under legacy control until the compatibility cutover.
+    // Native graph runs using a seeded definition have no workflow_runs row.
+    pub(crate) fn legacy_workflow_on(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let mut stmt =
+            conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id=?1)")?;
+        Ok(stmt.query_row([id], |row| row.get(0))?)
+    }
+
     pub fn insert_workflow_run(
         &self,
         run: &WorkflowRunRecord,
@@ -14,6 +25,7 @@ impl Db {
     ) -> Result<(), SqliteStoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        crate::migrate::ensure_legacy_seed(&tx, &run.kind)?;
         tx.execute(
             "INSERT INTO workflow_runs (run_id, kind, title, created_by, template_version, status, current_stage, artifact_revision, artifact_manifest_json, artifact_source, artifact_snapshot, rework_attempts, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![run.run_id, run.kind, run.title, run.created_by, run.template_version, run.status, run.current_stage, run.artifact_revision, run.artifact_manifest_json, run.artifact_source, run.artifact_snapshot, run.rework_attempts, run.created_at, run.updated_at],
@@ -146,11 +158,33 @@ impl Db {
         ev: &WorkflowEvidenceRecord,
     ) -> Result<i64, SqliteStoreError> {
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO workflow_evidence (run_id, stage_key, kind, status, revision_hash, actor, command, exit_code, log_path, log_hash, summary, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![ev.run_id, ev.stage_key, ev.kind, ev.status, ev.revision_hash, ev.actor, ev.command, ev.exit_code, ev.log_path, ev.log_hash, ev.summary, ev.created_at],
-        )
-        ?;
+        let written = conn.execute(
+            "INSERT INTO workflow_evidence
+             (run_id, stage_key, node_key, kind, status, revision_hash, actor,
+              command, exit_code, log_path, log_hash, summary, created_at)
+             SELECT ?1,?2,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12
+             FROM workflow_stages WHERE run_id=?1 AND stage_key=?2",
+            params![
+                ev.run_id,
+                ev.stage_key,
+                ev.kind,
+                ev.status,
+                ev.revision_hash,
+                ev.actor,
+                ev.command,
+                ev.exit_code,
+                ev.log_path,
+                ev.log_hash,
+                ev.summary,
+                ev.created_at
+            ],
+        )?;
+        if written != 1 {
+            return Err(SqliteStoreError::Database {
+                operation: "record legacy workflow decision",
+                kind: "missing legacy stage",
+            });
+        }
         Ok(conn.last_insert_rowid())
     }
 
@@ -196,11 +230,19 @@ impl Db {
         approver: &str,
     ) -> Result<i64, SqliteStoreError> {
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO workflow_approvals (run_id, stage_key, action, revision_hash, approver, created_at) VALUES (?1,'approve',?2,?3,?4,?5)",
+        let written = conn.execute(
+            "INSERT INTO workflow_approvals
+             (run_id, stage_key, node_key, action, revision_hash, approver, created_at)
+             SELECT ?1,'approve','approve',?2,?3,?4,?5
+             FROM workflow_stages WHERE run_id=?1 AND stage_key='approve'",
             params![run_id, action, revision_hash, approver, now_unix()],
-        )
-        ?;
+        )?;
+        if written != 1 {
+            return Err(SqliteStoreError::Database {
+                operation: "record legacy workflow decision",
+                kind: "missing legacy stage",
+            });
+        }
         Ok(conn.last_insert_rowid())
     }
 

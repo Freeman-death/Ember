@@ -70,7 +70,7 @@ fn fresh_db_gets_final_shape_and_is_idempotent() {
     let applied: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("count");
-    assert_eq!(applied, 16);
+    assert_eq!(applied, 17);
     // Data + rerun: rows survive a second run (idempotence).
     conn.execute(
         "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -398,13 +398,13 @@ fn pre_0004_db_migrates_in_place_with_data_intact() {
     let applied: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("count");
-    assert_eq!(applied, 16);
+    assert_eq!(applied, 17);
     // Re-running open is idempotent.
     run(&mut conn).expect("rerun migrations");
     let applied2: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("count after rerun");
-    assert_eq!(applied2, 16);
+    assert_eq!(applied2, 17);
 }
 
 #[test]
@@ -491,3 +491,6 @@ fn dispatch_index_upgrade_clears_only_cancelled_queue_and_replays() {
         2
     );
 }
+
+#[path = "legacy_run_tests.rs"]
+mod legacy_run_tests;
