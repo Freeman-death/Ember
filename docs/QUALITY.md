@@ -579,3 +579,35 @@ numbers above stand as the binary-crate measurement): ingress
 (all ≥85%). Load verification on the integrated tree:
 `p1_subagents` 50/50 under full CPU load and `p0_restart` 20/20
 (cloud run, slowest iterations 10.7s / 6.5s).
+
+## Performance baseline
+
+Run `./scripts/bench.sh` with a populated Cargo dependency cache. The
+`measure` profile uses unoptimized code without debug symbols to bound
+cold build time. Compare runs on the same machine and profile. These are
+single fixed workloads, so repeat before interpreting small differences.
+
+Each workload opens a fresh temporary WAL database. Setup and seeding are
+excluded. Both event runs enqueue 10,000 rows and drain them in batches of
+eight, completing each event. Percentiles measure the claim call only.
+The chain uses the default dispatcher and measures enqueue to handler entry
+for all 20 events, including the initial dispatch. The append row includes
+100 separate assistant appends with usage on one thread.
+
+The contention test measures 100 batches, first alone and then alongside
+a reader issuing 100 tail queries of 5,000 records each on the shared Db.
+Totals cover the writer, excluding any remaining reader time. Percentiles
+use nearest rank. Use `./scripts/quality.sh --counters` for the matching
+lexical estimates. Casts count primitive numeric and character targets
+and inferred types. Restricted visibility methods are excluded.
+
+Apple M1, macOS 26.5.1, 2026-12-16, production tree 25269ca. Clean build and run in 160.53 seconds.
+
+
+    workload                             total_ms       p50_us       p99_us
+    append_messages_100                     23.10            -            -
+    dispatch_latency_chain                4927.01    253448.21    334610.00
+    events_claim_with_100k_done           2592.31       312.17       549.71
+    events_enqueue_claim_complete         2780.15       319.62       689.29
+    claims_without_reads                   112.72       300.04       434.25
+    status_read_during_claims              137.62       299.96       415.83
