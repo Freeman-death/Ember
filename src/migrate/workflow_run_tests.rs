@@ -471,3 +471,38 @@ fn role_upgrade_preserves_scopes_and_attempt_references_on_replay() {
         .execute("UPDATE node_runs SET role='missing' WHERE attempt=1", [])
         .is_err());
 }
+
+#[test]
+fn role_sql_replay_keeps_the_selected_model_and_pinned_version() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    run_with_migrations(&mut conn, &MIGRATIONS[..12]).unwrap();
+    add_run(&conn, "r", "legacy-app", 1).unwrap();
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 1).unwrap();
+    conn.execute_batch(
+        "INSERT INTO agent_roles(role,version,status,system_prompt,model,tools_json,
+             permissions_json,budgets_json,created_at)
+         VALUES ('writer',1,'archived','original','old','[]','{}','{}',1),
+                ('writer',2,'active','new','new','[]','{}','{}',2);
+         UPDATE node_runs SET role='writer',role_version=1,model_override='chosen';
+         INSERT INTO thread_scopes(thread_id,role,agent_role,agent_role_version,
+             run_id,node_key,branch_id,attempt)
+         VALUES ('t','root','writer',1,'r','design','main',1);",
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute_batch(MIGRATIONS[11].sql).unwrap();
+    tx.commit().unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM thread_scopes s JOIN node_runs n
+             USING(run_id,node_key,branch_id,attempt)
+             JOIN agent_roles a ON a.role=n.role AND a.version=n.role_version
+             WHERE s.thread_id='t' AND s.agent_role=a.role AND s.agent_role_version=a.version
+             AND n.model_override='chosen' AND a.version=1 AND a.status='archived'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
