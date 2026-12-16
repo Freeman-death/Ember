@@ -1,0 +1,73 @@
+{
+  "def_id": "rework",
+  "name": "Bounded rework",
+  "version": 1,
+  "settings": {},
+  "nodes": [
+    {
+      "node_key": "start",
+      "kind": "start",
+      "config": {}
+    },
+    {
+      "node_key": "revise",
+      "kind": "notify",
+      "config": {
+        "message": "Revision requested"
+      }
+    },
+    {
+      "node_key": "review",
+      "kind": "condition",
+      "config": {
+        "expression": {
+          "op": "==",
+          "left": "{{run.input.accepted}}",
+          "right": true
+        }
+      }
+    },
+    {
+      "node_key": "finish",
+      "kind": "end",
+      "config": {
+        "outcome": "succeeded"
+      }
+    },
+    {
+      "node_key": "escalate",
+      "kind": "end",
+      "config": {
+        "outcome": "escalated"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "edge_id": "start-ok",
+      "from_node": "start",
+      "from_port": "ok",
+      "to_node": "revise"
+    },
+    {
+      "edge_id": "revise-ok",
+      "from_node": "revise",
+      "from_port": "ok",
+      "to_node": "review"
+    },
+    {
+      "edge_id": "review-true",
+      "from_node": "review",
+      "from_port": "true",
+      "to_node": "finish"
+    },
+    {
+      "edge_id": "review-false",
+      "from_node": "review",
+      "from_port": "false",
+      "to_node": "revise",
+      "max_traversals": 3,
+      "on_exhausted": "escalate"
+    }
+  ]
+}

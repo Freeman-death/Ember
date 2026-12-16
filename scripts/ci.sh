@@ -84,6 +84,8 @@ run_native() {
       && cargo clippy --all-targets --locked -- -D warnings \
       && cargo test --locked )
   echo "PASS: native CI gate succeeded (fmt + clippy + cargo test)"
+  ( cd "$CI_SRC" && cargo run --locked --quiet --bin ember -- eval run offline )
+  echo "PASS: offline workflow evaluations"
   # T00 Q2 default tier: supply-chain checks when the tools exist.
   if ( cd "$CI_SRC" && command -v cargo-deny >/dev/null 2>&1 ); then
     ( cd "$CI_SRC" && cargo deny check )

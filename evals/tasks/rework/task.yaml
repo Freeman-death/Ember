@@ -1,0 +1,9 @@
+version: 1
+id: rework
+domain: workflow
+tags: [offline, rework]
+n: 1
+mode: auto
+input: {"accepted": false}
+workflow_sha256: acd3c771cc48c52d5003f0333f6a598691550a0e9c7129fed36a62c478864f96
+expected_sha256: 73cdf13ef4456609a0815017d3e72fcf9d606e317b4c3bdbfb35547be8d54e68

@@ -1,0 +1,9 @@
+version: 1
+id: budget
+domain: workflow
+tags: [offline, budget]
+n: 1
+mode: auto
+input: {}
+workflow_sha256: d8ebee9d8a3b4f573834ff8ce40e12ee205024e116fa15bbee480e804d25a8fe
+expected_sha256: 3e7de2cc1bd94f2952d46cd7e25dc3b07422ab05259a0fc1fd3671cc2871c6d4

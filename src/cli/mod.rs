@@ -1,6 +1,7 @@
 pub(crate) mod args;
 pub(crate) mod daemon_cmd;
 pub(crate) mod doctor;
+pub(crate) mod eval_cmd;
 pub(crate) mod import_cmd;
 pub(crate) mod models;
 pub(crate) mod once;

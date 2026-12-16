@@ -1,0 +1,23 @@
+{
+  "status": "succeeded",
+  "nodes": [
+    {
+      "node_key": "check",
+      "attempt": 1,
+      "status": "succeeded",
+      "port": "true"
+    },
+    {
+      "node_key": "finish",
+      "attempt": 1,
+      "status": "succeeded",
+      "port": ""
+    },
+    {
+      "node_key": "start",
+      "attempt": 1,
+      "status": "succeeded",
+      "port": "ok"
+    }
+  ]
+}

@@ -14,6 +14,11 @@ Verified against `development` at `b0f2568` on 2026-12-16.
 
 - [ ] Live agent profile picker in the in-process and daemon TUI.
 
+Local work awaiting merge on top of development `1edc5b9`:
+
+- [ ] T05 runtime on `codex/t05-runtime` at `507c690`. See [agent operation](../WORKFLOW-AGENTS.md) and [permissions](../WORKFLOW-TOOLS.md).
+- [ ] T19 slice 1 on `codex/t19-offline-eval`, stacked on T05. See [offline fixtures](../../evals/README.md).
+
 ## How to use this ledger
 
 Use the linked issues and T-cards for scope and acceptance. The lead agent
