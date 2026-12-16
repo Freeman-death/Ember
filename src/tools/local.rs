@@ -29,6 +29,7 @@ pub use crate::tools::workspace::Workspace;
 use crate::tools::workspace::{confined_metadata, join_rel};
 
 mod read;
+pub(super) mod scoped;
 
 fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
@@ -42,7 +43,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn result(id: &ToolCallId<str>, text: String) -> ToolResult {
+pub(super) fn result(id: &ToolCallId<str>, text: String) -> ToolResult {
     ToolResult {
         id: id.as_str().to_owned(),
         call_id: None,

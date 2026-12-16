@@ -25,6 +25,13 @@ fn summary(run: &RunRecord) -> Value {
 fn execute(db: &Db, request: Request) -> Result<Value, WorkflowRunError> {
     use Request::*;
     match request {
+        RunApprovals => Ok(db.pending_workflow_approvals()?),
+        RunDecide { request_id, allow } => {
+            if !db.decide_workflow_approval(&request_id, allow)? {
+                return Err(WorkflowRunError::InvalidEvent);
+            }
+            Ok(json!({"request_id":request_id,"allow":allow}))
+        }
         RunsList => inspect::list(db),
         RunStatus { run_id } => inspect::status(db, &run_id),
         RunGraph { run_id } => inspect::graph(db, &run_id),
@@ -69,11 +76,12 @@ fn command_payload(request: Request) -> Result<(String, Value), WorkflowRunError
             branch_id,
             prompt_override,
             role_version,
+            model_override,
         } => (
             run_id,
             json!({
                 "command":"rerun","node_key":node_key,"branch_id":branch_id,
-                "prompt_override":prompt_override,"role_version":role_version
+                "prompt_override":prompt_override,"role_version":role_version,"model_override":model_override
             }),
         ),
         RunSkip {

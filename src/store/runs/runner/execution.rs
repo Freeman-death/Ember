@@ -1,10 +1,12 @@
 //! Evaluate pure built-ins outside the database lock. The reducer alone
 //! applies the queued result and advances the workflow.
+mod agents;
 use super::*;
 use crate::store::runs::{node_run_record, NodeRunRecord};
 use crate::workflow::def::NodeConfig;
 use crate::workflow::executors::{ExecutionError, NodeExecutor, RunCtx, StartOutcome};
 use crate::workflow::runner::branches::producer;
+pub(crate) use agents::AgentJob;
 use std::collections::BTreeMap;
 
 struct Work {
@@ -37,11 +39,17 @@ impl Db {
         );
         let work = {
             let mut conn = self.lock()?;
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let Some((run, row)) = eligible(&tx, run_id, &a)? else {
                 return Ok(WorkflowEventApplication::Unchanged);
             };
             let work = prepare(&tx, &run, row)?;
+            if let NodeConfig::Agent(cfg) = &work.config {
+                if let Some(result) = agents::enqueue(&tx, &work, cfg, now)? {
+                    tx.commit()?;
+                    return Ok(result);
+                }
+            }
             tx.commit()?;
             work
         };

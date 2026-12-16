@@ -4,7 +4,8 @@
 use super::{now_unix, Db, SqliteStoreError};
 use rusqlite::{params, Connection, OptionalExtension, Params, Row, TransactionBehavior};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentRoleRecord {
     pub role: String,
     pub version: i64,
@@ -88,6 +89,15 @@ impl AgentRoleRecord {
 }
 
 impl Db {
+    pub fn active_role_versions(&self) -> Result<Vec<(String, i64)>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT role, version FROM agent_roles WHERE status='active' ORDER BY role",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Create version one. The store owns the creation timestamp.
     pub fn create_agent_role(
         &self,
@@ -126,6 +136,15 @@ impl Db {
             return Err(invalid("missing or stale active version"));
         }
         let saved = insert_role(&tx, role, next)?;
+        // The default interactive profile follows intentional main prompt
+        // edits only. Model-only updates must not revert profile edits.
+        if role.role == "main" {
+            tx.execute(
+                "UPDATE agent_profiles SET system_prompt=?1 WHERE profile_id=?2
+                 AND ?1 <> (SELECT system_prompt FROM agent_roles WHERE role='main' AND version=?3)",
+                params![role.system_prompt, super::DEFAULT_AGENT_PROFILE_ID, role.version],
+            )?;
+        }
         tx.commit()?;
         Ok(saved)
     }

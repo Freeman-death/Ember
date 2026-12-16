@@ -144,6 +144,7 @@ fn tool_result_ok(summary: &str) -> bool {
 
 async fn attach_or_launch_root(
     system: &super::EmberSystem,
+    db: &Db,
     config: &AppConfig,
 ) -> Result<ThreadHandle, SessionError> {
     // Attach-or-launch the root: per-thread tools/prompt/model resolve
@@ -151,6 +152,9 @@ async fn attach_or_launch_root(
     // resumed after restart resolves the same (scoped) configuration.
     let settings = config.current_settings();
     if let Some(saved_id) = settings.thread_id {
+        if db.is_workflow_thread(&saved_id)? {
+            return Err("Workflow threads cannot be resumed as interactive sessions.".into());
+        }
         let tid = ThreadId::from(saved_id);
         if let Some(h) = system.thread_handle(&tid).await? {
             return Ok(h);
@@ -313,12 +317,16 @@ impl Session {
         let profile_id = std::rc::Rc::new(std::cell::RefCell::new(db.selected_agent_profile_id()?));
         refresh_startup_skills(&db, &config);
         let (registry, scripted) = build_registry(&config);
+        let main = db
+            .active_agent_role("main")?
+            .ok_or("main role unavailable")?;
+        let role_model = (cli_model.is_none() && !main.model.is_empty()).then_some(main.model);
         let selection = Arc::new(Mutex::new(
             select_model(
                 &config,
                 &registry,
                 cli_provider,
-                cli_model,
+                cli_model.or_else(|| role_model.clone()),
                 !interactive_startup,
             )
             .await,
@@ -326,6 +334,7 @@ impl Session {
         let interactive = InteractiveControl::default();
         let model_source = InteractiveModelSource {
             source: DynamicModelSource {
+                role_model,
                 registry: registry.clone(),
                 selection: selection.clone(),
                 db: db.clone(),
@@ -363,7 +372,7 @@ impl Session {
         .thread_config(thread_config_source)
         .start();
 
-        let handle = attach_or_launch_root(&system, &config).await?;
+        let handle = attach_or_launch_root(&system, &db, &config).await?;
         let root_id = handle.thread_id().as_str().to_string();
         if let Ok(mut guard) = system_slot.lock() {
             *guard = Some(system);

@@ -169,6 +169,9 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
         thread_id: &ThreadId<str>,
     ) -> Result<ThreadConfig<ChannelSender, NoRapHttp>, Box<dyn std::error::Error + Send + Sync>>
     {
+        if self.db.is_workflow_thread(thread_id.as_str())? {
+            return Err("workflow threads cannot resume in interactive sessions".into());
+        }
         let is_worker = is_worker_thread(&self.db, thread_id.as_str());
         let (prompt, _sections) = assemble_profile_prompt(
             &self.db,

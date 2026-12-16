@@ -125,6 +125,17 @@ pub(super) fn acknowledge(
     if status != NodeRunStatus::Running {
         return Err(WorkflowRunError::InvalidTransition);
     }
+    // Once an isolated agent owns the attempt, its interrupt or startup
+    // recovery publishes the terminal event. Never announce cancellation
+    // while the worker may still be completing an approved tool.
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_agent_jobs
+         WHERE run_id=?1 AND node_key=?2 AND branch_id=?3 AND attempt=?4 AND state='started')",
+        params![run.run_id, a.node_key, a.branch_id, a.attempt],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(WorkflowEventApplication::Unchanged);
+    }
     if run.status == RunStatus::Cancelling {
         settle(conn, run, a, now)?;
     } else if !branches::acknowledge_cancel(conn, run, &pinned_graph(conn, run)?, a, now)? {

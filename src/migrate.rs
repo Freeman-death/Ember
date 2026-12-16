@@ -123,6 +123,21 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "agent_profile_selection",
         sql: include_str!("migrations/0013_agent_profile_selection.sql"),
     },
+    Migration {
+        version: 14,
+        name: "workflow_agent_jobs",
+        sql: include_str!("migrations/0014_workflow_agent_jobs.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "workflow_approvals",
+        sql: include_str!("migrations/0015_workflow_approvals.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "agent_dispatch_indexes",
+        sql: include_str!("migrations/0016_agent_dispatch_indexes.sql"),
+    },
 ];
 
 // PR #39 created two real 0005 histories. Verify the original bytes too,

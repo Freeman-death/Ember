@@ -31,6 +31,8 @@ confidence-threshold = 0.8
 #   winx                        Apache-2.0 WITH LLVM-exception
 #                               (windows-only, via cap-std/cap-primitives, T00b B3)
 exceptions = [
+    # jsonschema -> referencing -> fluent-uri; MIT No Attribution.
+    { allow = ["MIT-0"], crate = "borrow-or-share" },
     { allow = ["BSL-1.0"], crate = "clipboard-win" },
     { allow = ["BSL-1.0"], crate = "error-code" },
     { allow = ["MPL-2.0"], crate = "smartstring" },

@@ -70,7 +70,7 @@ fn fresh_db_gets_final_shape_and_is_idempotent() {
     let applied: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("count");
-    assert_eq!(applied, 13);
+    assert_eq!(applied, 16);
     // Data + rerun: rows survive a second run (idempotence).
     conn.execute(
         "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -398,13 +398,13 @@ fn pre_0004_db_migrates_in_place_with_data_intact() {
     let applied: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("count");
-    assert_eq!(applied, 13);
+    assert_eq!(applied, 16);
     // Re-running open is idempotent.
     run(&mut conn).expect("rerun migrations");
     let applied2: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("count after rerun");
-    assert_eq!(applied2, 13);
+    assert_eq!(applied2, 16);
 }
 
 #[test]
@@ -455,4 +455,39 @@ fn version_3_conditional_columns_skip_existing_and_add_missing() {
     let acts = table_columns(&conn, "skill_activations");
     assert!(acts.iter().any(|c| c == "path"), "{acts:?}");
     assert!(acts.iter().any(|c| c == "body_hash"), "{acts:?}");
+}
+
+#[test]
+fn dispatch_index_upgrade_clears_only_cancelled_queue_and_replays() {
+    let mut conn = mem();
+    run_with_migrations(&mut conn, &MIGRATIONS[..15]).unwrap();
+    conn.execute_batch(
+        "
+        INSERT INTO runs(run_id,def_id,def_version,status,created_by,created_at,updated_at)
+        VALUES('r','legacy-app',1,'running','owner',1,1);
+        INSERT INTO node_runs(run_id,def_id,def_version,node_key,attempt,status)
+        SELECT 'r','legacy-app',1,node_key,1,'running'
+        FROM workflow_nodes WHERE def_id='legacy-app' AND version=1 LIMIT 2;
+        INSERT INTO workflow_agent_jobs(run_id,node_key,branch_id,attempt,state,deadline,brief)
+        SELECT run_id,node_key,branch_id,attempt,'queued',100,'test' FROM node_runs;
+        UPDATE node_runs SET status='cancelled' WHERE rowid=(SELECT min(rowid) FROM node_runs);
+    ",
+    )
+    .unwrap();
+    run(&mut conn).unwrap();
+    conn.execute_batch(MIGRATIONS[15].sql).unwrap();
+    let count = |sql| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM workflow_agent_jobs WHERE state='queued' AND brief='test'"),
+        1
+    );
+    conn.execute(
+        "UPDATE node_runs SET status='cancelled' WHERE status='running'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM workflow_agent_jobs WHERE state='settled' AND brief=''"),
+        2
+    );
 }

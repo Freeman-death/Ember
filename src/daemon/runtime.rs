@@ -426,7 +426,16 @@ fn engine_main(
         };
         let root_thread_id = session.thread_id();
         let _ = ready.send(Ok(root_thread_id));
+        let workflow_db = session.db.clone();
+        let jobs = tokio::task::spawn_local(super::workflow_agents::drive(
+            session.db.clone(),
+            session.config.clone(),
+        ));
         super::session::run_actor(session, hub, commands).await;
+        jobs.abort();
+        workflow_db
+            .interrupt_started_agents()
+            .map_err(|_| "workflow shutdown failed".to_string())?;
         Ok(())
     })
 }
