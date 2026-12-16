@@ -43,7 +43,34 @@ impl Db {
         prompt: &str,
         worker: Option<&str>,
     ) -> Result<(), SqliteStoreError> {
-        let changed = self.lock()?.execute(
+        let conn = self.lock()?;
+        Self::insert_profile(&conn, id, name, prompt, worker)
+    }
+
+    pub(crate) fn create_picker_profile(
+        &self,
+        id: &str,
+        name: &str,
+        prompt: &str,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        Self::insert_profile(&tx, id, name, prompt, worker)?;
+        // Roll back if the new profile would make the picker inaccessible.
+        Self::picker_ids(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_profile(
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        prompt: &str,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let changed = conn.execute(
             "INSERT INTO agent_profiles (profile_id, name, system_prompt, worker_preamble)
              SELECT ?1, ?2, ?3, coalesce(?4, (SELECT worker_preamble FROM agent_profiles WHERE profile_id=?5))
              WHERE ?4 IS NOT NULL OR EXISTS (SELECT 1 FROM agent_profiles WHERE profile_id=?5)
@@ -91,6 +118,10 @@ impl Db {
     /// Bound picker rows before materializing IDs or sending them over the socket.
     pub fn profile_picker_ids(&self) -> Result<Vec<String>, SqliteStoreError> {
         let conn = self.lock()?;
+        Self::picker_ids(&conn)
+    }
+
+    fn picker_ids(conn: &Connection) -> Result<Vec<String>, SqliteStoreError> {
         let mut stmt = conn.prepare(
             "SELECT CASE WHEN length(CAST(profile_id AS BLOB)) <= 4096 THEN profile_id END
              FROM agent_profiles ORDER BY profile_id LIMIT 1025",
@@ -172,6 +203,29 @@ pub(crate) fn agent_profile_on_connection(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn picker_creation_rolls_back_when_the_list_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("profiles.db")).unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<1023)
+             INSERT INTO agent_profiles (profile_id,name,system_prompt,worker_preamble)
+             SELECT printf('p%d',n),'Name','Root','Worker' FROM ids;",
+            )
+            .unwrap();
+        assert!(matches!(
+            db.create_picker_profile("overflow", "Overflow", "Root", None),
+            Err(SqliteStoreError::ResponseTooLarge)
+        ));
+        assert_eq!(db.profile_picker_ids().unwrap().len(), 1024);
+        assert!(matches!(
+            db.agent_profile("overflow"),
+            Err(SqliteStoreError::AgentProfileUnavailable)
+        ));
+    }
 
     #[test]
     fn migration_seeds_the_existing_root_and_worker_prompts_byte_for_byte() {

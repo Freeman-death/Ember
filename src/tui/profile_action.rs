@@ -87,8 +87,11 @@ fn execute(db: &Db, action: &ProfileAction) -> Result<ProfileResult, String> {
                 &p.name
             };
             let worker = (!p.worker_preamble.is_empty()).then_some(p.worker_preamble.as_str());
-            db.create_agent_profile(&p.profile_id, name, &p.system_prompt, worker)
-                .map_err(|e| e.to_string())?;
+            db.create_picker_profile(&p.profile_id, name, &p.system_prompt, worker)
+                .map_err(|e| match e {
+                    SqliteStoreError::ResponseTooLarge => "Profile list limit reached. Choose a shorter ID or edit an existing profile.".into(),
+                    _ => e.to_string(),
+                })?;
             Ok(ProfileResult::Saved(p.profile_id.clone()))
         }
         ProfileAction::Edit(p) => {
