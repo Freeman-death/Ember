@@ -2,7 +2,21 @@
 
 - **Milestone:** M1 Core · **Depends on:** T02, T03 · **Blocks:** —
 - **Size:** M
-- **Status** — Step 1 merged in #108. Step 2 is under review.
+- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 is under review.
+
+## Step 3 evidence model
+
+The issue’s numbered execution plan governs step order. Each snapshot starts
+a new generation, including when its content hash matches a prior snapshot.
+Migration 0018 preserves existing decisions at upgrade. Subsequent snapshots
+record the last evidence and approval IDs in the same transaction. Only
+later records matching the current hash can authorize work. History remains
+visible through the list APIs and legacy `approval_for` lookup.
+
+The graph host pins evidence to a run, node, branch and attempt. It reads
+the role from the active attempt and rejects writes after a retry or new
+snapshot. The host stores decision records only. Command execution, policy
+checks at gates and trusted reviewer completions follow in steps 4–6.
 
 ## Step 2 compatibility
 

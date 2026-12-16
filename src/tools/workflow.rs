@@ -203,7 +203,9 @@ impl WorkflowPromoteTool {
             .clone()
             .ok_or(WorkflowToolError::NoRevision)?;
         workflow::gates_pass(&self.shell.db, &run)?;
-        if workflow::approval_for(&self.shell.db, &run_id, "staging_deploy", &revision)?.is_none() {
+        if workflow::current_approval_for(&self.shell.db, &run_id, "staging_deploy", &revision)?
+            .is_none()
+        {
             return Err(WorkflowToolError::MissingApproval {
                 action: "staging_deploy".to_string(),
                 revision,
@@ -249,7 +251,8 @@ impl WorkflowPreviewTool {
             .clone()
             .ok_or(WorkflowToolError::NoRevision)?;
         workflow::gates_pass(&self.shell.db, &run)?;
-        if workflow::approval_for(&self.shell.db, &run_id, "private_preview", &revision)?.is_none()
+        if workflow::current_approval_for(&self.shell.db, &run_id, "private_preview", &revision)?
+            .is_none()
         {
             return Err(WorkflowToolError::MissingApproval {
                 action: "private_preview".to_string(),
