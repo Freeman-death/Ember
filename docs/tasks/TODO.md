@@ -4,7 +4,7 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-Verified against `development` at `0cdffa5` on 2026-12-16.
+Verified against `development` at `b0f2568` on 2026-12-16.
 
 ## How to use this ledger
 
@@ -15,7 +15,8 @@ a status entry.
 
 ## Current focus
 
-- **Next: [#30](https://github.com/Freeman-death/Ember/issues/30) T05 step 1** — add the versioned role store and role/run metadata using the next available migration. Check `MIGRATIONS` before assigning a number.
+- **Next: [T19 slice 1](T19-evaluation-harness.md)** — establish the offline benchmark after T03, before T05. See the [implementation order](00-INDEX.md#implementation-order).
+- Then start [#30](https://github.com/Freeman-death/Ember/issues/30) T05 role storage alongside [T20 slices 1–2](T20-agent-safety.md).
 - T02 ([#27](https://github.com/Freeman-death/Ember/issues/27)) and all eight steps of T03 ([#28](https://github.com/Freeman-death/Ember/issues/28)) are merged. T05 precedes [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
@@ -102,17 +103,24 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
   - All 64 runner and 8 CLI tests passed, including version pinning, step/rerun recovery, selector validation and ASCII graph inspection.
   - Full native CI, [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49684376011), 20/20 restart checks and 160/160 concurrent socket probes passed. [PR evidence](https://github.com/Freeman-death/Ember/pull/88) covers all seven T03 acceptance cases.
 
+### T19 — offline evaluation baseline
+
+- [ ] Define and load checksummed task fixtures and suites.
+- [ ] Run the scripted offline tier through the daemon in CI before T05.
+
 ### #30 — T05: agent roles + workflow agents (before #29)
 
 Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
 - [ ] Next available migration and versioned role store and rebuilt role/run metadata tables
+- [ ] Land T20 slice 1 with T05 — classify tools and check registry coverage.
+- [ ] Land T20 slice 2 with T05 — propagate trust labels and taint through approval checks.
 - [ ] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
 - [ ] Role-aware prompt/model resolution with explicit unknown-model failure
 - [ ] Advertised and runtime tool permission enforcement (built-ins included)
 - [ ] Structured `complete_node` validation + deduped completion event
 - [ ] Fresh-root workflow agent executor with pinned role and one-reminder failure
-- [ ] Persisted daemon-brokered unattended approvals; explicit role policy only
+- [ ] Persisted daemon-brokered unattended approvals; explicit role policy only. Keep unattended auto-approval disabled until T20 is complete.
 - [ ] Role CLI/run tools; edits versioned without mutating running attempts
 
 ### #29 — T04: P2 gates/evidence/rework on graph nodes
@@ -151,12 +159,15 @@ migration versions only after rebasing.
 - [ ] T07 — git worktree isolation per workflow agent (depends T05/T06)
 - [ ] T08 — native DevOps tools: SSH, logs, Docker (depends T01)
 - [ ] T09 — doc search tool
+- [ ] [T18](T18-knowledge-layer.md) — reuse the T09 index and T05 roles for curated knowledge and the T15 inbox.
 - [ ] T10 — skill search instead of full catalogue injection
 - [ ] T11 — GitHub tools and webhooks (depends T03)
 - [ ] T12 — channel layer: outbox, inbound commands, identities (depends T01/T03)
 - [ ] T13 — Telegram two-way adapter (depends T12)
+- [ ] [T20](T20-agent-safety.md) — finish safety controls before unattended T08, T11 or T13 use.
+- [ ] [T19](T19-evaluation-harness.md) — live evaluation tier after T05, T04, T07 and remaining T20 controls.
 - [ ] T14 — evolve mode: per-agent settings and `/evolve` control (depends T05)
-- [ ] T15 — evolve engine: reflection, versioned changes, rollback (depends T01/T14)
+- [ ] T15 — evolve engine: reflection, versioned changes, rollback (depends T01/T14/T18)
 - [ ] T16 — visual workflow editor, n8n-style (depends T02/T03)
 - [ ] Remove the `ember-ingress` compatibility wrapper only after its full
       compatibility release (separate issue; not part of #26)
