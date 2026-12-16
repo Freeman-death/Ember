@@ -81,7 +81,9 @@ impl Server {
             .spawn()
             .unwrap();
         let server = Self { child, dir, db };
-        server.wait(|| server.dir.path().join("ember.sock").exists());
+        server.wait(|| {
+            std::os::unix::net::UnixStream::connect(server.dir.path().join("ember.sock")).is_ok()
+        });
         server
     }
     fn wait(&self, probe: impl Fn() -> bool) {
