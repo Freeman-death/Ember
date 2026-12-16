@@ -15,6 +15,8 @@ a status entry.
 
 ## Current focus
 
+- T00e WP-0 claimed on `codex/t00e-wp0` — benchmark and counter baseline.
+
 - **Next: [#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 8** — expose run controls and inspection through the CLI and socket. Keep orchestration in the daemon. Steps 1–7 are merged.
 - T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)). Finish T03 before [#30](https://github.com/Freeman-death/Ember/issues/30) T05, then [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
