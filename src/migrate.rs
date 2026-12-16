@@ -28,6 +28,9 @@
 //! * `0010` tracks each fan-out attempt and its durable branch tokens.
 //! * `0011` records applied workflow commands, rerun lineage and holds.
 //! * `0012` adds versioned roles and optional thread and attempt pins.
+//! * `0013` persists the selected agent profile.
+//! * `0014`–`0016` track workflow jobs, approvals and dispatch indexes.
+//! * `0017` projects legacy runs and binds evidence to graph attempts.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -137,6 +140,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 16,
         name: "agent_dispatch_indexes",
         sql: include_str!("migrations/0016_agent_dispatch_indexes.sql"),
+    },
+    Migration {
+        version: 17,
+        name: "graph_evidence",
+        sql: include_str!("migrations/0017_graph_evidence.sql"),
     },
 ];
 
@@ -251,12 +259,7 @@ fn run_with_migrations(
             continue;
         }
         let tx = conn.transaction()?;
-        if CONDITIONAL_ADD_COLUMN_VERSIONS.contains(&m.version) {
-            apply_conditional_columns(&tx, m.sql)?;
-        } else {
-            tx.execute_batch(m.sql)
-                .map_err(|err| migration_error(m.version, err))?;
-        }
+        apply_pending(&tx, m)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (?1, ?2, ?3)",
             params![m.version, now_unix(), checksum(m.sql)],
@@ -266,7 +269,99 @@ fn run_with_migrations(
     Ok(())
 }
 
+fn apply_pending(tx: &rusqlite::Transaction<'_>, m: &Migration) -> Result<(), MigrateError> {
+    if m.version == 17 {
+        for kind in ["app", "service"] {
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE kind=?1)",
+                [kind],
+                |r| r.get::<_, bool>(0),
+            )? {
+                ensure_legacy_seed(tx, kind)?;
+            }
+        }
+    }
+    if CONDITIONAL_ADD_COLUMN_VERSIONS.contains(&m.version) {
+        apply_conditional_columns(tx, m.sql)?;
+    } else if m.version == 12 && role_tables_already_rebuilt(tx)? {
+        tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_roles_active
+            ON agent_roles(role) WHERE status = 'active';
+            CREATE INDEX IF NOT EXISTS idx_branch_tokens_refill ON branch_tokens(group_id,status,ordinal);
+            CREATE INDEX IF NOT EXISTS idx_thread_scopes_root_thread_id ON thread_scopes(root_thread_id);")?;
+    } else if m.version == 6 && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='edge_traversals')",
+        [], |row| row.get::<_, bool>(0))? {
+        // Replaying 0006 on an unstamped modern DB replaces the referenced
+        // parent table. Hold its children in the same migration transaction
+        // and recheck every foreign key when restoring them.
+        tx.execute_batch("CREATE TEMP TABLE preserved_traversals AS SELECT * FROM edge_traversals;
+            DELETE FROM edge_traversals;")?;
+        tx.execute_batch(m.sql).map_err(|e| migration_error(m.version, e))?;
+        tx.execute_batch("INSERT INTO edge_traversals SELECT * FROM temp.preserved_traversals;
+            DROP TABLE temp.preserved_traversals;")?;
+    } else {
+        tx.execute_batch(m.sql).map_err(|err| migration_error(m.version, err))?;
+    }
+    Ok(())
+}
+
+/// An unstamped legacy repair can encounter a database already containing
+/// the 0012 schema. Renaming those parents again would retarget later foreign
+/// keys and views to the temporary tables that 0012 subsequently drops.
+fn role_tables_already_rebuilt(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workflow_agent_jobs')
+         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_roles')
+         AND (SELECT count(*) FROM pragma_table_info('node_runs')
+              WHERE name IN ('role','model_override'))=2
+         AND (SELECT count(*) FROM pragma_table_info('thread_scopes')
+              WHERE name IN ('agent_role','agent_role_version','run_id','node_key','branch_id','attempt'))=6
+         AND EXISTS(SELECT 1 FROM pragma_foreign_key_list('node_runs') WHERE [table]='agent_roles')
+         AND EXISTS(SELECT 1 FROM pragma_foreign_key_list('thread_scopes') WHERE [table]='node_runs')",
+        [], |row| row.get(0))
+}
+
+/// Migration 0008 deliberately leaves user-owned names alone. Create an
+/// alternative only when a P2 run needs one. Reuse the exact seed graph with
+/// a different ID and its canonical checksum. No user input enters the SQL.
+pub(crate) fn ensure_legacy_seed(conn: &Connection, kind: &str) -> rusqlite::Result<()> {
+    let (name, fallback, digest, alternate) = match kind {
+        "app" => (
+            "legacy-app",
+            "ember-p2-app",
+            "4501b2f0496ae470fab926d0a513706cf968f0733f13bac7058715fab447801f",
+            "6abeeca425775d5f6e0c14f40d456e839c4d10bda2bc0280f16181b4a7f7bab2",
+        ),
+        "service" => (
+            "legacy-service",
+            "ember-p2-service",
+            "02e454be2312a642d8609415df80d4bf6872b544a8d8f0ebe1d164f08d598ae5",
+            "e433643ef04119adcdc1664f6a1b5368d60477b54449d924e9ad457a3f0733c3",
+        ),
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let available: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_def_versions
+        WHERE version=1 AND status IN ('published','archived')
+        AND ((def_id=?1 AND checksum=?2) OR (def_id=?3 AND checksum=?4)))",
+        [name, digest, fallback, alternate],
+        |row| row.get(0),
+    )?;
+    if !available {
+        let sql = include_str!("migrations/0008_legacy_workflow_seeds.sql")
+            .replace(name, fallback)
+            .replace(digest, alternate);
+        conn.execute_batch(&sql)?;
+    }
+    Ok(())
+}
+
 fn migration_error(version: i64, err: rusqlite::Error) -> MigrateError {
+    if version == 17 && err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+        return MigrateError::Db(
+            "back up the database and check legacy workflow seeds, run ID collisions, stage and evidence references before retrying migration 17",
+        );
+    }
     if version == 6 {
         match err.sqlite_error().map(|e| e.extended_code) {
             Some(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK) => return MigrateError::Db(

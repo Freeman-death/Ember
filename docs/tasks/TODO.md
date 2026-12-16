@@ -4,7 +4,7 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-Verified against `development` at `b0f2568` on 2026-12-16.
+Verified against `development` at `4192a26` on 2026-12-16.
 
 - [ ] Add `ember profile create` and `ember profile edit` for local prompt profiles ([PR #114](https://github.com/Freeman-death/Ember/pull/114)).
 
@@ -14,10 +14,8 @@ Verified against `development` at `b0f2568` on 2026-12-16.
 
 - [ ] Live agent profile picker in the in-process and daemon TUI.
 
-Local work awaiting merge on top of development `1edc5b9`:
-
-- [ ] T05 runtime on `codex/t05-runtime` at `507c690`. See [agent operation](../WORKFLOW-AGENTS.md) and [permissions](../WORKFLOW-TOOLS.md).
-- [ ] T19 slice 1 on `codex/t19-offline-eval`, stacked on T05. See [offline fixtures](../../evals/README.md).
+- [x] [T05 runtime](../WORKFLOW-AGENTS.md) and [tool permissions](../WORKFLOW-TOOLS.md) merged in [#117](https://github.com/Freeman-death/Ember/pull/117) (`a450e44`).
+- [x] [T19 offline evaluation](../../evals/README.md) merged in [#118](https://github.com/Freeman-death/Ember/pull/118) (`4192a26`).
 
 ## How to use this ledger
 
@@ -28,12 +26,11 @@ a status entry.
 
 ## Current focus
 
-- **Next: [T19 slice 1](T19-evaluation-harness.md)** — establish the offline benchmark after T03, before T05. See the [implementation order](00-INDEX.md#implementation-order).
-- [#30](https://github.com/Freeman-death/Ember/issues/30) T05 steps 1–2 merged. Next, resolve per-thread prompts and models and coordinate [T20 slices 1–2](T20-agent-safety.md).
-- T02 ([#27](https://github.com/Freeman-death/Ember/issues/27)) and all eight steps of T03 ([#28](https://github.com/Freeman-death/Ember/issues/28)) are merged. T05 precedes [#29](https://github.com/Freeman-death/Ember/issues/29) T04.
+- [T04 step 2](T04-port-p2-gates-evidence.md) is underway on `codex/t04-legacy-migration`. Preserve legacy runs, stages, evidence and approvals before enabling graph gates.
+- T19 live evaluation and reports remain tracked by [#106](https://github.com/Freeman-death/Ember/issues/106).
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
-- Migrations through 0012 are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
+- Migrations through 0016 are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
 
 ## Phase 0 — foundations (complete)
 
@@ -118,8 +115,8 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 
 ### T19 — offline evaluation baseline
 
-- [ ] Define and load checksummed task fixtures and suites.
-- [ ] Run the scripted offline tier through the daemon in CI before T05.
+- [x] Define and load checksummed task fixtures and suites.
+- [x] Run the scripted offline tier through the daemon in CI.
 
 ### #30 — T05: agent roles + workflow agents (before #29)
 
@@ -130,8 +127,7 @@ passed all six new role and migration regressions. Independent review passed.
 Step 2 merged in [PR #110](https://github.com/Freeman-death/Ember/pull/110)
 (`ff8641a`). Independent review and [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49808754017)
 passed, including four seed tests. The main role preserves the installed prompt
-and specialist roles start with no granted tools. Full native Mac checks and
-screenshots remain unverified. Runtime routing is the next step.
+and specialist roles start with no granted tools. The combined T05/T19 native gate passed both screenshot suites.
 
 Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
@@ -139,19 +135,19 @@ Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember
 - [ ] Land T20 slice 1 with T05 — classify tools and check registry coverage.
 - [ ] Land T20 slice 2 with T05 — propagate trust labels and taint through approval checks.
 - [x] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
-- [ ] Role-aware prompt/model resolution with explicit unknown-model failure
-- [ ] Advertised and runtime tool permission enforcement (built-ins included)
-- [ ] Structured `complete_node` validation + deduped completion event
-- [ ] Fresh-root workflow agent executor with pinned role and one-reminder failure
-- [ ] Persisted daemon-brokered unattended approvals; explicit role policy only. Keep unattended auto-approval disabled until T20 is complete.
-- [ ] Role CLI/run tools; edits versioned without mutating running attempts
+- [x] Role-aware prompt/model resolution with explicit unknown-model failure
+- [x] Advertised and runtime tool permission enforcement (built-ins included)
+- [x] Structured `complete_node` validation + deduped completion event
+- [x] Fresh-root workflow agent executor with pinned role and one-reminder failure
+- [x] Persisted daemon-brokered unattended approvals; explicit role policy only. Keep unattended auto-approval disabled until T20 is complete.
+- [x] Role CLI/run tools; edits versioned without mutating running attempts
 
 ### #29 — T04: P2 gates/evidence/rework on graph nodes
 
 Step 1 merged in [PR #108](https://github.com/Freeman-death/Ember/pull/108)
 (`c4447e0`). [Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49717651237)
 passed all 20 P2 tests and the new cross-run isolation regression.
-Independent review passed. Reviewer identity still depends on #30.
+Independent review passed. T05 now supplies the role and version for reviewer evidence.
 
 - [x] Pure extraction to `src/workflow/evidence.rs`; preserve all 20 current P2 tests
 - [ ] Next available migration and transactional legacy workflow/stage/evidence migration

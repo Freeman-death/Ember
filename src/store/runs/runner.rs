@@ -54,6 +54,8 @@ pub enum WorkflowRunError {
     RunAlreadyExists,
     #[error("workflow run was not found")]
     RunMissing,
+    #[error("legacy run is read-only here, use ember workflow")]
+    LegacyRun,
     #[error("workflow event was not found")]
     EventMissing,
     #[error("invalid workflow budget")]
@@ -195,6 +197,7 @@ impl Db {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = get_run_on(&tx, id)?.ok_or(WorkflowRunError::RunMissing)?;
+        ensure_graph_control(&tx, &run)?;
         if !matches!(
             command,
             controls::Command::Cancel {}
@@ -253,6 +256,7 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let event = read_workflow_event(&tx, event_id)?;
         let run = get_run_on(&tx, &event.run_id)?.ok_or(WorkflowRunError::RunMissing)?;
+        ensure_graph_control(&tx, &run)?;
         // Recheck in the admission transaction, including after a long queue wait.
         let ready = matches!(event.input, RunnerInput::Attempt(_, AttemptEvent::Ready));
         // Capture pause under the same lock as admission. A socket resume
@@ -332,6 +336,17 @@ enum RunnerInput {
 struct StoredWorkflowEvent {
     run_id: String,
     input: RunnerInput,
+}
+
+fn ensure_graph_control(conn: &Connection, run: &RunRecord) -> Result<(), WorkflowRunError> {
+    if matches!(
+        run.def_id.as_str(),
+        "legacy-app" | "legacy-service" | "ember-p2-app" | "ember-p2-service"
+    ) && Db::legacy_workflow_on(conn, &run.run_id)?
+    {
+        return Err(WorkflowRunError::LegacyRun);
+    }
+    Ok(())
 }
 
 fn read_workflow_event(
