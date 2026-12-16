@@ -305,9 +305,10 @@ const ROOT_SUMMARIES: &str = "
     FROM threads t
     WHERE t.parent_thread_id IS NULL AND t.deleted_at IS NULL AND t.is_compaction=0";
 
+// The profile lookup reports a missing row after preflight.
 const AGENT_PROFILE: &str = "
-    SELECT 512 + length(CAST(system_prompt AS BLOB)) +
-        length(CAST(worker_preamble AS BLOB)) + length(CAST(name AS BLOB))
+    SELECT coalesce(sum(512 + length(CAST(system_prompt AS BLOB)) +
+        length(CAST(worker_preamble AS BLOB)) + length(CAST(name AS BLOB))), 0)
     FROM agent_profiles WHERE profile_id=?1";
 
 const SCOPED_MEMORY: &str = "
@@ -381,6 +382,29 @@ mod tests {
 
         assert_eq!(sources.agent_profile.system_prompt, "database root");
         assert_eq!(sources.agent_profile.worker_preamble, "database worker");
+    }
+
+    #[test]
+    fn snapshot_sources_report_a_missing_agent_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("snapshot.db")).unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO threads (thread_id, root_thread_id) VALUES ('root', 'root')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM agent_profiles WHERE profile_id=?1",
+            [DEFAULT_AGENT_PROFILE_ID],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(matches!(
+            db.session_snapshot_sources("root", 8 * 1024),
+            Err(SqliteStoreError::AgentProfileUnavailable)
+        ));
     }
 
     #[test]
