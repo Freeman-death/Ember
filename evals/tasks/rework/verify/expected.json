@@ -1,0 +1,65 @@
+{
+  "status": "escalated",
+  "nodes": [
+    {
+      "node_key": "escalate",
+      "attempt": 1,
+      "status": "succeeded",
+      "port": ""
+    },
+    {
+      "node_key": "review",
+      "attempt": 1,
+      "status": "succeeded",
+      "port": "false"
+    },
+    {
+      "node_key": "review",
+      "attempt": 2,
+      "status": "succeeded",
+      "port": "false"
+    },
+    {
+      "node_key": "review",
+      "attempt": 3,
+      "status": "succeeded",
+      "port": "false"
+    },
+    {
+      "node_key": "review",
+      "attempt": 4,
+      "status": "succeeded",
+      "port": "false"
+    },
+    {
+      "node_key": "revise",
+      "attempt": 1,
+      "status": "succeeded",
+      "port": "ok"
+    },
+    {
+      "node_key": "revise",
+      "attempt": 2,
+      "status": "succeeded",
+      "port": "ok"
+    },
+    {
+      "node_key": "revise",
+      "attempt": 3,
+      "status": "succeeded",
+      "port": "ok"
+    },
+    {
+      "node_key": "revise",
+      "attempt": 4,
+      "status": "succeeded",
+      "port": "ok"
+    },
+    {
+      "node_key": "start",
+      "attempt": 1,
+      "status": "succeeded",
+      "port": "ok"
+    }
+  ]
+}

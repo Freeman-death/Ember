@@ -1,0 +1,9 @@
+version: 1
+id: routing
+domain: workflow
+tags: [offline, routing]
+n: 1
+mode: auto
+input: {"accepted": true}
+workflow_sha256: b693a9641ca2d449442f8fd561ac1f0f954980f90f3789cc404892bfa904032d
+expected_sha256: 576b5c3543e2f42d6d4d99d6ecb050f184fcfcd8902575d3a7dde7a69786479f
