@@ -1256,3 +1256,16 @@ async fn workflow_pause_after_claim_preserves_ready_for_resume() {
     assert_eq!(claimed[0].attempts, 0);
     assert_eq!(db.list_node_runs("r").unwrap()[0].started_at, None);
 }
+
+#[test]
+fn open_sets_cache_and_temp_storage_without_changing_sync() {
+    let (_dir, db) = open_test_db();
+    let conn = db.lock().expect("connection");
+    let pragma = |name| {
+        conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+            .expect("pragma")
+    };
+    assert_eq!(pragma("synchronous"), 2);
+    assert_eq!(pragma("cache_size"), -16000);
+    assert_eq!(pragma("temp_store"), 2);
+}

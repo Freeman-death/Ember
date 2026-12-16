@@ -70,7 +70,7 @@ impl ConversationStore for SqliteConversationStore {
         };
         let conn = self.db.lock()?;
         let mut stmt = conn
-            .prepare("SELECT message_json FROM messages WHERE thread_id=?1 ORDER BY ord ASC LIMIT ?2 OFFSET ?3")
+            .prepare_cached("SELECT message_json FROM messages WHERE thread_id=?1 ORDER BY ord ASC LIMIT ?2 OFFSET ?3")
             ?;
         let rows = stmt.query_map(params![session_id.as_str(), limit, start], |r| {
             r.get::<_, String>(0)
@@ -100,16 +100,13 @@ impl ConversationStore for SqliteConversationStore {
         let mut consumed = 0usize;
         let mut conn = self.db.lock()?;
         let tx = conn.transaction()?;
-        let start: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(ord)+1,0) FROM messages WHERE thread_id=?1",
-            params![session_id.as_str()],
-            |r| r.get(0),
-        )?;
+        let start: i64 = tx
+            .prepare_cached("SELECT COALESCE(MAX(ord)+1,0) FROM messages WHERE thread_id=?1")?
+            .query_row(params![session_id.as_str()], |r| r.get(0))?;
         for (offset, (msg, dedup_id)) in messages.iter().enumerate() {
             let next = start + offset as i64;
             let json = serde_json::to_string(msg)?;
-            tx.execute(
-                "INSERT INTO messages (thread_id, ord, dedup_id, message_json) VALUES (?1,?2,?3,?4)",
+            tx.prepare_cached("INSERT INTO messages (thread_id, ord, dedup_id, message_json) VALUES (?1,?2,?3,?4)")?.execute(
                 params![session_id.as_str(), next, dedup_id, json],
             )
             ?;
@@ -564,8 +561,7 @@ fn insert_usage_row(
     fn tok(v: Option<u64>) -> Option<i64> {
         v.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
     }
-    let inserted = tx.execute(
-        "INSERT OR IGNORE INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+    let inserted = tx.prepare_cached("INSERT OR IGNORE INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)").and_then(|mut stmt| stmt.execute(
         params![
             thread_id,
             ord,
@@ -578,7 +574,7 @@ fn insert_usage_row(
             u.cost_usd,
             u.created_at,
         ],
-    );
+    ));
     if let Err(e) = inserted {
         eprintln!(
             "ember: usage insert failed for thread {thread_id} ord {ord} \

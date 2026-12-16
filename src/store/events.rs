@@ -250,11 +250,8 @@ impl Db {
         })?;
         let conn = self.lock()?;
         let existing: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM events WHERE dedup_key=?1",
-                params![ev.dedup_key],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT payload_json FROM events WHERE dedup_key=?1")?
+            .query_row(params![ev.dedup_key], |r| r.get(0))
             .optional()?;
         if let Some(payload) = existing {
             return Ok(
@@ -265,10 +262,9 @@ impl Db {
                 },
             );
         }
-        conn.execute(
-            "INSERT INTO events \
+        conn.prepare_cached("INSERT INTO events \
              (run_id, kind, payload_json, dedup_key, status, attempts, max_attempts, available_at, created_at) \
-             VALUES (?1,?2,?3,?4,'pending',0,?5,?6,?7)",
+             VALUES (?1,?2,?3,?4,'pending',0,?5,?6,?7)")?.execute(
             params![
                 ev.run_id,
                 ev.kind,
@@ -344,16 +340,18 @@ impl Db {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let sql = format!(
-            "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2 \
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2 \
              WHERE id IN (\
                  SELECT id FROM events \
                  WHERE status='pending' AND available_at<=?1 \
                  ORDER BY available_at ASC, id ASC LIMIT ?3\
              ) \
              RETURNING {EVENT_COLUMNS}"
-        );
-        let mut stmt = tx.prepare(&sql)?;
+            )
+        });
+        let mut stmt = tx.prepare_cached(&SQL)?;
         let rows = stmt.query_map(
             params![now, now.saturating_add(lease_secs), limit as i64],
             event_from_row,
@@ -382,7 +380,7 @@ impl Db {
         let mut ids = Vec::new();
         let mut skipped = 0;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id,run_id,
                  kind IN ('node.completed','node.failed','user.command','node.cancel_requested',
                      'run.budget_paused','run.escalated','node.awaiting_continue','node.notify_audit')
@@ -402,12 +400,14 @@ impl Db {
         }
         let mut claimed = Vec::with_capacity(ids.len());
         if !ids.is_empty() {
-            let sql = format!(
-                "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2
+            static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!(
+                    "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2
                 WHERE id IN (SELECT value FROM json_each(?3)) AND status='pending'
                 RETURNING {EVENT_COLUMNS}"
-            );
-            let mut stmt = tx.prepare(&sql)?;
+                )
+            });
+            let mut stmt = tx.prepare_cached(&SQL)?;
             let rows = stmt.query_map(
                 params![
                     now,
@@ -429,11 +429,12 @@ impl Db {
     /// Returns true iff the event was `claimed`.
     pub fn complete_event(&self, event_id: i64, now: i64) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET status='done', done_at=?2, claimed_at=NULL, lease_until=NULL \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET status='done', done_at=?2, claimed_at=NULL, lease_until=NULL \
              WHERE id=?1 AND status='claimed'",
-            params![event_id, now],
-        )?;
+            )?
+            .execute(params![event_id, now])?;
         Ok(n == 1)
     }
 
@@ -451,15 +452,16 @@ impl Db {
         available_at: i64,
     ) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET \
              status=CASE WHEN attempts+1>=max_attempts THEN 'dead' ELSE 'pending' END, \
              attempts=attempts+1, last_error=?2, \
              available_at=CASE WHEN attempts+1>=max_attempts THEN available_at ELSE ?3 END, \
              claimed_at=NULL, lease_until=NULL \
              WHERE id=?1 AND status='claimed'",
-            params![event_id, error, available_at],
-        )?;
+            )?
+            .execute(params![event_id, error, available_at])?;
         Ok(n == 1)
     }
 
@@ -470,12 +472,13 @@ impl Db {
     /// the event was `claimed`.
     pub fn fail_event(&self, event_id: i64, error: &str) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET status='failed', attempts=attempts+1, last_error=?2, \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET status='failed', attempts=attempts+1, last_error=?2, \
              claimed_at=NULL, lease_until=NULL \
              WHERE id=?1 AND status='claimed'",
-            params![event_id, error],
-        )?;
+            )?
+            .execute(params![event_id, error])?;
         Ok(n == 1)
     }
 
@@ -486,11 +489,12 @@ impl Db {
     /// at the same `now` reclaims 0. Unexpired leases are untouched.
     pub fn reclaim_expired_leases(&self, now: i64) -> Result<usize, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
              WHERE status='claimed' AND lease_until IS NOT NULL AND lease_until<=?1",
-            params![now],
-        )?;
+            )?
+            .execute(params![now])?;
         Ok(n)
     }
 
@@ -516,11 +520,12 @@ impl Db {
     /// `claimed`.
     pub fn release_claimed_event(&self, event_id: i64) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
              WHERE id=?1 AND status='claimed'",
-            params![event_id],
-        )?;
+            )?
+            .execute(params![event_id])?;
         Ok(n == 1)
     }
 
