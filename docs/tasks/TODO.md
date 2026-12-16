@@ -125,14 +125,20 @@ Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember
 
 ### #29 — T04: P2 gates/evidence/rework on graph nodes
 
-- [ ] Pure extraction to `src/workflow/evidence.rs`; all 17 P2 tests initially green
+Step 1 in progress on [t04-evidence-extraction](https://github.com/Freeman-death/Ember/tree/t04-evidence-extraction).
+The extraction keeps the public API and existing P2 tests unchanged. A separate
+regression checks evidence and approval isolation for runs with identical hashes.
+Static review passed. CI and merge evidence are pending. Steps requiring reviewer
+identity still depend on #30. The baseline at `d5422bc` has 20 P2 tests.
+
+- [ ] Pure extraction to `src/workflow/evidence.rs`; preserve all 20 current P2 tests
 - [ ] Next available migration and transactional legacy workflow/stage/evidence migration
 - [ ] Revision-scoped evidence model; re-snapshot invalidates prior approvals
 - [ ] Confined command executor with additive `env_allow`, timeout, hashed logs/tail
 - [ ] Snapshot declarations + evidence gates and exact revision-bound approvals
 - [ ] Consume T05 reviewer evidence; guarded rework; safe promotion/external records
 - [ ] Deprecation-warning legacy CLI wrappers through `user.command` events
-- [ ] Port all 17 P2 tests without weakening, then remove `stage_template()`
+- [ ] Port all 20 P2 tests without weakening, then remove `stage_template()`
 
 ## Phase 2 — v0.3.0 release candidate and publication
 
@@ -142,7 +148,7 @@ Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember
 - [ ] T01 acceptance evidence: replay/restart/pause/lock/drain/client/ingress
 - [ ] T03 acceptance evidence: step/rerun/rework-cap/foreach-join/restart-resume
 - [ ] T05 acceptance evidence: role usage/tool denial/completion/version pinning
-- [ ] T04 acceptance evidence: 10 card behaviours + all 17 existing P2 intents
+- [ ] T04 acceptance evidence: 10 card behaviours + all 20 existing P2 tests
 - [ ] v0.2.0 DB migration fixtures and `ember update`/rollback verified
 - [ ] README/ARCHITECTURE/INDEX updated; `Cargo.toml` + `Cargo.lock` = `0.3.0`
 - [ ] Open `release: v0.3.0` PR to `main` with full evidence; owner approves exact SHA
