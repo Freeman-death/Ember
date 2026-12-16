@@ -418,3 +418,91 @@ fn workflow_controls_bind_receipts_and_hold_reasons_to_exact_attempts() {
         assert!(conn.execute(invalid, []).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn role_upgrade_preserves_scopes_and_attempt_references_on_replay() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    run_with_migrations(&mut conn, &MIGRATIONS[..11]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO thread_scopes(thread_id,root_thread_id,role,rounds,total_tokens)
+         VALUES ('t','t','root',4,37);
+         INSERT INTO runs(run_id,def_id,def_version,status,created_by,created_at,updated_at)
+         VALUES ('r','legacy-app',1,'running','owner',1,2);
+         INSERT INTO node_runs(run_id,def_id,def_version,node_key,attempt,status,role_version)
+         VALUES ('r','legacy-app',1,'design',1,'succeeded',2),
+                ('r','legacy-app',1,'design',2,'awaiting_continue',NULL);
+         INSERT INTO branch_groups(group_id,run_id,def_id,def_version,source_node,
+             parent_branch_id,source_attempt,join_node,max_concurrency)
+         VALUES (7,'r','legacy-app',1,'design','main',1,'approve',2);
+         INSERT INTO branch_tokens(group_id,run_id,branch_id,ordinal,edge_id,target_node,
+             input_json,status)
+         VALUES (7,'r','side',0,'design-approved','build','{}','pending');
+         INSERT INTO workflow_reruns VALUES ('r','design','main',2,1,7);
+         INSERT INTO workflow_holds VALUES ('r','design','main',2,'rerun');",
+    )
+    .unwrap();
+    run(&mut conn).unwrap();
+    let changes = conn.total_changes();
+    run(&mut conn).unwrap();
+    assert_eq!(conn.total_changes(), changes);
+    for sql in [
+        "SELECT count(*) FROM thread_scopes WHERE thread_id='t' AND role='root'
+         AND rounds=4 AND total_tokens=37 AND agent_role IS NULL",
+        "SELECT count(*) FROM node_runs WHERE role_version=2 AND role IS NULL
+         AND model_override IS NULL AND attempt=1",
+        "SELECT count(*) FROM workflow_holds h JOIN workflow_reruns r
+         USING(run_id,node_key,branch_id,attempt)
+         JOIN branch_groups g ON g.group_id=r.join_group_id
+         JOIN branch_tokens t ON t.group_id=g.group_id
+         WHERE h.reason='rerun' AND r.predecessor_attempt=1 AND t.branch_id='side'",
+    ] {
+        assert_eq!(conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+    assert!(conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query([])
+        .unwrap()
+        .next()
+        .unwrap()
+        .is_none());
+    assert!(conn
+        .execute("UPDATE node_runs SET role='missing' WHERE attempt=1", [])
+        .is_err());
+}
+
+#[test]
+fn role_sql_replay_keeps_the_selected_model_and_pinned_version() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    run_with_migrations(&mut conn, &MIGRATIONS[..12]).unwrap();
+    add_run(&conn, "r", "legacy-app", 1).unwrap();
+    add_node(&conn, "r", "legacy-app", 1, "design", "main", 1).unwrap();
+    conn.execute_batch(
+        "INSERT INTO agent_roles(role,version,status,system_prompt,model,tools_json,
+             permissions_json,budgets_json,created_at)
+         VALUES ('writer',1,'archived','original','old','[]','{}','{}',1),
+                ('writer',2,'active','new','new','[]','{}','{}',2);
+         UPDATE node_runs SET role='writer',role_version=1,model_override='chosen';
+         INSERT INTO thread_scopes(thread_id,role,agent_role,agent_role_version,
+             run_id,node_key,branch_id,attempt)
+         VALUES ('t','root','writer',1,'r','design','main',1);",
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute_batch(MIGRATIONS[11].sql).unwrap();
+    tx.commit().unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM thread_scopes s JOIN node_runs n
+             USING(run_id,node_key,branch_id,attempt)
+             JOIN agent_roles a ON a.role=n.role AND a.version=n.role_version
+             WHERE s.thread_id='t' AND s.agent_role=a.role AND s.agent_role_version=a.version
+             AND n.model_override='chosen' AND a.version=1 AND a.status='archived'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}

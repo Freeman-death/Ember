@@ -27,20 +27,15 @@
 //! * `0009` adds version-pinned workflow runs, node attempts, and edge counters.
 //! * `0010` tracks each fan-out attempt and its durable branch tokens.
 //! * `0011` records applied workflow commands, rerun lineage and holds.
+//! * `0012` adds versioned roles and optional thread and attempt pins.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
 //! `src/migrations/README.md`. A guardrail rejects any other
 //! migration containing `ADD COLUMN`: in debug builds [`run`]
 //! fails at startup before touching the database, and unit tests
-//! exercise the same check directly. In release builds the
-//! guardrail deliberately does not refuse startup — a
-//! slipped-through migration falls back to plain `execute_batch`
-//! (succeeding only where the column is genuinely absent, else
-//! the usual SQLite duplicate-column error inside the migration
-//! transaction) — so a release binary never bricks upgrades over
-//! a development aid. Its job is catching new migrations while
-//! they are being written.
+//! exercise the same check directly. Release builds use ordinary SQL
+//! execution so the development guard does not block startup.
 
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
@@ -117,6 +112,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 11,
         name: "workflow_controls",
         sql: include_str!("migrations/0011_workflow_controls.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "agent_roles",
+        sql: include_str!("migrations/0012_agent_roles.sql"),
     },
 ];
 
@@ -402,7 +402,7 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 11);
+        assert_eq!(applied, 12);
         // Data + rerun: rows survive a second run (idempotence).
         conn.execute(
             "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -730,13 +730,13 @@ mod tests {
         let applied: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(applied, 11);
+        assert_eq!(applied, 12);
         // Re-running open is idempotent.
         run(&mut conn).expect("rerun migrations");
         let applied2: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .expect("count after rerun");
-        assert_eq!(applied2, 11);
+        assert_eq!(applied2, 12);
     }
 
     #[test]

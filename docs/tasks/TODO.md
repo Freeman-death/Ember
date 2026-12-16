@@ -110,6 +110,14 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 
 ### #30 — T05: agent roles + workflow agents (before #29)
 
+Step 1 in progress in [PR #109](https://github.com/Freeman-death/Ember/pull/109).
+Migration 0012 adds versioned roles and preserves the existing thread and run
+records. Independent tests cover stale edits, rollback, pinned versions and invalid
+settings. Static review, populated SQLite upgrade and pinned replay passed.
+[Linux CI](https://github.com/Freeman-death/Ember/actions/runs/49806776273) passed
+on `895c03a`. The follow-up adds a raw SQL replay regression. Full native
+verification and merge remain pending. Runtime permissions are unchanged.
+
 Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
 - [ ] Next available migration and versioned role store and rebuilt role/run metadata tables
