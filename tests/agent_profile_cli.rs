@@ -83,3 +83,83 @@ fn profile_subcommand_refuses_the_security_database_before_opening_it() {
     assert!(stderr.contains("MODE_SEPARATION_VIOLATED"), "{stderr}");
     assert!(!security_db.exists());
 }
+
+#[test]
+fn create_and_edit_profiles_preserve_omitted_fields_and_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("prompt.txt");
+    let path = file.to_str().unwrap();
+    let root = "First line\nRésumé\n";
+    std::fs::write(&file, root).unwrap();
+    let create = profiles(dir.path(), &["create", "focused", "--prompt-file", path]);
+    assert!(create.status.success(), "{:?}", create.stderr);
+    let db = ember::store::Db::open(&dir.path().join("ember.db")).unwrap();
+    let created = db.agent_profile("focused").unwrap();
+    assert_eq!(created.name, "focused");
+    assert_eq!(created.system_prompt, root);
+    assert_eq!(
+        created.worker_preamble,
+        db.agent_profile("default").unwrap().worker_preamble
+    );
+    assert_eq!(db.selected_agent_profile_id().unwrap(), "default");
+    assert!(profiles(dir.path(), &["use", "focused"]).status.success());
+    std::fs::write(&file, "Worker\n").unwrap();
+    assert!(profiles(
+        dir.path(),
+        &[
+            "edit",
+            "focused",
+            "--name",
+            "New name",
+            "--worker-preamble-file",
+            path
+        ]
+    )
+    .status
+    .success());
+    let edited = db.agent_profile("focused").unwrap();
+    assert_eq!(edited.name, "New name");
+    assert_eq!(edited.worker_preamble, "Worker\n");
+    assert_eq!(edited.system_prompt, root);
+    assert_eq!(db.selected_agent_profile_id().unwrap(), "focused");
+    assert!(
+        profiles(dir.path(), &["edit", "focused", "--prompt-file", path])
+            .status
+            .success()
+    );
+    assert_eq!(
+        db.agent_profile("focused").unwrap().system_prompt,
+        "Worker\n"
+    );
+}
+
+#[test]
+fn rejected_profile_writes_leave_existing_values_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ember::store::Db::open(&dir.path().join("ember.db")).unwrap();
+    let original = db.agent_profile("default").unwrap();
+    let file = dir.path().join("prompt.txt");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, "private prompt").unwrap();
+    for args in [
+        vec!["create", "default", "--prompt-file", path],
+        vec!["edit", "absent", "--name", "X"],
+        vec!["edit", "default"],
+        vec!["edit", "default", "--name", "X", "--name", "Y"],
+        vec!["create", "new"],
+        vec!["create", " ", "--prompt-file", path],
+    ] {
+        let out = profiles(dir.path(), &args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private prompt"));
+    }
+    std::fs::write(&file, "  \n").unwrap();
+    assert!(!profiles(
+        dir.path(),
+        &["edit", "default", "--name", "X", "--prompt-file", path]
+    )
+    .status
+    .success());
+    assert_eq!(db.agent_profile("default").unwrap(), original);
+    assert_eq!(db.list_agent_profiles().unwrap().len(), 1);
+}

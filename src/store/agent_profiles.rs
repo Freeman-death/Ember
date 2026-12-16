@@ -14,6 +14,45 @@ pub struct AgentProfile {
 }
 
 impl Db {
+    pub fn create_agent_profile(
+        &self,
+        id: &str,
+        name: &str,
+        prompt: &str,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let changed = self.lock()?.execute(
+            "INSERT INTO agent_profiles (profile_id, name, system_prompt, worker_preamble)
+             SELECT ?1, ?2, ?3, coalesce(?4, (SELECT worker_preamble FROM agent_profiles WHERE profile_id=?5))
+             WHERE ?4 IS NOT NULL OR EXISTS (SELECT 1 FROM agent_profiles WHERE profile_id=?5)
+             ON CONFLICT(profile_id) DO NOTHING",
+            params![id, name, prompt, worker, DEFAULT_AGENT_PROFILE_ID],
+        )?;
+        if changed == 0 {
+            return Err(SqliteStoreError::ProfileCreationFailed);
+        }
+        Ok(())
+    }
+
+    pub fn edit_agent_profile(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        prompt: Option<&str>,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let changed = self.lock()?.execute(
+            "UPDATE agent_profiles SET name=coalesce(?2, name),
+             system_prompt=coalesce(?3, system_prompt),
+             worker_preamble=coalesce(?4, worker_preamble) WHERE profile_id=?1",
+            params![id, name, prompt, worker],
+        )?;
+        if changed == 0 {
+            return Err(SqliteStoreError::AgentProfileUnavailable);
+        }
+        Ok(())
+    }
+
     /// The persisted selection for the next agent session.
     pub fn selected_agent_profile_id(&self) -> Result<String, SqliteStoreError> {
         let conn = self.lock()?;
