@@ -80,7 +80,7 @@ pub struct Session {
     pub stop_sender: tools::subagent::StopChildSender,
     pub handle: ThreadHandle,
     pub db: Db,
-    pub(crate) profile_id: String,
+    pub(crate) profile_id: std::rc::Rc<std::cell::RefCell<String>>,
     pub selection: Arc<Mutex<ModelSelection>>,
     pub registry: Arc<ProviderRegistry>,
     /// Concrete scripted provider when `--fake` registered one (tests read
@@ -310,7 +310,7 @@ impl Session {
         interactive_startup: bool,
     ) -> Result<Session, SessionError> {
         let db = Db::open(&config.db_path)?;
-        let profile_id = db.selected_agent_profile_id()?;
+        let profile_id = std::rc::Rc::new(std::cell::RefCell::new(db.selected_agent_profile_id()?));
         refresh_startup_skills(&db, &config);
         let (registry, scripted) = build_registry(&config);
         let selection = Arc::new(Mutex::new(
