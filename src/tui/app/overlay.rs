@@ -21,6 +21,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/clear", "clear visible transcript", "ctrl+l"),
     ("/help", "commands + shortcuts", ""),
     ("/quit", "exit", "ctrl+c x2"),
+    ("/profile", "switch agent profile", ""),
     ("/exit", "quit", ""),
 ];
 
@@ -48,6 +49,8 @@ pub enum Effect {
     /// Answer the pending approval dialog (`true` = allow). Esc/`n`
     /// produce `false` (fail-closed, D3).
     ApprovalDecision(bool),
+    ListProfiles,
+    SwitchProfile(String),
     /// Select and reopen the saved thread.
     ResumeSession(String),
     /// Start a clean conversation.
@@ -84,6 +87,11 @@ pub enum Overlay {
     Usage {
         scroll: u16,
     },
+    Profiles {
+        ids: Vec<String>,
+        active: String,
+        selected: usize,
+    },
     Sessions {
         selected: usize,
     },
@@ -112,6 +120,7 @@ pub const HELP_COMMANDS: &[&str] = &[
     "/purge <id>",
     "/new",
     "/clear",
+    "/profile",
     "/help",
     "/quit, /exit",
 ];

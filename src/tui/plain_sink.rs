@@ -95,6 +95,8 @@ impl<WOut: Write + Send, WErr: Write + Send> UiSink for PlainSink<WOut, WErr> {
                 let _ = writeln!(self.stderr, "[oauth required] {url}");
             }
             UiEvent::RoundFinished { .. }
+            | UiEvent::ProfilesUnavailable
+            | UiEvent::Profiles { .. }
             | UiEvent::SessionHistory(_)
             | UiEvent::TurnFailed(_)
             | UiEvent::TurnCancelled => {}

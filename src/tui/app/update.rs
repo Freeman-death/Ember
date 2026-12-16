@@ -30,6 +30,31 @@ impl super::App {
                 stream,
             } => self.on_round_finished(usage, ttft, stream),
             UiEvent::TurnFinished => self.on_turn_finished(),
+            UiEvent::ProfilesUnavailable => {
+                if matches!(self.overlay, Some(Overlay::Profiles { .. })) {
+                    self.overlay = None;
+                    self.push_notice(
+                        "Could not load profiles. Check the database and picker limits.".into(),
+                    );
+                }
+            }
+            UiEvent::Profiles { ids, active } => {
+                if matches!(self.overlay, Some(Overlay::Profiles { .. })) {
+                    if ids.is_empty() {
+                        self.overlay = None;
+                        self.push_notice(
+                            "No profiles available. Check the profile database.".into(),
+                        );
+                    } else {
+                        let selected = ids.iter().position(|id| id == &active).unwrap_or(0);
+                        self.overlay = Some(Overlay::Profiles {
+                            ids,
+                            active,
+                            selected,
+                        });
+                    }
+                }
+            }
             UiEvent::SessionHistory(messages) => self.replace_history(messages),
             UiEvent::TurnFailed(message) => {
                 if self.input.is_empty() {
@@ -120,7 +145,7 @@ impl super::App {
         }
     }
 
-    fn push_notice(&mut self, text: String) {
+    pub(super) fn push_notice(&mut self, text: String) {
         self.transcript.push(TranscriptLine::Notice(text));
     }
 

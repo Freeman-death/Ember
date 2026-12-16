@@ -189,19 +189,23 @@ impl Session {
         let thread_id = self.thread_id();
         let tid = ThreadId::from(thread_id.clone());
         let is_worker = is_worker_thread(&self.db, &thread_id);
-        let sections =
-            match assemble_profile_prompt(&self.db, &self.profile_id, &thread_id, is_worker) {
-                Ok((_, sections)) => sections,
-                Err(_) => {
-                    return ContextSnapshot {
-                        segments: vec![ContextSegment {
-                            label: "System prompt unavailable".into(),
-                            bytes: 0,
-                        }],
-                        compacted_away_bytes: 0,
-                    };
-                }
-            };
+        let sections = match assemble_profile_prompt(
+            &self.db,
+            &self.profile_id.borrow(),
+            &thread_id,
+            is_worker,
+        ) {
+            Ok((_, sections)) => sections,
+            Err(_) => {
+                return ContextSnapshot {
+                    segments: vec![ContextSegment {
+                        label: "System prompt unavailable".into(),
+                        bytes: 0,
+                    }],
+                    compacted_away_bytes: 0,
+                };
+            }
+        };
         let tool_bytes = measure_tool_schema_bytes(self, is_worker);
         let (history_len, history_bytes, compacted_away) = measure_history_bytes(self, &tid).await;
         ContextSnapshot {

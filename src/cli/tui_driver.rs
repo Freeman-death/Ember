@@ -447,6 +447,18 @@ async fn handle_idle_effect(
         let _ = ui_tx.send(ember::tui::UiEvent::Notice(text));
     };
     match eff {
+        Effect::ListProfiles
+        | Effect::SwitchProfile(_)
+        | Effect::ResumeSession(_)
+        | Effect::NewThread => {
+            if let Some(s) = session {
+                let (event, refresh) = ember::tui::selection_effect(s, &eff).await;
+                let _ = ui_tx.send(event);
+                if refresh {
+                    refresh_tui_snapshots(s, app).await;
+                }
+            }
+        }
         Effect::PersistModel {
             provider_id,
             model_id,
@@ -460,21 +472,6 @@ async fn handle_idle_effect(
                 settings.provider_id = Some(provider_id.clone());
                 settings.model_id = Some(model_id.clone());
             });
-        }
-        effect @ (Effect::ResumeSession(_) | Effect::NewThread) => {
-            if let Some(session) = session {
-                let target = match &effect {
-                    Effect::ResumeSession(id) => Some(id.as_str()),
-                    _ => None,
-                };
-                match session.select_tui_thread(target).await {
-                    Ok(history) => {
-                        let _ = ui_tx.send(ember::tui::UiEvent::SessionHistory(history));
-                        refresh_tui_snapshots(session, app).await;
-                    }
-                    Err(error) => notice(format!("Could not switch sessions. {error}")),
-                }
-            }
         }
         Effect::StopChild(id) => {
             if let Some(s) = session {

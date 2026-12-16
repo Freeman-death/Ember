@@ -107,6 +107,11 @@ pub enum UiEvent {
     /// The turn ended (final round with no pending tool call). The
     /// legacy CLI rendered this as a single stdout newline.
     TurnFinished,
+    ProfilesUnavailable,
+    Profiles {
+        ids: Vec<String>,
+        active: String,
+    },
     SessionHistory(Vec<HistoryMessage>),
     TurnFailed(String),
     TurnCancelled,

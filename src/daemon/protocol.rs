@@ -446,6 +446,10 @@ pub enum EffectWire {
     ApprovalDecision {
         allow: bool,
     },
+    ListProfiles,
+    SwitchProfile {
+        id: String,
+    },
     ResumeSession {
         id: String,
     },
@@ -480,6 +484,8 @@ impl From<&Effect> for EffectWire {
             Effect::Quit => EffectWire::Quit,
             Effect::Interrupt => EffectWire::Interrupt,
             Effect::ApprovalDecision(allow) => EffectWire::ApprovalDecision { allow: *allow },
+            Effect::ListProfiles => Self::ListProfiles,
+            Effect::SwitchProfile(id) => Self::SwitchProfile { id: id.clone() },
             Effect::ResumeSession(id) => EffectWire::ResumeSession { id: id.clone() },
             Effect::NewThread => EffectWire::NewThread,
             Effect::StopChild(id) => EffectWire::StopChild { id: id.clone() },
@@ -506,6 +512,8 @@ impl From<EffectWire> for Effect {
             EffectWire::Quit => Effect::Quit,
             EffectWire::Interrupt => Effect::Interrupt,
             EffectWire::ApprovalDecision { allow } => Effect::ApprovalDecision(allow),
+            EffectWire::ListProfiles => Self::ListProfiles,
+            EffectWire::SwitchProfile { id } => Self::SwitchProfile(id),
             EffectWire::ResumeSession { id } => Effect::ResumeSession(id),
             EffectWire::NewThread => Effect::NewThread,
             EffectWire::StopChild { id } => Effect::StopChild(id),

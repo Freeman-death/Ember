@@ -12,6 +12,8 @@ Verified against `development` at `b0f2568` on 2026-12-16.
   for interactive agent prompts, expose it through the local CLI, and verify
   restart and daemon snapshot behavior.
 
+- [ ] Live agent profile picker in the in-process and daemon TUI.
+
 ## How to use this ledger
 
 Use the linked issues and T-cards for scope and acceptance. The lead agent

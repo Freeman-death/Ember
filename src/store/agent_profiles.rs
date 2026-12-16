@@ -66,6 +66,31 @@ impl Db {
         .ok_or(SqliteStoreError::AgentProfileUnavailable)
     }
 
+    /// Bound picker rows before materializing IDs or sending them over the socket.
+    pub fn profile_picker_ids(&self) -> Result<Vec<String>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT CASE WHEN length(CAST(profile_id AS BLOB)) <= 4096 THEN profile_id END
+             FROM agent_profiles ORDER BY profile_id LIMIT 1025",
+        )?;
+        let mut ids = Vec::new();
+        let mut remaining = 1024 * 1024usize;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if ids.len() == 1024 {
+                return Err(SqliteStoreError::ResponseTooLarge);
+            }
+            let id = row
+                .get::<_, Option<String>>(0)?
+                .ok_or(SqliteStoreError::ResponseTooLarge)?;
+            remaining = remaining
+                .checked_sub(id.len())
+                .ok_or(SqliteStoreError::ResponseTooLarge)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
     /// List profile IDs and mark the one selected for the next session.
     pub fn list_agent_profiles(&self) -> Result<Vec<(String, bool)>, SqliteStoreError> {
         let conn = self.lock()?;

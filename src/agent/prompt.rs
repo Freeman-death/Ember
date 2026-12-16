@@ -53,7 +53,7 @@ parent with close_thread (report_to_parent: ...) or report_to_parent.";
 /// upstream on top of whatever this returns.
 pub struct EmberThreadConfigSource {
     pub db: Db,
-    pub profile_id: String,
+    pub profile_id: Rc<std::cell::RefCell<String>>,
     pub workspace: Arc<tools::local::Workspace>,
     pub approver: Arc<dyn Approver>,
     pub child_max_tool_calls: u64,
@@ -170,8 +170,12 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
     ) -> Result<ThreadConfig<ChannelSender, NoRapHttp>, Box<dyn std::error::Error + Send + Sync>>
     {
         let is_worker = is_worker_thread(&self.db, thread_id.as_str());
-        let (prompt, _sections) =
-            assemble_profile_prompt(&self.db, &self.profile_id, thread_id.as_str(), is_worker)?;
+        let (prompt, _sections) = assemble_profile_prompt(
+            &self.db,
+            &self.profile_id.borrow(),
+            thread_id.as_str(),
+            is_worker,
+        )?;
         if is_worker {
             let tools = tools::worker_tools(
                 &self.workspace,
@@ -247,7 +251,9 @@ mod tests {
         db.select_agent_profile("focused").unwrap();
         let (stop_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let source = EmberThreadConfigSource {
-            profile_id: db.selected_agent_profile_id().unwrap(),
+            profile_id: Rc::new(std::cell::RefCell::new(
+                db.selected_agent_profile_id().unwrap(),
+            )),
             db: db.clone(),
             workspace: Arc::new(tools::local::Workspace::new(dir.path().to_path_buf())),
             approver: Arc::new(crate::approver::PolicyApprover {
