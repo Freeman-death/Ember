@@ -76,15 +76,25 @@ pub struct TestResult<'a> {
     pub log_hash: &'a str,
 }
 
-fn active_role(conn: &Connection, key: Attempt<'_>) -> Result<Option<String>, GraphError> {
+fn active_role(
+    conn: &Connection,
+    key: Attempt<'_>,
+    allow_waiting: bool,
+) -> Result<Option<String>, GraphError> {
     conn.query_row(
         "SELECT n.role FROM node_runs n JOIN runs r USING(run_id)
          WHERE n.run_id=?1 AND n.node_key=?2 AND n.branch_id=?3 AND n.attempt=?4
-         AND n.status='running' AND r.status='running'
+         AND n.status='running' AND (r.status='running' OR (?5 AND r.status='waiting_input'))
          AND NOT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id=?1)
          AND NOT EXISTS(SELECT 1 FROM node_runs WHERE run_id=?1 AND node_key=?2
                          AND branch_id=?3 AND attempt>?4)",
-        params![key.run_id, key.node_key, key.branch_id, key.attempt],
+        params![
+            key.run_id,
+            key.node_key,
+            key.branch_id,
+            key.attempt,
+            allow_waiting
+        ],
         |r| r.get(0),
     )
     .optional()?
@@ -152,7 +162,7 @@ pub fn snapshot(
 ) -> Result<Revision, GraphError> {
     {
         let conn = db.lock()?;
-        active_role(&conn, key)?;
+        active_role(&conn, key, false)?;
         if generation(&conn, key.run_id)? != expected_generation {
             return Err(GraphError::Stale);
         }
@@ -161,14 +171,16 @@ pub fn snapshot(
     let hash = revision_hash(&entries);
     let manifest = serde_json::to_string(&entries).map_err(WorkflowError::from)?;
     let dir = artifact_store(source, root)?;
-    let staged = tempfile::tempdir_in(&dir).map_err(|e| io_with("stage graph artifact", &e))?;
+    let staged = crate::workflow::manifest::private_directory()
+        .tempdir_in(&dir)
+        .map_err(|e| io_with("stage graph artifact", &e))?;
     copy_tree(source, staged.path())?;
     if compute_manifest(staged.path())? != entries {
         return Err(WorkflowError::SnapshotCorruption { revision: hash }.into());
     }
     let mut conn = db.lock()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let role = active_role(&tx, key)?;
+    let role = active_role(&tx, key, false)?;
     if generation(&tx, key.run_id)? != expected_generation {
         return Err(GraphError::Stale);
     }
@@ -198,8 +210,11 @@ pub fn snapshot(
 }
 
 pub fn current_artifact(db: &Db, run_id: &str) -> Result<Option<Artifact>, GraphError> {
-    Ok(db
-        .lock()?
+    artifact_on(&*db.lock()?, run_id)
+}
+
+pub(crate) fn artifact_on(conn: &Connection, run_id: &str) -> Result<Option<Artifact>, GraphError> {
+    Ok(conn
         .query_row(
             "SELECT artifact_revision,generation,role,node_key,branch_id,attempt,
                 artifact_snapshot
@@ -231,21 +246,31 @@ fn write(
 ) -> Result<i64, GraphError> {
     let mut conn = db.lock()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let role = active_role(&tx, key)?;
+    let id = write_on(&tx, key, revision, false, insert)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+fn write_on(
+    tx: &Connection,
+    key: Attempt<'_>,
+    revision: &Revision,
+    allow_waiting: bool,
+    insert: impl FnOnce(&Connection, Option<String>) -> rusqlite::Result<usize>,
+) -> Result<i64, GraphError> {
+    let role = active_role(tx, key, allow_waiting)?;
     let current: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM run_artifacts WHERE run_id=?1 AND artifact_revision=?2)",
         params![key.run_id, revision.hash],
         |r| r.get(0),
     )?;
-    if !current || generation(&tx, key.run_id)? != revision.generation {
+    if !current || generation(tx, key.run_id)? != revision.generation {
         return Err(GraphError::Stale);
     }
-    if insert(&tx, role)? != 1 {
+    if insert(tx, role)? != 1 {
         return Err(GraphError::Invalid);
     }
-    let id = tx.last_insert_rowid();
-    tx.commit()?;
-    Ok(id)
+    Ok(tx.last_insert_rowid())
 }
 
 pub fn record_review(
@@ -286,13 +311,26 @@ pub fn record_test(
     revision: &Revision,
     result: &TestResult<'_>,
 ) -> Result<i64, GraphError> {
+    let mut conn = db.lock()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = record_test_on(&tx, key, revision, result)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub(crate) fn record_test_on(
+    conn: &Connection,
+    key: Attempt<'_>,
+    revision: &Revision,
+    result: &TestResult<'_>,
+) -> Result<i64, GraphError> {
     if [result.command, result.log_path, result.log_hash]
         .iter()
         .any(|s| s.trim().is_empty())
     {
         return Err(GraphError::Invalid);
     }
-    write(db, key, revision, |tx, role| {
+    write_on(conn, key, revision, true, |tx, role| {
         tx.execute(
             "INSERT INTO workflow_evidence(run_id,stage_key,node_key,branch_id,attempt,role,
          revision_hash,created_at,kind,status,command,exit_code,log_path,log_hash)

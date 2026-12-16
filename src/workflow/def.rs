@@ -344,6 +344,16 @@ pub struct AgentConfig {
 #[serde(deny_unknown_fields)]
 pub struct CommandConfig {
     pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<std::num::NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CommandEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandEvidence {
+    Test,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

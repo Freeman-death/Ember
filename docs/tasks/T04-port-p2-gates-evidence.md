@@ -2,7 +2,47 @@
 
 - **Milestone:** M1 Core · **Depends on:** T02, T03 · **Blocks:** —
 - **Size:** M
-- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 is under review.
+- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 is in progress.
+
+## Step 4 command nodes
+
+The daemon operator opts in with `EMBER_WORKFLOW_COMMANDS=1` after
+reviewing the workflows (see [SECURITY.md](../../SECURITY.md)).
+Embedded hosts supply both directory handles through
+`Db::with_command_workspace`. Without this setup command nodes fail closed.
+
+For example, set `settings.env_allow` to `["CARGO_HOME","RUSTUP_HOME"]`
+on the workflow definition. A command node can then use this configuration:
+
+```json
+{"command":"cargo test --locked","timeout_secs":600,"evidence":"test"}
+```
+
+Plain commands start in the host workspace. Test evidence requires a
+current artifact. Ember verifies a disposable copy against its SHA-256
+manifest and runs the command there. Build products in the copy disappear
+afterward. Only the pinned run, node, branch and attempt can record the
+result, and a new snapshot invalidates it even with identical contents.
+Step 5 will add snapshot declarations and gate evaluation.
+
+Exit zero selects `ok`. Other exits select `fail`. The next node receives
+only `exit_code`, `log_path` relative to the data directory and `tail`.
+The main branch uses `runs/<run>/<node>/<attempt>.log`. Parallel branches
+append a SHA-256 digest of the branch ID before the extension, so equal
+attempt numbers never overwrite one another. Ember hashes the combined
+stdout and stderr log, including a diagnostic on timeout. The completion
+event retains the digest outside the downstream output. The tail contains
+up to 50 lines from the final 8192 bytes, replacing invalid UTF-8. The
+first line can be partial. A positive node timeout can shorten the host
+limit (`EMBER_WORKFLOW_TEST_TIMEOUT_SECS`, default 1800 seconds).
+
+A durable start record precedes shell execution. If recovery finds an
+intent without a result it fails the attempt instead of repeating possible
+side effects. Inspect the log and workspace before requesting a new attempt.
+The manifest covers file paths, sizes and hashes. Keep snapshot storage
+private because file modes are trusted metadata. Process-group cleanup
+covers ordinary children. A program that creates a separate session can
+escape it, and an uncatchable daemon kill can leave children alive.
 
 ## Step 3 evidence model
 
@@ -15,8 +55,7 @@ visible through the list APIs and legacy `approval_for` lookup.
 
 The graph host pins evidence to a run, node, branch and attempt. It reads
 the role from the active attempt and rejects writes after a retry or new
-snapshot. The host stores decision records only. Command execution, policy
-checks at gates and trusted reviewer completions follow in steps 4–6.
+snapshot. Gate policy and trusted reviewer completions follow in steps 5–6.
 
 ## Step 2 compatibility
 

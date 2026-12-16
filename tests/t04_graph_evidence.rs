@@ -415,3 +415,21 @@ fn graph_snapshot_rejects_store_inside_source() {
         rev
     );
 }
+
+#[test]
+fn command_accepts_test_evidence_only() {
+    use ember::workflow::def::NodeConfig;
+    let parse = |kind: &str| {
+        NodeConfig::parse(
+            "check",
+            "command",
+            &serde_json::json!({"command":"true","evidence":kind}).to_string(),
+        )
+    };
+    assert!(parse("test").is_ok());
+    assert!(parse("review").is_err());
+}
+
+#[cfg(unix)]
+#[path = "t04_graph_evidence/commands.rs"]
+mod commands;

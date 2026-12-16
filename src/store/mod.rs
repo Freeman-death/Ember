@@ -133,6 +133,8 @@ pub const MAX_PENDING_USAGE_PER_THREAD: usize = 64;
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     pub path: std::path::PathBuf,
+    pub(crate) command_slots: Option<Arc<tokio::sync::Semaphore>>,
+    pub(crate) command_workspace: Option<Arc<(cap_std::fs::Dir, cap_std::fs::Dir)>>,
     /// Provider usage captured at `StreamChunk::Final`, keyed by thread,
     /// waiting for the assistant message insert that owns its `ord`.
     /// Peeked by `append_messages`, consumed from the head only after the
@@ -324,6 +326,21 @@ pub struct ExternalActionRecord {
 }
 
 impl Db {
+    /// Enable trusted workflow definitions on this handle and its future clones.
+    /// Both directories come from the host, never from event or graph input.
+    pub fn with_command_workspace(
+        mut self,
+        workspace: &Path,
+        data_dir: &Path,
+    ) -> std::io::Result<Self> {
+        use cap_std::{ambient_authority, fs::Dir};
+        self.command_workspace = Some(Arc::new((
+            Dir::open_ambient_dir(workspace, ambient_authority())?,
+            Dir::open_ambient_dir(data_dir, ambient_authority())?,
+        )));
+        Ok(self)
+    }
+
     pub fn open(path: &Path) -> Result<Db, SqliteStoreError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| SqliteStoreError::CreateDir {
@@ -342,6 +359,8 @@ impl Db {
         crate::migrate::run(&mut conn)?;
         crate::agent::roles::seed_roles(&mut conn)?;
         Ok(Db {
+            command_workspace: None,
+            command_slots: None,
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
             pending_usage: Arc::new(Mutex::new(HashMap::new())),

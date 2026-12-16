@@ -121,6 +121,7 @@ impl Db {
             }
         })?;
         let graph = load_graph(&tx, def_id, version)?;
+        crate::workflow::validate::command_env(&draft.settings)?;
         validate(&graph, &PreloadedRoles(available_roles))?;
         let checksum = canonical_checksum(&definition.into(), &draft, &graph)?;
         let changed = tx.execute(

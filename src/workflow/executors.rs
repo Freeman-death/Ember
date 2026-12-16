@@ -26,6 +26,8 @@ pub enum StartOutcome {
 
 #[derive(Debug, Error)]
 pub enum ExecutionError {
+    #[error("workflow command failed or interrupted")]
+    CommandFailed,
     #[error("unsupported workflow node: {0}")]
     Unsupported(&'static str),
     #[error("workflow attempt is not running")]

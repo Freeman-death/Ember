@@ -141,3 +141,77 @@ pub(super) fn copy_tree(src: &Path, dst: &Path) -> Result<(), WorkflowError> {
     }
     Ok(())
 }
+
+pub(super) fn private_directory() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+}
+
+/// Materialize only regular files into a private, disposable test directory.
+/// Hash the bytes copied, so edits to the stored snapshot cannot silently
+/// change what a test certifies.
+pub(crate) fn test_workspace(
+    snapshot: &Path,
+    revision: &str,
+) -> std::io::Result<(tempfile::TempDir, cap_std::fs::Dir)> {
+    use cap_std::{ambient_authority, fs::Dir};
+    use sha2::{Digest, Sha256};
+    use std::io::{self, ErrorKind};
+
+    let invalid = || io::Error::from(ErrorKind::InvalidData);
+    let src = Dir::open_ambient_dir(snapshot, ambient_authority())?;
+    let temp = private_directory().tempdir()?;
+    let dst = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
+    let mut pending = vec![PathBuf::from(".")];
+    let mut manifest = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in src.read_dir(&dir)? {
+            let entry = entry?;
+            let path = dir.join(entry.file_name());
+            let name = path
+                .strip_prefix(".")
+                .map_err(|_| invalid())?
+                .to_str()
+                .ok_or_else(invalid)?;
+            if name.contains('\\') {
+                return Err(invalid());
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                // Empty directories are absent from the revision manifest.
+                dst.create_dir_all(path.parent().ok_or_else(invalid)?)?;
+                let mut file = src.open(&path)?;
+                let mut copy = dst.create(&path)?;
+                let size = io::copy(&mut file, &mut copy)?;
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::{Permissions, PermissionsExt};
+                    let mode = file.metadata()?.permissions().mode();
+                    copy.set_permissions(Permissions::from_mode(0o600 | (mode & 0o100)))?;
+                }
+                drop(copy);
+                let mut hash = Sha256::new();
+                io::copy(&mut dst.open(&path)?, &mut hash)?;
+                manifest.push(ManifestEntry {
+                    path: name.to_owned(),
+                    size,
+                    sha256: format!("{:x}", hash.finalize()),
+                });
+            } else {
+                return Err(invalid());
+            }
+        }
+    }
+    manifest.sort_by(|a, b| a.path.cmp(&b.path));
+    if manifest.is_empty() || revision_hash(&manifest) != revision {
+        return Err(invalid());
+    }
+    Ok((temp, dst))
+}

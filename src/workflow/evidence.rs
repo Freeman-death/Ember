@@ -145,7 +145,7 @@ fn handle_failure(
 /// `EMBER_WORKFLOW_TEST_TIMEOUT_SECS` (positive integer seconds);
 /// defaults to 1800s. Invalid/zero values fall back to the default so a
 /// typo cannot disable the guard (T00b A4).
-fn test_command_timeout() -> Duration {
+pub(super) fn test_command_timeout() -> Duration {
     let secs = std::env::var("EMBER_WORKFLOW_TEST_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())

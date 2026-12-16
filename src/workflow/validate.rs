@@ -14,6 +14,8 @@ pub trait RoleCatalog {
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ValidationError {
+    #[error("invalid workflow env_allow")]
+    InvalidEnvAllow,
     #[error("duplicate workflow node {node_key:?}")]
     DuplicateNode { node_key: String },
     #[error("duplicate workflow edge {edge_id:?}")]
@@ -79,6 +81,24 @@ pub enum ValidationError {
         field: &'static str,
         ref_node: String,
     },
+}
+
+pub(crate) fn command_env(settings: &serde_json::Value) -> Result<Vec<String>, ValidationError> {
+    let Some(entries) = settings.get("env_allow") else {
+        return Ok(Vec::new());
+    };
+    entries
+        .as_array()
+        .ok_or(ValidationError::InvalidEnvAllow)?
+        .iter()
+        .map(|entry| {
+            entry
+                .as_str()
+                .filter(|name| super::command::valid_allow(name))
+                .map(str::to_owned)
+                .ok_or(ValidationError::InvalidEnvAllow)
+        })
+        .collect()
 }
 
 /// Validate topology, traversal bounds, template namespaces and role names.
