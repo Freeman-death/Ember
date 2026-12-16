@@ -1,15 +1,14 @@
 # Ember — autonomous execution ledger
 
-- [ ] Agent prompt profile switcher (follow-up to #62). Add a persisted selection
-  for interactive agent prompts, expose it through the local CLI, and verify
-  restart and daemon snapshot behavior.
-
-
 Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
 Verified against `development` at `b0f2568` on 2026-12-16.
+
+- [ ] Agent prompt profile switcher ([PR #113](https://github.com/Freeman-death/Ember/pull/113)). Add a persisted selection
+  for interactive agent prompts, expose it through the local CLI, and verify
+  restart and daemon snapshot behavior.
 
 ## How to use this ledger
 

@@ -64,6 +64,7 @@ fn main() {
     if let Some(sub) = args.get(1).map(|s| s.as_str()) {
         let code = match sub {
             "run" => Some(cli::run_cmd::run(&args[2..])),
+            "profile" => Some(cli::profile_cmd::run(&args[2..])),
             "status" => Some(cli::daemon_cmd::run_status_cli(&args[2..])),
             "pause" => Some(cli::daemon_cmd::run_pause_cli(&args[2..])),
             "resume" => Some(cli::daemon_cmd::run_resume_cli(&args[2..])),

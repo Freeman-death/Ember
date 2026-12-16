@@ -118,6 +118,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "agent_roles",
         sql: include_str!("migrations/0012_agent_roles.sql"),
     },
+    Migration {
+        version: 13,
+        name: "agent_profile_selection",
+        sql: include_str!("migrations/0013_agent_profile_selection.sql"),
+    },
 ];
 
 // PR #39 created two real 0005 histories. Verify the original bytes too,
@@ -376,6 +381,37 @@ mod tests {
             .query_map([], |r| r.get::<_, String>(1))
             .expect("columns");
         rows.filter_map(|r| r.ok()).collect()
+    }
+
+    #[test]
+    fn profile_selection_upgrade_defaults_and_sql_replay_preserves_selection() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let selection_index = MIGRATIONS.iter().position(|m| m.version == 13).unwrap();
+        run_with_migrations(&mut conn, &MIGRATIONS[..selection_index]).unwrap();
+        conn.execute(
+            "INSERT INTO agent_profiles (profile_id, name, system_prompt, worker_preamble)
+             VALUES ('focused', 'Focused', 'Focused root', 'Focused worker')",
+            [],
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let read_selection = || {
+            conn.query_row(
+                "SELECT profile_id FROM agent_profile_selection WHERE singleton=1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(read_selection(), "default");
+        conn.execute(
+            "UPDATE agent_profile_selection SET profile_id='focused' WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATIONS[selection_index].sql).unwrap();
+        assert_eq!(read_selection(), "focused");
     }
 
     #[test]

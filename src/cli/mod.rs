@@ -4,6 +4,7 @@ pub(crate) mod doctor;
 pub(crate) mod import_cmd;
 pub(crate) mod models;
 pub(crate) mod once;
+pub(crate) mod profile_cmd;
 pub(crate) mod repl;
 pub(crate) mod run_cmd;
 pub(crate) mod security_cmd;

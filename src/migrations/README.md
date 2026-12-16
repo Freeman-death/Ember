@@ -21,10 +21,10 @@ in version order, each in its own transaction together with its
    new migration.
 
 Migration 0007 stores root and worker prompt text in the database's
-default agent profile. Infinity resolves the prompt when it loads a thread
-and caches that configuration until the thread is reloaded. Context
-measurements read the current database row. Profile selection and
-management remain a separate feature.
+default agent profile. Migration 0013 seeds the persisted selection to that
+profile. Each agent session captures the selected ID at startup for root and
+worker prompts and context measurements. Infinity caches each thread's
+resolved configuration until it reloads the thread.
 
 3. **Write idempotent SQL.** A migration must be safe on every shape
    it can meet: a fresh database (which runs all migrations from
