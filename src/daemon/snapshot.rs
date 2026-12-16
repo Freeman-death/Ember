@@ -125,9 +125,10 @@ pub(crate) async fn build_snapshot(
 ) -> Result<SessionSnapshot, SqliteStoreError> {
     let thread_id = session.thread_id();
     let _ = session.refresh_skill_registry();
-    let sources = session
-        .db
-        .session_snapshot_sources(&thread_id, MAX_RESPONSE_BYTES)?;
+    let sources =
+        session
+            .db
+            .session_snapshot_sources(&thread_id, &session.profile_id, MAX_RESPONSE_BYTES)?;
     let selection = session.current_selection();
     let model_label = selection
         .model_id

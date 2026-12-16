@@ -2,7 +2,7 @@
 
 use super::{
     agent_profile_on_connection, now_unix, AgentProfile, Db, MemoryRow, SkillRecord,
-    SqliteStoreError, ThreadSummary, UsageTotals, DEFAULT_AGENT_PROFILE_ID,
+    SqliteStoreError, ThreadSummary, UsageTotals,
 };
 use infinity_agent_core::message::InfinityMessage;
 use infinity_provider_protocol::message::AssistantContent;
@@ -29,11 +29,12 @@ impl Db {
     pub(crate) fn session_snapshot_sources(
         &self,
         thread_id: &str,
+        profile_id: &str,
         budget: usize,
     ) -> Result<SnapshotDbSources, SqliteStoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let sources = collect_snapshot_sources(&tx, thread_id, budget, || {})?;
+        let sources = collect_snapshot_sources(&tx, thread_id, profile_id, budget, || {})?;
         tx.commit()?;
         Ok(sources)
     }
@@ -42,10 +43,11 @@ impl Db {
 fn collect_snapshot_sources(
     conn: &Connection,
     thread_id: &str,
+    profile_id: &str,
     budget: usize,
     after_preflight: impl FnOnce(),
 ) -> Result<SnapshotDbSources, SqliteStoreError> {
-    let activated_skill_budget = check_snapshot_sources(conn, thread_id, budget)?;
+    let activated_skill_budget = check_snapshot_sources(conn, thread_id, profile_id, budget)?;
     after_preflight();
 
     let worker_thread = conn.query_row(
@@ -53,7 +55,7 @@ fn collect_snapshot_sources(
         [thread_id],
         |row| row.get::<_, bool>(0),
     )?;
-    let agent_profile = agent_profile_on_connection(conn, DEFAULT_AGENT_PROFILE_ID)?;
+    let agent_profile = agent_profile_on_connection(conn, profile_id)?;
     let sessions = root_summaries(conn)?;
     let memory = Db::recall_memory_on_connection(conn, thread_id)?;
     let skills = skills(conn)?;
@@ -79,6 +81,7 @@ fn collect_snapshot_sources(
 fn check_snapshot_sources(
     conn: &Connection,
     thread_id: &str,
+    profile_id: &str,
     remaining: usize,
 ) -> Result<usize, SqliteStoreError> {
     // A source byte can expand to six escaped bytes in a JSON string. Row
@@ -86,12 +89,7 @@ fn check_snapshot_sources(
     // labels, and delimiters remain covered after applying that factor.
     let mut remaining = remaining / 6;
     charge(conn, ROOT_SUMMARIES, [], &mut remaining)?;
-    charge(
-        conn,
-        AGENT_PROFILE,
-        [DEFAULT_AGENT_PROFILE_ID],
-        &mut remaining,
-    )?;
+    charge(conn, AGENT_PROFILE, [profile_id], &mut remaining)?;
     charge(conn, SCOPED_MEMORY, [thread_id], &mut remaining)?;
     charge(conn, SKILLS, [], &mut remaining)?;
     charge(conn, ACTIVATIONS, [thread_id], &mut remaining)?;
@@ -307,8 +305,9 @@ const ROOT_SUMMARIES: &str = "
 
 // The profile lookup reports a missing row after preflight.
 const AGENT_PROFILE: &str = "
-    SELECT coalesce(sum(512 + length(CAST(system_prompt AS BLOB)) +
-        length(CAST(worker_preamble AS BLOB)) + length(CAST(name AS BLOB))), 0)
+    SELECT coalesce(sum(512 + length(CAST(profile_id AS BLOB)) +
+        length(CAST(system_prompt AS BLOB)) + length(CAST(worker_preamble AS BLOB)) +
+        length(CAST(name AS BLOB))), 0)
     FROM agent_profiles WHERE profile_id=?1";
 
 const SCOPED_MEMORY: &str = "
@@ -343,6 +342,7 @@ const USAGE_MODELS: &str = "
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::DEFAULT_AGENT_PROFILE_ID;
 
     #[test]
     fn snapshot_source_preflight_rejects_large_persisted_memory() {
@@ -352,7 +352,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            db.session_snapshot_sources("root", 1024),
+            db.session_snapshot_sources("root", DEFAULT_AGENT_PROFILE_ID, 1024),
             Err(SqliteStoreError::ResponseTooLarge)
         ));
     }
@@ -378,7 +378,9 @@ mod tests {
             )
             .unwrap();
 
-        let sources = db.session_snapshot_sources("root", 1024 * 1024).unwrap();
+        let sources = db
+            .session_snapshot_sources("root", DEFAULT_AGENT_PROFILE_ID, 1024 * 1024)
+            .unwrap();
 
         assert_eq!(sources.agent_profile.system_prompt, "database root");
         assert_eq!(sources.agent_profile.worker_preamble, "database worker");
@@ -402,7 +404,7 @@ mod tests {
         drop(conn);
 
         assert!(matches!(
-            db.session_snapshot_sources("root", 8 * 1024),
+            db.session_snapshot_sources("root", DEFAULT_AGENT_PROFILE_ID, 8 * 1024),
             Err(SqliteStoreError::AgentProfileUnavailable)
         ));
     }
@@ -425,7 +427,7 @@ mod tests {
         drop(conn);
 
         assert!(matches!(
-            db.session_snapshot_sources("root", 8 * 1024),
+            db.session_snapshot_sources("root", DEFAULT_AGENT_PROFILE_ID, 8 * 1024),
             Err(SqliteStoreError::ResponseTooLarge)
         ));
     }
@@ -446,7 +448,7 @@ mod tests {
         drop(conn);
 
         assert!(matches!(
-            db.session_snapshot_sources("r0", 8 * 1024),
+            db.session_snapshot_sources("r0", DEFAULT_AGENT_PROFILE_ID, 8 * 1024),
             Err(SqliteStoreError::ResponseTooLarge)
         ));
     }
@@ -469,7 +471,7 @@ mod tests {
         conn.pragma_update(None, "busy_timeout", 5000).unwrap();
         let mut db_conn = db.lock().unwrap();
         let tx = db_conn.transaction().unwrap();
-        let sources = collect_snapshot_sources(&tx, "root", 1024 * 1024, || {
+        let sources = collect_snapshot_sources(&tx, "root", DEFAULT_AGENT_PROFILE_ID, 1024 * 1024, || {
             conn.execute(
                 "INSERT INTO memory (root_thread_id, scope_thread_id, key, value, created_at, deleted_at) VALUES ('root','root','during',?1,0,NULL)",
                 [&"x".repeat(200 * 1024)],

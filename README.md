@@ -96,6 +96,25 @@ A completed chat turn can still exit successfully after a tool fails.
 The offline scripted provider preserves filename case and limits tool-result
 continuations to the triggering turn.
 
+### Agent prompt profiles
+
+Run `ember profile list` to see prompt profile IDs. The asterisk marks the
+profile selected for the next agent session. Run `ember profile use <id>` to
+select an existing profile in the same database Ember uses for conversations
+(`EMBER_DB` or the database in `EMBER_DATA_DIR`). Use `ember profile use default`
+to restore the shipped profile.
+
+The new selection applies when you next start Ember in-process or restart
+its daemon. An already running agent keeps its loaded profile across thread
+switches and uses it for new workers in that session. Profile selection
+changes the root prompt and worker preamble. Tool permissions and
+workflow role definitions follow their existing rules.
+
+Custom profiles are existing rows in the `agent_profiles` SQLite table.
+To provision one with SQLite tooling, insert a new row with a unique
+`profile_id`, a `name`, a `system_prompt`, and a `worker_preamble` before
+selecting it. The CLI exposes listing and selection.
+
 ## How it works
 
 <p align="center">

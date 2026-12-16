@@ -14,6 +14,45 @@ pub struct AgentProfile {
 }
 
 impl Db {
+    /// The persisted selection for the next agent session.
+    pub fn selected_agent_profile_id(&self) -> Result<String, SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT p.profile_id FROM agent_profile_selection s
+             JOIN agent_profiles p ON p.profile_id=s.profile_id WHERE s.singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(SqliteStoreError::AgentProfileUnavailable)
+    }
+
+    /// List profile IDs and mark the one selected for the next session.
+    pub fn list_agent_profiles(&self) -> Result<Vec<(String, bool)>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT p.profile_id, s.profile_id IS NOT NULL FROM agent_profiles p
+             LEFT JOIN agent_profile_selection s ON s.singleton=1 AND s.profile_id=p.profile_id
+             ORDER BY p.profile_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Validate and save the new selection in one SQLite statement.
+    pub fn select_agent_profile(&self, profile_id: &str) -> Result<(), SqliteStoreError> {
+        let changed = self.lock()?.execute(
+            "INSERT INTO agent_profile_selection (singleton, profile_id)
+             SELECT 1, profile_id FROM agent_profiles WHERE profile_id=?1
+             ON CONFLICT(singleton) DO UPDATE SET profile_id=excluded.profile_id",
+            [profile_id],
+        )?;
+        if changed == 0 {
+            return Err(SqliteStoreError::AgentProfileUnavailable);
+        }
+        Ok(())
+    }
+
     /// Load prompt text for one profile. Startup resolution fails closed if
     /// the profile is absent instead of silently restoring compiled defaults.
     pub fn agent_profile(&self, profile_id: &str) -> Result<AgentProfile, SqliteStoreError> {

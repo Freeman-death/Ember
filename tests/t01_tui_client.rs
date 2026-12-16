@@ -1359,6 +1359,52 @@ fn attach_reports_the_database_prompt_byte_count() {
 }
 
 #[test]
+fn daemon_snapshots_keep_the_loaded_profile_until_restart() {
+    let dir = short_data_dir("profile-switch");
+    let db = ember::store::Db::open(&dir.path().join("ember.db")).expect("initialize schema");
+    let default_id = ember::store::DEFAULT_AGENT_PROFILE_ID;
+    let old_bytes = db
+        .agent_profile(default_id)
+        .expect("default profile")
+        .system_prompt
+        .len();
+    let prompt = "Profil concentré";
+    rusqlite::Connection::open(dir.path().join("ember.db"))
+        .expect("open fixture database")
+        .execute(
+            "INSERT INTO agent_profiles (profile_id, name, system_prompt, worker_preamble)
+             VALUES ('focused', 'Focused', ?1, 'Focused worker')",
+            [prompt],
+        )
+        .expect("add alternate profile");
+
+    let current_bytes = || {
+        let path = wait_for_socket(dir.path());
+        let (_, snapshot) = rt()
+            .block_on(SessionClient::connect_attach(&path, "profile-switch"))
+            .expect("attach and read snapshot");
+        snapshot
+            .context_segments
+            .into_iter()
+            .find_map(|(label, bytes)| (label == "System prompt").then_some(bytes))
+    };
+
+    let daemon = spawn_daemon(dir.path(), &[]);
+    wait_for_socket(dir.path());
+    db.select_agent_profile("focused")
+        .expect("persist new selection");
+    let before_restart = current_bytes();
+    stop_daemon(daemon);
+
+    let daemon = spawn_daemon(dir.path(), &[]);
+    let after_restart = current_bytes();
+    stop_daemon(daemon);
+
+    assert_eq!(before_restart, Some(old_bytes));
+    assert_eq!(after_restart, Some(prompt.len()));
+}
+
+#[test]
 fn oversized_persisted_memory_fails_attach_before_snapshot_materialization() {
     let dir = short_data_dir("oversized-snapshot");
     let daemon = spawn_daemon(dir.path(), &[]);

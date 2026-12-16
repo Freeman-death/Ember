@@ -188,6 +188,7 @@ fn catalogue_without_body_until_activation() {
 
         // A fresh resolve for this thread now carries alpha's body only.
         let src = ember::agent::EmberThreadConfigSource {
+            profile_id: ember::store::DEFAULT_AGENT_PROFILE_ID.to_owned(),
             db: h.session.db.clone(),
             workspace: Arc::new(ember::tools::local::Workspace::new(
                 h.session.config.workspace.clone(),
@@ -269,6 +270,7 @@ fn sibling_worker_stays_unactivated() {
 /// the T9-B resolve path).
 async fn resolved_root_prompt(h: &Harness) -> String {
     let src = ember::agent::EmberThreadConfigSource {
+        profile_id: ember::store::DEFAULT_AGENT_PROFILE_ID.to_owned(),
         db: h.session.db.clone(),
         workspace: Arc::new(ember::tools::local::Workspace::new(
             h.session.config.workspace.clone(),

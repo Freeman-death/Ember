@@ -80,6 +80,7 @@ pub struct Session {
     pub stop_sender: tools::subagent::StopChildSender,
     pub handle: ThreadHandle,
     pub db: Db,
+    pub(crate) profile_id: String,
     pub selection: Arc<Mutex<ModelSelection>>,
     pub registry: Arc<ProviderRegistry>,
     /// Concrete scripted provider when `--fake` registered one (tests read
@@ -273,6 +274,12 @@ fn handle_turn_event(
     Ok(false)
 }
 
+fn refresh_startup_skills(db: &Db, config: &AppConfig) {
+    // Refresh the frontmatter-only registry before the first thread resolves.
+    let roots = crate::skills::skill_roots(&config.workspace, &config.user_skills_dir);
+    let _ = db.refresh_skill_registry(&crate::skills::discover_skills(&roots));
+}
+
 impl Session {
     pub async fn start(
         config: AppConfig,
@@ -303,12 +310,8 @@ impl Session {
         interactive_startup: bool,
     ) -> Result<Session, SessionError> {
         let db = Db::open(&config.db_path)?;
-        // Slice-6 discovery: refresh the frontmatter-only registry
-        // before the first resolve (bodies are never stored).
-        {
-            let roots = crate::skills::skill_roots(&config.workspace, &config.user_skills_dir);
-            let _ = db.refresh_skill_registry(&crate::skills::discover_skills(&roots));
-        }
+        let profile_id = db.selected_agent_profile_id()?;
+        refresh_startup_skills(&db, &config);
         let (registry, scripted) = build_registry(&config);
         let selection = Arc::new(Mutex::new(
             select_model(
@@ -341,6 +344,7 @@ impl Session {
             tokio::sync::mpsc::unbounded_channel::<tools::subagent::StopChildRequest>();
         let thread_config_source = EmberThreadConfigSource {
             db: db.clone(),
+            profile_id: profile_id.clone(),
             workspace,
             approver,
             child_max_tool_calls: config.budget.child_max_tool_calls,
@@ -377,6 +381,7 @@ impl Session {
             stop_sender: stop_tx,
             handle,
             db,
+            profile_id,
             selection,
             registry,
             scripted,
