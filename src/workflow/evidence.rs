@@ -1,5 +1,7 @@
 //! Revision-bound snapshots, evidence, approvals and their use-time checks.
 
+pub mod graph;
+
 use super::manifest::copy_tree;
 use super::{
     compute_manifest, get_run, io_with, revision_hash, stage_template, test_log, WorkflowError,
@@ -162,6 +164,7 @@ pub fn run_test_evidence(
     log_root: &Path,
     cfg: &WorkflowConfig,
 ) -> Result<WorkflowEvidenceRecord, WorkflowError> {
+    let generation = db.workflow_generation(run_id)?;
     let run = get_run(db, run_id)?;
     ensure_not_escalated(&run)?;
     ensure_not_terminal(&run)?;
@@ -201,7 +204,7 @@ pub fn run_test_evidence(
         summary: format!("exit {exit_code}"),
         created_at: now_unix(),
     };
-    let id = match db.insert_workflow_evidence(&ev) {
+    let id = match db.insert_current_evidence(&ev, generation) {
         Ok(id) => id,
         Err(error) => {
             let _ = std::fs::remove_file(&log_path);
@@ -238,6 +241,7 @@ pub fn record_review_evidence(
     summary: &str,
     cfg: &WorkflowConfig,
 ) -> Result<WorkflowEvidenceRecord, WorkflowError> {
+    let generation = db.workflow_generation(run_id)?;
     let run = get_run(db, run_id)?;
     ensure_not_escalated(&run)?;
     ensure_not_terminal(&run)?;
@@ -259,7 +263,7 @@ pub fn record_review_evidence(
     // is always recordable on a non-terminal run (it only ever makes
     // the gates stricter, and supersedes an earlier pass after approval).
     if verdict == "pass" {
-        let evidence = db.list_workflow_evidence(run_id)?;
+        let evidence = db.workflow_evidence(run_id, true)?;
         match latest_evidence(&evidence, "test", &revision) {
             Some(ev) if ev.status == "pass" => {}
             Some(ev) => {
@@ -289,7 +293,7 @@ pub fn record_review_evidence(
         summary: summary.to_string(),
         created_at: now_unix(),
     };
-    let id = db.insert_workflow_evidence(&ev)?;
+    let id = db.insert_current_evidence(&ev, generation)?;
     if verdict == "pass" {
         db.set_workflow_stage_status(run_id, "review", "done")?;
         db.set_workflow_stage_status(run_id, "approve", "running")?;
@@ -324,7 +328,7 @@ fn latest_evidence<'a>(
 /// Latest test and latest review evidence for `revision` must both pass.
 pub fn gates_pass(db: &Db, run: &WorkflowRunRecord) -> Result<(), WorkflowError> {
     let revision = current_revision(run)?;
-    let evidence = db.list_workflow_evidence(&run.run_id)?;
+    let evidence = db.workflow_evidence(&run.run_id, true)?;
     for kind in ["test", "review"] {
         match latest_evidence(&evidence, kind, &revision) {
             Some(ev) if ev.status == "pass" => {}
@@ -373,6 +377,7 @@ pub fn approve(
     if approver.trim().is_empty() {
         return Err(WorkflowError::ApproverRequired);
     }
+    let generation = db.workflow_generation(run_id)?;
     let run = get_run(db, run_id)?;
     ensure_not_escalated(&run)?;
     let revision = current_revision(&run)?;
@@ -383,7 +388,7 @@ pub fn approve(
         });
     }
     gates_pass(db, &run)?;
-    let id = db.insert_workflow_approval(run_id, action, &revision, approver)?;
+    let id = db.insert_current_approval(run_id, action, &revision, approver, generation)?;
     if action == "staging_deploy" || action == "private_preview" {
         db.set_workflow_stage_status(run_id, "approve", "done")?;
         db.set_workflow_stage_status(run_id, action, "running")?;
@@ -392,13 +397,33 @@ pub fn approve(
     Ok(id)
 }
 
+/// Historical lookup for inspection, including superseded snapshots.
 pub fn approval_for(
     db: &Db,
     run_id: &str,
     action: &str,
     revision: &str,
 ) -> Result<Option<WorkflowApprovalRecord>, WorkflowError> {
-    let approvals = db.list_workflow_approvals(run_id)?;
+    find_approval(db, run_id, action, revision, false)
+}
+
+pub(crate) fn current_approval_for(
+    db: &Db,
+    run_id: &str,
+    action: &str,
+    revision: &str,
+) -> Result<Option<WorkflowApprovalRecord>, WorkflowError> {
+    find_approval(db, run_id, action, revision, true)
+}
+
+fn find_approval(
+    db: &Db,
+    run_id: &str,
+    action: &str,
+    revision: &str,
+    current_only: bool,
+) -> Result<Option<WorkflowApprovalRecord>, WorkflowError> {
+    let approvals = db.workflow_approvals(run_id, current_only)?;
     Ok(approvals
         .into_iter()
         .filter(|a| a.action == action && a.revision_hash == revision)
@@ -439,7 +464,7 @@ pub fn promote_to_staging(
     ensure_not_escalated(&run)?;
     let revision = current_revision(&run)?;
     gates_pass(db, &run)?;
-    if approval_for(db, run_id, "staging_deploy", &revision)?.is_none() {
+    if current_approval_for(db, run_id, "staging_deploy", &revision)?.is_none() {
         return Err(WorkflowError::MissingApproval {
             action: "staging_deploy".to_string(),
             revision,
@@ -517,7 +542,7 @@ pub fn create_private_preview(
     }
     let revision = current_revision(&run)?;
     gates_pass(db, &run)?;
-    if approval_for(db, run_id, "private_preview", &revision)?.is_none() {
+    if current_approval_for(db, run_id, "private_preview", &revision)?.is_none() {
         return Err(WorkflowError::MissingApproval {
             action: "private_preview".to_string(),
             revision,
@@ -571,7 +596,7 @@ pub fn authorize_external_action(
     // granted when the gates passed, but a later failing review (same
     // revision) must block the external action until gates pass again.
     gates_pass(db, &run)?;
-    let approval = approval_for(db, run_id, action, &revision)?.ok_or_else(|| {
+    let approval = current_approval_for(db, run_id, action, &revision)?.ok_or_else(|| {
         WorkflowError::MissingExternalApproval {
             action: action.to_string(),
             revision: revision.clone(),

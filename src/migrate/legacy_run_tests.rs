@@ -267,3 +267,39 @@ fn unstamped_database_preserves_graph_foreign_keys_during_legacy_repair() {
         1
     );
 }
+
+#[test]
+fn snapshot_epochs_preserve_existing_history_and_advance_on_replay_of_content() {
+    let mut conn = fixture();
+    run(&mut conn).unwrap();
+    let epoch = |db: &Connection| {
+        rows(db,
+        "SELECT generation,evidence_floor,approval_floor FROM run_artifact_epochs WHERE run_id='a'")
+    };
+    assert_eq!(count(&conn, "SELECT count(*) FROM run_artifact_epochs WHERE generation=1 AND evidence_floor=0 AND approval_floor=0"), 2);
+    conn.execute_batch(
+        "UPDATE workflow_runs SET artifact_revision=artifact_revision WHERE run_id='a'",
+    )
+    .unwrap();
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM run_artifact_epochs WHERE run_id='a' AND generation=2
+        AND evidence_floor >= (SELECT max(id) FROM workflow_evidence)
+        AND approval_floor >= (SELECT max(id) FROM workflow_approvals)"
+        ),
+        1
+    );
+    let expected = epoch(&conn);
+    conn.execute_batch(MIGRATIONS[17].sql).unwrap();
+    assert_eq!(epoch(&conn), expected);
+    conn.execute_batch("UPDATE run_artifacts SET artifact_revision='new' WHERE run_id='a'")
+        .unwrap();
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT generation FROM run_artifact_epochs WHERE run_id='a'"
+        ),
+        3
+    );
+}

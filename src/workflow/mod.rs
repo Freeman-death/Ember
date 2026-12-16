@@ -28,6 +28,8 @@ pub mod canonical;
 pub mod def;
 pub mod errors;
 mod evidence;
+pub(crate) use evidence::current_approval_for;
+pub use evidence::graph;
 pub mod executors;
 pub mod interchange;
 pub mod manifest;
