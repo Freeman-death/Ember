@@ -18,6 +18,42 @@
 # exits 0. Commit its output to docs/QUALITY.md (before/after columns).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+echo "## Production counters (lexical estimates)"
+python3 - <<'PY'
+import re
+from pathlib import Path
+
+patterns = {
+    'let_underscore_results': r'\blet\s+_\s*=',
+    'unwrap_or_default': r'\bunwrap_or_default\s*\(',
+    'as_casts': r'\bas\s+(?:[iu](?:8|16|32|64|128|size)|f32|char|_)' + r'\b',
+    'sleep_poll_prod': r'\bsleep\s*\(',
+    'prepare_uncached': r'\.prepare\s*\(',
+    'prepare_cached': r'\.prepare_cached\s*\(',
+}
+counts = dict.fromkeys(patterns, 0)
+for path in sorted(Path('src').rglob('*.rs')):
+    if any(s.startswith('security') or s in ('tests', 'tests.rs') or '_tests' in s
+           for s in path.parts):
+        continue
+    # Skip inline test items, including those followed by production code.
+    source = path.read_text()
+    source = re.sub(r'(?ms)^([ \t]*)#\[cfg\(test\)\]\s*'
+                    r'(?:mod \w+;|[^{;]*?\{.*?^\1\})', '', source)
+    source = re.sub(r'//.*', '', source)
+    for name, pattern in patterns.items():
+        if name == 'sleep_poll_prod' and path.as_posix() == 'src/provider/scripted_stream.rs':
+            continue
+        counts[name] += len(re.findall(pattern, source))
+    blocks = re.findall(r'(?ms)^impl Db\s*\{(.*?)^}', source)
+    if blocks:
+        methods = re.findall(r'(?m)^\s*pub\s+(?:async\s+)?fn\b', '\n'.join(blocks))
+        print('db_public_methods', path, len(methods))
+for name, count in counts.items():
+    print(name, count)
+PY
+if [[ ${1:-} == --counters ]]; then exit 0; fi
+
 
 echo "# Ember quality scorecard"
 echo

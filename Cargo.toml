@@ -72,6 +72,16 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 tempfile = "3"
 # T00 Q10 property tests.
 proptest = "1"
+divan = "0.1.21"
 
 [profile.release]
 lto = "thin"
+
+[[bench]]
+name = "baseline"
+harness = false
+
+[profile.measure]
+inherits = "dev"
+debug = 0
+incremental = false
