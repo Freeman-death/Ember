@@ -400,6 +400,7 @@ impl Control<'_> {
                 previous.attempt
             ],
         )?)?;
+        self.notify(NODE_READY, &next)?;
         touch_run(self.conn, &self.run.run_id, self.now)
     }
 }

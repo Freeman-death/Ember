@@ -55,6 +55,14 @@ impl RequestEnvelope {
     }
 }
 
+fn empty_input() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+fn auto_mode() -> String {
+    "auto".into()
+}
+
 /// Stable dotted command vocabulary (T01 slice 5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd")]
@@ -66,7 +74,50 @@ pub enum Request {
     /// Daemon health and pause state.
     #[serde(rename = "status")]
     Status,
-    /// Known runs. Stable empty result until T03 adds run storage.
+    #[serde(rename = "run.start")]
+    RunStart {
+        def_id: String,
+        #[serde(default = "empty_input")]
+        input: serde_json::Value,
+        #[serde(default = "auto_mode")]
+        mode: String,
+    },
+    #[serde(rename = "run.status")]
+    RunStatus { run_id: String },
+    #[serde(rename = "run.continue")]
+    RunContinue {
+        run_id: String,
+        node_key: Option<String>,
+        branch_id: Option<String>,
+    },
+    #[serde(rename = "run.rerun")]
+    RunRerun {
+        run_id: String,
+        node_key: String,
+        branch_id: Option<String>,
+        prompt_override: Option<String>,
+        role_version: Option<i64>,
+    },
+    #[serde(rename = "run.skip")]
+    RunSkip {
+        run_id: String,
+        node_key: String,
+        branch_id: Option<String>,
+        port: String,
+    },
+    #[serde(rename = "run.mode")]
+    RunMode { run_id: String, mode: String },
+    #[serde(rename = "run.cancel")]
+    RunCancel { run_id: String },
+    #[serde(rename = "run.graph")]
+    RunGraph { run_id: String },
+    #[serde(rename = "run.logs")]
+    RunLogs { run_id: String, node_key: String },
+    #[serde(rename = "workflow.pause")]
+    WorkflowPause { run_id: String },
+    #[serde(rename = "workflow.resume")]
+    WorkflowResume { run_id: String },
+    /// Most recent workflow runs.
     #[serde(rename = "runs.list")]
     RunsList,
     /// Pause one run's queue (D5 filter, not a kill). `now = true` is
@@ -326,7 +377,7 @@ pub struct EventCounts {
     pub dead: i64,
 }
 
-/// `runs.list` reply body. Empty until T03/#28.
+/// `runs.list` reply body. An empty store returns an empty array.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunsListResult {
     pub runs: Vec<serde_json::Value>,
@@ -559,6 +610,29 @@ pub fn parse_request(line: &str) -> Result<RequestEnvelope, IncomingError> {
     let env: RequestEnvelope = serde_json::from_str(line).map_err(|_| IncomingError::Malformed)?;
     if env.v != PROTOCOL_VERSION {
         return Err(IncomingError::VersionMismatch(env.v));
+    }
+    // Flattened envelopes cannot use serde deny_unknown_fields. For new
+    // workflow operations, never discard a typo in an optional selector.
+    if matches!(
+        env.cmd,
+        Request::RunStart { .. }
+            | Request::RunStatus { .. }
+            | Request::RunContinue { .. }
+            | Request::RunSkip { .. }
+            | Request::RunRerun { .. }
+            | Request::RunMode { .. }
+            | Request::RunCancel { .. }
+            | Request::RunGraph { .. }
+            | Request::RunLogs { .. }
+            | Request::WorkflowPause { .. }
+            | Request::WorkflowResume { .. }
+    ) {
+        let fields: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(line).map_err(|_| IncomingError::Malformed)?;
+        let known = serde_json::to_value(&env).map_err(|_| IncomingError::Malformed)?;
+        if fields.keys().any(|key| known.get(key).is_none()) {
+            return Err(IncomingError::Malformed);
+        }
     }
     Ok(env)
 }

@@ -364,7 +364,7 @@ fn help_or_bad_args(verb: &str, args: &[String], usage: fn()) -> Option<i32> {
     None
 }
 
-fn cli_runtime() -> Result<tokio::runtime::Runtime, i32> {
+pub(super) fn cli_runtime() -> Result<tokio::runtime::Runtime, i32> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -374,7 +374,7 @@ fn cli_runtime() -> Result<tokio::runtime::Runtime, i32> {
         })
 }
 
-fn socket_path() -> PathBuf {
+pub(super) fn socket_path() -> PathBuf {
     ControlConfig::resolve(&resolve_data_dir()).socket_path
 }
 

@@ -44,6 +44,7 @@ pub mod snapshot;
 mod transport;
 mod workflow;
 pub mod workflow_defs;
+mod workflow_runs;
 
 use crate::approver::Approver;
 use crate::config::AppConfig;

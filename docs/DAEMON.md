@@ -130,17 +130,17 @@ not open the database: they talk to the daemon over a Unix domain socket.
   and persisted session snapshot sources are budgeted in SQLite before their
   rows are copied into response objects, including worst-case JSON escaping.
   An oversized event or attach snapshot receives the same typed error.
-* Commands: `status`, `runs.list` (stable `{"runs": []}` until the `runs`
-  table lands in #28), `run.pause {run_id, now}`, `run.resume {run_id}`,
+* Commands: `status`, `runs.list` (up to 100 recent workflows), `run.pause {run_id, now}`, `run.resume {run_id}`,
   `global.pause`, `global.resume`, `events.tail {run_id?, follow}`,
   `shutdown`.
 * CLI: `ember status`, `ember pause [<run>|--all] [--now]`,
   `ember resume [<run>|--all]`, `ember events [--run <id>] [--follow]`.
   First-token dispatch means
   `ember --once "status of this repo"` still treats the text as a prompt.
-* Pause semantics (D5): pause is queue filtering (`run_paused:<run_id>` /
-  `global_paused`), never an event status `paused` — paused events stay
-  `pending` without consuming batch slots. Resume keeps `(available_at, id)` ordering. A soft pause
+* Pause semantics (D5): workflow pause uses `runs.status`. New starts stay
+  pending while settlements and control events can proceed. Global pause
+  blocks claims. Legacy IDs retain `run_paused:<run_id>` and resume keeps
+  `(available_at, id)` ordering. For legacy turns a soft pause
   lets the in-flight tool call finish, then interrupts; `pause --now`
   interrupts immediately and persists the interruption.
 * `events --follow`: streams `stream` frames under one request `id` as new
@@ -151,6 +151,44 @@ not open the database: they talk to the daemon over a Unix domain socket.
   `no daemon is running (start one with 'ember daemon')`; a daemon speaking
   an unsupported protocol version reports the mismatch and asks for an
   upgrade of one side — the two are never conflated.
+
+## Workflow runs
+
+Start the daemon and publish a definition first. Each `ember run` command
+makes one request to the owner socket. A successful start returns a
+pending run pinned to the highest published version. Copy its `run_id`
+into the following commands in place of `ID`.
+
+```sh
+ember run start example --mode step --input '{"tasks":["review"]}'
+ember run status ID
+ember run graph ID
+ember run continue ID
+ember run logs ID NODE
+```
+
+Use `ember run --help` for the full syntax. Input accepts inline JSON or
+a UTF-8 JSON file. Rerun accepts a UTF-8 prompt file. The encoded request
+must fit the 64 KiB socket limit. The graph uses ASCII. All other run
+commands return JSON. Logs show attempt history, status, ports and timing.
+They omit raw inputs, outputs, prompts and worker errors.
+
+| CLI after `ember run` | Socket command | Fields |
+|---|---|---|
+| `start` | `run.start` | `def_id`, optional `input` (default `{}`) and `mode` (default `auto`) |
+| `list` | `runs.list` | none |
+| `status`, `graph`, `cancel` | `run.status`, `run.graph`, `run.cancel` | `run_id` |
+| `logs` | `run.logs` | `run_id`, `node_key` |
+| `continue` | `run.continue` | `run_id`, optional `node_key` and `branch_id` |
+| `skip` | `run.skip` | `run_id`, `node_key`, `port`, optional `branch_id` |
+| `rerun` | `run.rerun` | `run_id`, `node_key`, optional `branch_id`, `prompt_override` and positive `role_version` |
+| `mode` | `run.mode` | `run_id`, `mode` (`auto` or `step`) |
+| `pause`, `resume` | `workflow.pause`, `workflow.resume` | `run_id` of an existing workflow |
+
+A successful control reply confirms the transaction. Node execution
+continues asynchronously. Use `--branch-id` when a named node is held on
+several branches. The workflow-only pause methods reject unknown IDs so
+a mistyped ID cannot interrupt an unrelated legacy turn.
 
 ## TUI client mode (T01 slice 6)
 
@@ -203,9 +241,9 @@ itself.
 
 ## Boundaries
 
-The `runs` table is T03 work (#28), not T01. Slice 7 registers only the
-acknowledge-only `webhook.*` handler (channel consumption is T12);
-events of other unregistered kinds follow the dispatcher's existing
+The daemon registers workflow handlers alongside the acknowledge-only
+`webhook.*` handler. Channel delivery belongs to T12.
+Events of unregistered kinds follow the dispatcher's existing
 contract (`failed` with `last_error = "no handler registered for kind …"`).
 
 ## Verification

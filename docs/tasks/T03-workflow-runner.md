@@ -147,8 +147,7 @@ ambiguous joins are rejected.
 command receipts, rerun lineage and the reason each attempt is held.
 The reducer accepts trusted `user.command` queue rows scoped by the row's
 run ID. State, receipt and follow-up events commit together. A replay of
-the same row cannot release a second token. Socket and CLI commands are
-planned for step 8.
+the same row cannot release a second token. The [socket and CLI](../DAEMON.md#workflow-runs) use this same reducer.
 
 - In step mode every attempt waits before starting. In auto mode a
   `break_before` node still waits. A held attempt has status
@@ -239,7 +238,19 @@ once per clock second when polling, and admission and resume recheck
 limits transactionally. Resuming under an exhausted limit pauses again.
 Notifications remain durable queue records until T12.
 
-### Commands (control socket, CLI, channels)
+### Commands (issue #28, step 8)
+
+The CLI sends one owner-socket request. The daemon pins the highest
+published version and commits the new run and start event together.
+For controls it records a completed `user.command` event, applies the
+command and persists its receipt and follow-ups in one transaction.
+A rerun commits a readiness event for its new attempt so a daemon restart
+can finish execution. Prompt overrides stay on the attempt and are omitted
+from the event tail. The request ID correlates replies. A new submission
+is a new command.
+
+`run list`, `run pause <id>`, `run resume <id>`,
+
 
 `run start <def> [--input file|json] [--mode step|auto]`, `run status <id>`,
 `run continue <id> [node]`, `run rerun <id> <node> [--prompt-file f]

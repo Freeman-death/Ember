@@ -11,9 +11,16 @@ use rusqlite::{types::FromSqlError, Connection, OptionalExtension, Row};
 
 macro_rules! sqlite_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+        #[serde(rename_all = "snake_case")]
         pub enum $name {
             $($variant),+
+        }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $value,)+ }
+            }
         }
 
         impl rusqlite::types::FromSql for $name {
@@ -105,6 +112,19 @@ pub struct EdgeTraversalRecord {
     pub count: i64,
 }
 
+/// The inspection path never materializes private attempt payloads.
+#[derive(serde::Serialize)]
+pub(crate) struct AttemptSummary {
+    pub node_key: String,
+    pub branch_id: String,
+    pub attempt: i64,
+    pub status: NodeRunStatus,
+    port: Option<String>,
+    role_version: Option<i64>,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+}
+
 impl Db {
     pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, SqliteStoreError> {
         let conn = self.lock()?;
@@ -120,6 +140,49 @@ impl Db {
              FROM node_runs WHERE run_id = ?1 ORDER BY node_key, branch_id, attempt",
         )?;
         let rows = stmt.query_map([run_id], node_run_record)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn workflow_run_snapshot(
+        &self,
+        id: &str,
+        node: Option<&str>,
+    ) -> Result<(RunRecord, Vec<AttemptSummary>), WorkflowRunError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let run = get_run_on(&tx, id)?.ok_or(WorkflowRunError::RunMissing)?;
+        let mut stmt = tx.prepare(
+            "SELECT node_key,branch_id,attempt,status,port,role_version,started_at,finished_at
+             FROM node_runs WHERE run_id=?1 AND (?2 IS NULL OR node_key=?2)
+             ORDER BY node_key,branch_id,attempt",
+        )?;
+        let attempts = stmt
+            .query_map(rusqlite::params![id, node], |r| {
+                Ok(AttemptSummary {
+                    node_key: r.get(0)?,
+                    branch_id: r.get(1)?,
+                    attempt: r.get(2)?,
+                    status: r.get(3)?,
+                    port: r.get(4)?,
+                    role_version: r.get(5)?,
+                    started_at: r.get(6)?,
+                    finished_at: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        tx.commit()?;
+        Ok((run, attempts))
+    }
+
+    pub(crate) fn recent_workflow_runs(&self) -> Result<Vec<RunRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, def_id, def_version, title, mode, status, input_json,
+                    settings_json, created_by, cost_usd, tokens, created_at, updated_at, finished_at
+             FROM runs ORDER BY created_at DESC, run_id LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], run_record)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

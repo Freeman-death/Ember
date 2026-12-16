@@ -5,6 +5,7 @@ pub(crate) mod import_cmd;
 pub(crate) mod models;
 pub(crate) mod once;
 pub(crate) mod repl;
+pub(crate) mod run_cmd;
 pub(crate) mod security_cmd;
 pub(crate) mod snapshots;
 pub(crate) mod tui_client;
