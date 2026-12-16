@@ -8,6 +8,7 @@ pub mod context;
 mod interactive;
 pub mod model;
 pub mod prompt;
+pub mod roles;
 pub mod session;
 pub mod supervisor;
 

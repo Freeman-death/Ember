@@ -44,8 +44,8 @@ impl AgentRoleRecord {
         if self.system_prompt.trim().is_empty() {
             return Err(invalid("empty role prompt"));
         }
-        let uses_default = self.role == "main" && self.model.is_empty();
-        if !uses_default && !valid_name(&self.model) {
+        // An unset role model inherits the global selection (T05 D4).
+        if !self.model.is_empty() && !valid_name(&self.model) {
             return Err(invalid("invalid role model"));
         }
         for model in [&self.fallback_model, &self.subagent_model] {
@@ -176,7 +176,7 @@ impl Db {
     }
 }
 
-fn insert_role(
+pub(crate) fn insert_role(
     conn: &Connection,
     role: &AgentRoleRecord,
     version: i64,
