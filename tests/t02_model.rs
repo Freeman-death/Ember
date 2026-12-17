@@ -198,6 +198,12 @@ fn join_all_and_any_accept_only_the_mode() {
         (r#"{"wait_for":{"mode":"any"}}"#, JoinPolicy::Any {}),
     ] {
         let config = NodeConfig::parse("join", "join", json).unwrap();
-        assert_eq!(config, NodeConfig::Join(JoinConfig { wait_for: policy }));
+        assert_eq!(
+            config,
+            NodeConfig::Join(JoinConfig {
+                snapshot: None,
+                wait_for: policy
+            })
+        );
     }
 }

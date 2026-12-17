@@ -2,7 +2,58 @@
 
 - **Milestone:** M1 Core · **Depends on:** T02, T03 · **Blocks:** —
 - **Size:** M
-- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 is in progress.
+- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 merged in #121. Step 5 is in progress.
+
+## Step 5 snapshots and gates
+
+Use the same trusted workspace opt-in as step 4. Put a snapshot declaration
+inside a node's configuration. For example, a producer can return the
+workspace-relative directory of its output.
+
+```json
+{"snapshot":{"source":"{{nodes.engineer.output.worktree}}","kind":"git"}}
+```
+
+A literal path such as `project` or a single reference to run input or a
+visible node output selects the source. The producer can reference its own
+output at settlement. Gates use input or upstream values because they
+capture before the decision. Set `kind` to `dir` or `git`. When omitted,
+Ember selects Git if the selected directory contains a root `.git` entry,
+otherwise directory mode. Explicit `dir` copies all files, including any
+Git metadata in the selected tree. Invalid Git metadata in Git mode fails closed. Git mode records
+`git:<commit>:<SHA-256 manifest>` and copies the working files, including
+dirty and untracked content, excluding the repository's root `.git`.
+Ember reads the declared HEAD object ID from pinned files, including loose
+or packed branch refs. It does not authenticate Git objects. The manifest
+binds the actual copied bytes. Keep secrets outside the selected tree.
+Linked worktrees with external
+Git metadata remain out of scope until T07.
+
+Snapshot publication and routing share a transaction. Each publication
+advances the generation, even when the bytes are identical. A gate that
+declares a snapshot captures it before asking for approval. To use test
+evidence, declare the snapshot on an earlier producer and run the test
+before the gate.
+
+```json
+{"prompt":"Approve this build?","requires":["test_pass","review_pass"],"independent":true}
+```
+
+A gate requires a current artifact. The optional `requires` list defaults
+to empty. Missing, failed or superseded evidence routes to `rejected`
+without a prompt. Each contributing node and branch must have passing
+current evidence. A successful sibling cannot mask a failed branch.
+Independent review is on by default. Both pinned roles
+must be known and different unless the workflow sets `independent` to
+false. The review actor's display name never establishes independence.
+The trusted host can record review evidence. Automatic reviewer completion
+ingestion is step 6.
+
+Use `ember run approvals` to inspect the revision, generation, prompt and
+attempt. Use `ember run decide REQUEST_ID allow` or replace `allow` with
+`deny`. The owner socket resolves the stored request. A decision cannot
+be reused for another attempt. Ember rechecks requirements at decision
+time and again before taking the approved edge.
 
 ## Step 4 command nodes
 
@@ -23,7 +74,7 @@ current artifact. Ember verifies a disposable copy against its SHA-256
 manifest and runs the command there. Build products in the copy disappear
 afterward. Only the pinned run, node, branch and attempt can record the
 result, and a new snapshot invalidates it even with identical contents.
-Step 5 will add snapshot declarations and gate evaluation.
+See step 5 for snapshot declarations and gate evaluation.
 
 Exit zero selects `ok`. Other exits select `fail`. The next node receives
 only `exit_code`, `log_path` relative to the data directory and `tail`.
@@ -55,7 +106,7 @@ visible through the list APIs and legacy `approval_for` lookup.
 
 The graph host pins evidence to a run, node, branch and attempt. It reads
 the role from the active attempt and rejects writes after a retry or new
-snapshot. Gate policy and trusted reviewer completions follow in steps 5–6.
+snapshot. Trusted reviewer completions follow in step 6.
 
 ## Step 2 compatibility
 
@@ -154,7 +205,7 @@ All 10 P2 behaviours pass via the graph runner: stale approval after
 re-snapshot; failed test blocks gate; self-review rejected; rework cap
 escalates; promotion copies only the approved revision and verifies by hash.
 
-## Risks / open questions
+## Snapshot scope
 
-Git revision vs directory snapshot: decide per node with
-`snapshot.kind = git|dir`; default `git` when the workspace is a repo.
+Repository detection uses the selected source root. It never searches
+parent directories outside that capability.

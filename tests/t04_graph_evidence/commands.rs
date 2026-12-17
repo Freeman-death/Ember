@@ -578,3 +578,6 @@ async fn evidence_workspace_is_private_before_the_shell_starts() {
     graph::snapshot(&db, KEY, 0, &root.join("src"), &root.join("store")).unwrap();
     assert_eq!(complete(&db, "ok").await["tail"], "drwx------\n");
 }
+
+#[path = "gates.rs"]
+mod gates;

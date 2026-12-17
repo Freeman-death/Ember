@@ -99,6 +99,14 @@ command text or print them to stdout or stderr. Logs persist locally and
 the tail is visible to downstream nodes. The published workflow's
 `settings.env_allow` extends the child allowlist for its command nodes.
 
+Snapshot declarations and revision gates use the same trusted workspace
+opt-in. Snapshot sources must stay beneath the pinned workspace. Git
+snapshots include untracked and ignored files, so select the source carefully.
+The owner socket lists gate requests alongside tool approvals. Treat the
+prompt as untrusted workflow text. Check the run, branch, node, attempt,
+revision and generation before deciding. The runner rejects a stale grant
+even if the next snapshot contains identical bytes.
+
 Workflow test commands have an additional wall-clock guard
 (`EMBER_WORKFLOW_TEST_TIMEOUT_SECS`, default 1800s): on timeout the whole
 process group is terminated and failed evidence with exit code `-1` and a

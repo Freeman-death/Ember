@@ -433,3 +433,34 @@ fn command_accepts_test_evidence_only() {
 #[cfg(unix)]
 #[path = "t04_graph_evidence/commands.rs"]
 mod commands;
+
+#[test]
+fn gate_accepts_typed_requirements() {
+    use ember::workflow::def::NodeConfig;
+    let parse = |config: &str| NodeConfig::parse("verify", "gate", config);
+    assert!(parse(
+        r#"{"prompt":"Accept?","requires":["test_pass","review_pass"],"independent":true}"#
+    )
+    .is_ok());
+    assert!(parse(r#"{"prompt":"Accept?","requires":["maybe"]}"#).is_err());
+}
+
+#[test]
+fn snapshot_requires_an_object_with_a_nonblank_source() {
+    for snapshot in [
+        r#"["project","git"]"#,
+        "null",
+        r#"{"source":" "}"#,
+        r#"{"source":"x","kind":"auto"}"#,
+    ] {
+        assert!(
+            ember::workflow::def::NodeConfig::parse(
+                "snap",
+                "start",
+                &format!(r#"{{"snapshot":{snapshot}}}"#)
+            )
+            .is_err(),
+            "{snapshot}"
+        );
+    }
+}

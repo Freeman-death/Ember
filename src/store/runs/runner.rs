@@ -6,6 +6,8 @@ pub(in crate::store) use budget::refresh as refresh_run_budget;
 mod cancel;
 mod controls;
 mod execution;
+mod gates;
+mod snapshots;
 pub(crate) use execution::AgentJob;
 
 use super::{get_run_on, Db, NodeRunStatus, RunMode, RunRecord, RunStatus, SqliteStoreError};
@@ -252,6 +254,7 @@ impl Db {
         now: i64,
         dispatch_ready: bool,
     ) -> Result<WorkflowEventApplication, WorkflowRunError> {
+        let mut staged = snapshots::stage(self, event_id)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let event = read_workflow_event(&tx, event_id)?;
@@ -299,7 +302,7 @@ impl Db {
             RunnerInput::Command(command) => controls::apply(&tx, &run, event_id, &command, now)?,
             RunnerInput::RunStarted => apply_start(&tx, &run, now)?,
             RunnerInput::Attempt(attempt, input) => {
-                apply_attempt(&tx, &run, &attempt, &input, now)?
+                snapshots::apply(&tx, &run, &attempt, input, event_id, &mut staged, now)?
             }
         };
         if application == WorkflowEventApplication::Applied {
@@ -307,6 +310,8 @@ impl Db {
             budget::refresh(&tx, &run.run_id, now)?;
         }
         tx.commit()?;
+        drop(conn);
+        snapshots::retain(staged);
         Ok(application)
     }
 }

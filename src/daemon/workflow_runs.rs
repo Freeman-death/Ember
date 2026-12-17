@@ -1,5 +1,6 @@
 //! Owner-only run commands. A reply confirms a committed change. Execution
 //! and downstream routing stay in the daemon dispatcher.
+mod gates;
 mod inspect;
 
 use super::protocol::{ErrorCode, Request, ResponseEnvelope};
@@ -25,7 +26,10 @@ fn summary(run: &RunRecord) -> Value {
 fn execute(db: &Db, request: Request) -> Result<Value, WorkflowRunError> {
     use Request::*;
     match request {
-        RunApprovals => Ok(db.pending_workflow_approvals()?),
+        RunApprovals => gates::list(db),
+        RunDecide { request_id, allow } if request_id.starts_with("gate-") => {
+            gates::decide(db, &request_id, allow)
+        }
         RunDecide { request_id, allow } => {
             if !db.decide_workflow_approval(&request_id, allow)? {
                 return Err(WorkflowRunError::InvalidEvent);

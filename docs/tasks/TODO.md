@@ -26,7 +26,7 @@ a status entry.
 
 ## Current focus
 
-- [T04 step 4](T04-port-p2-gates-evidence.md) is underway on `codex/t04-command-executor`. Run commands with bounded output and revision-bound test evidence.
+- [T04 step 5](T04-port-p2-gates-evidence.md) is underway on `codex/t04-snapshots-gates`. Capture directory and Git revisions and require current evidence for owner approval.
 - T19 live evaluation and reports remain tracked by [#106](https://github.com/Freeman-death/Ember/issues/106).
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
@@ -152,7 +152,7 @@ Independent review passed. T05 now supplies the role and version for reviewer ev
 - [x] Pure extraction to `src/workflow/evidence.rs`; preserve all 20 current P2 tests
 - [x] Migration 0017 and transactional legacy workflow projection merged in [#119](https://github.com/Freeman-death/Ember/pull/119) (`1d1a2b3`).
 - [x] Revision-scoped evidence and approval invalidation merged in [#120](https://github.com/Freeman-death/Ember/pull/120) (`2f9cb2f`).
-- [ ] Confined command executor with additive `env_allow`, timeout, hashed logs/tail
+- [x] Confined command execution and revision-bound test evidence merged in [#121](https://github.com/Freeman-death/Ember/pull/121) (`3aadc19`).
 - [ ] Snapshot declarations + evidence gates and exact revision-bound approvals
 - [ ] Consume T05 reviewer evidence; guarded rework; safe promotion/external records
 - [ ] Deprecation-warning legacy CLI wrappers through `user.command` events
