@@ -89,7 +89,10 @@ fn spawn_daemon_in(dir: &Path, cwd: Option<&Path>, extra: &[(&str, &str)]) -> Ch
 
 fn wait_for_socket(dir: &Path) -> PathBuf {
     let path = socket_path(dir);
-    wait_until("control socket", Duration::from_secs(60), || path.exists());
+    // bind creates the path before listen accepts the first client.
+    wait_until("control socket", Duration::from_secs(60), || {
+        std::os::unix::net::UnixStream::connect(&path).is_ok()
+    });
     path
 }
 
