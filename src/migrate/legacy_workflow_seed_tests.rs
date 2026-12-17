@@ -2,7 +2,6 @@ use super::{run_with_migrations, MIGRATIONS};
 use crate::store::{workflow_defs::WorkflowDefinitionSnapshot, Db};
 use crate::workflow::canonical::canonical_checksum;
 use crate::workflow::def::{EndOutcome, NodeConfig, NodeKind, VersionStatus};
-use crate::workflow::stage_template;
 use crate::workflow::validate::{validate, RoleCatalog};
 use rusqlite::Connection;
 use std::path::Path;
@@ -181,7 +180,25 @@ fn assert_legacy_seed(snapshot: &WorkflowDefinitionSnapshot, kind: &str) {
     );
     validate(&snapshot.graph, &EmptyRoles).unwrap();
 
-    let stages = stage_template(kind).unwrap();
+    assert!(matches!(kind, "app" | "service"));
+    let stages = match kind {
+        "app" => [
+            "design",
+            "build",
+            "test",
+            "review",
+            "approve",
+            "staging_deploy",
+        ],
+        _ => [
+            "brief",
+            "build",
+            "test",
+            "review",
+            "approve",
+            "private_preview",
+        ],
+    };
     assert_eq!(snapshot.graph.nodes.len(), stages.len() + 3);
     assert_eq!(snapshot.graph.edges.len(), 1 + 2 * stages.len());
     assert_eq!(node_kind(snapshot, "start"), NodeKind::Start);
@@ -227,4 +244,32 @@ fn node_kind(snapshot: &WorkflowDefinitionSnapshot, key: &str) -> NodeKind {
         .unwrap()
         .config
         .kind()
+}
+
+#[test]
+fn legacy_creation_rejects_modified_seed_before_committing_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ember.db");
+    let db = Db::open(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE workflow_edges SET to_node='approve'
+         WHERE def_id='legacy-app' AND version=1 AND from_node='build' AND from_port='approved'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    let id = uuid::Uuid::new_v4();
+    assert!(crate::workflow::create_run_with_id(&db, id, "app", "tamper", "owner").is_err());
+    assert!(db.get_workflow_run(&id.to_string()).unwrap().is_none());
+    let projected: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id=?1)",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!projected);
 }

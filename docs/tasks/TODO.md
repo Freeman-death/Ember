@@ -36,11 +36,11 @@ a status entry.
   `dispatcher.claim_prewarm.skipped` and the first claim prepares as usual.
   SQLite synchronous stays FULL. WP-2 awaits review.
 
-- [T04 step 7](T04-port-p2-gates-evidence.md) is underway on `codex/legacy-command`.
+- [T04 step 8](T04-port-p2-gates-evidence.md) is underway on `codex/p2-graph-port`.
 - T19 live evaluation and reports remain tracked by [#106](https://github.com/Freeman-death/Ember/issues/106).
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the merged [ASCII brand and splash](https://github.com/Freeman-death/Ember/pull/125).
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
-- Migrations through 0018 (`artifact_epochs`) are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
+- Migrations through 0019 (`context_trust`) are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
 
 ## Phase 0 — foundations (complete)
 
@@ -146,8 +146,8 @@ and specialist roles start with no granted tools. The combined T05/T19 native ga
 Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
 - [x] Migration 0012, versioned role store and rebuilt role/run metadata tables
-- [ ] Land T20 slice 1 before v0.3.0 — classify tools and check registry coverage.
-- [ ] Land T20 slice 2 before v0.3.0 — propagate trust labels and taint through approval checks.
+- [x] T20 slice 1 merged in [#129](https://github.com/Freeman-death/Ember/pull/129) — classify tools and check registry coverage.
+- [x] T20 slice 2 merged in [#129](https://github.com/Freeman-death/Ember/pull/129) (`4cbefc1`) — propagate trust labels and taint through approval checks.
 - [x] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
 - [x] Role-aware prompt/model resolution with explicit unknown-model failure
 - [x] Advertised and runtime tool permission enforcement (built-ins included)
@@ -173,7 +173,7 @@ Independent review passed. T05 now supplies the role and version for reviewer ev
   `identical_snapshot_invalidates_pending_and_queued_gate_decisions` and
   `failed_branch_cannot_be_masked_by_another_test_pass`. All 20 P2 tests passed.
 - [x] T05 reviewer evidence, guarded rework and safe promotion merged in [#123](https://github.com/Freeman-death/Ember/pull/123) (`6b2dc6c`). [CI](https://github.com/Freeman-death/Ember/actions/runs/50066280302) passed with 66 graph tests and all 20 P2 tests.
-- [ ] Deprecation-warning legacy CLI wrappers through `user.command` events
+- [x] Legacy `user.command` wrappers and workflow environment filtering merged in [#127](https://github.com/Freeman-death/Ember/pull/127) (`0630209`).
 - [ ] Port all 20 P2 tests without weakening, then remove `stage_template()`
 
 ## Phase 2 — v0.3.0 release candidate and publication

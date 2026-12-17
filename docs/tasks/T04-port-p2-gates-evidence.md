@@ -2,7 +2,26 @@
 
 - **Milestone:** M1 Core · **Depends on:** T02, T03 · **Blocks:** —
 - **Size:** M
-- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 merged in #121. Step 5 merged in #122. Step 6 merged in #123. Step 7 is in progress.
+- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 merged in #121. Step 5 merged in #122. Step 6 merged in #123. Step 7 merged in #127. Step 8 is in progress.
+
+## Step 8 graph parity
+
+Compatibility runs follow the checked v1 definition's approved path
+inside the creation transaction. Each run keeps its persisted stage order
+on resnapshot or rework. A missing or modified seed aborts creation.
+These projections remain read-only to the native runner.
+
+The pilot tests derive executable revisions from both v1 definitions
+in disposable databases. They publish a build agent, a confined test
+command, a T05 reviewer, bounded failure routes and a revision-bound
+action gate. The binary pilot exercises the daemon approval API.
+Production databases receive no automatic edits to published definitions.
+
+Run `cargo test --locked --test p2_workflows` for all 20 compatibility
+cases, ten graph behaviours and nine additional graph CLI and command
+cases. Graph logs preserve the combined stream. If capture or persistence
+fails, the runner checks the log identity before removing the rejected
+attempt's file. The durable command intent prevents automatic replay.
 
 ## Step 7 compatibility commands
 
@@ -35,8 +54,7 @@ The review exposes its pinned role version and attempt after restart. In-flight 
 Route `fail` or `rejected` to a rework node with `on_exhausted` set to
 the escalation destination. Set `max_traversals` explicitly or let draft
 creation pin the configured rework limit (default 3). The runner persists
-the traversal count across restart. Legacy P2 still uses its template
-until the compatibility work is complete.
+the traversal count across restart. Compatibility runs use persisted stage order.
 
 Set a gate's `action` to `staging_deploy`, `private_preview`, `send`,
 `publish`, `dns` or `deploy`. Each requires its own owner approval,
@@ -181,7 +199,7 @@ reusable node behaviours inside generic graphs, then delete the hardcoded
 `record_review_evidence`, `gates_pass`, `approve`, `promote_to_staging`,
 `authorize_external_action`; tables `workflow_evidence`,
 `workflow_approvals`, `workflow_rework`, `staging_deployments`,
-`workflow_external_actions`. Tests: `tests/p2_workflows.rs` (10 tests).
+`workflow_external_actions`. Tests: `tests/p2_workflows.rs` (20 original tests).
 
 ## Scope
 

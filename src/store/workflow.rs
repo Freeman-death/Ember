@@ -18,11 +18,7 @@ impl Db {
         Ok(stmt.query_row([id], |row| row.get(0))?)
     }
 
-    pub fn insert_workflow_run(
-        &self,
-        run: &WorkflowRunRecord,
-        stages: &[(i64, &str)],
-    ) -> Result<(), SqliteStoreError> {
+    pub fn insert_workflow_run(&self, run: &WorkflowRunRecord) -> Result<(), SqliteStoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         crate::migrate::ensure_legacy_seed(&tx, &run.kind)?;
@@ -30,7 +26,13 @@ impl Db {
             params![run.run_id, run.kind, run.title, run.created_by, run.template_version, run.status, run.current_stage, run.artifact_revision, run.artifact_manifest_json, run.artifact_source, run.artifact_snapshot, run.rework_attempts, run.created_at, run.updated_at],
         )
         ?;
-        for (ordinal, key) in stages {
+        let stages = approved_path(&tx, &run.run_id)?;
+        let first = stages.first().ok_or_else(invalid_seed)?;
+        tx.execute(
+            "UPDATE workflow_runs SET current_stage=?2 WHERE run_id=?1",
+            params![run.run_id, first],
+        )?;
+        for (ordinal, key) in (0_i64..).zip(&stages) {
             tx.prepare_cached("INSERT INTO workflow_stages (run_id, stage_key, ordinal, template_version, status, created_at, updated_at) VALUES (?1,?2,?3,?4,'pending',?5,?5)")?.execute(
                 params![run.run_id, key, ordinal, run.template_version, run.created_at],
             )
@@ -85,11 +87,14 @@ impl Db {
         status: &str,
         current_stage: &str,
     ) -> Result<(), SqliteStoreError> {
-        let conn = self.lock()?;
-        conn.prepare_cached("UPDATE workflow_runs SET artifact_revision=?2, artifact_manifest_json=?3, artifact_source=?4, artifact_snapshot=?5, status=?6, current_stage=?7, updated_at=?8 WHERE run_id=?1")?.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.prepare_cached("UPDATE workflow_runs SET artifact_revision=?2, artifact_manifest_json=?3, artifact_source=?4, artifact_snapshot=?5, status=?6, current_stage=?7, updated_at=?8 WHERE run_id=?1")?.execute(
             params![run_id, revision, manifest_json, source, snapshot, status, current_stage, now_unix()],
         )
         ?;
+        reset_stages(&tx, run_id, current_stage)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -378,6 +383,11 @@ impl Db {
             params![run_id, attempt, status, current_stage, now_unix()],
         )
         ?;
+        if status == "escalated" {
+            tx.execute("UPDATE workflow_stages SET status='failed',updated_at=?3 WHERE run_id=?1 AND stage_key=?2",params![run_id,stage_key,now_unix()])?;
+        } else {
+            reset_stages(&tx, run_id, current_stage)?;
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -478,4 +488,85 @@ impl Db {
         }
         Ok(out)
     }
+}
+
+fn invalid_seed() -> SqliteStoreError {
+    SqliteStoreError::Database {
+        operation: "resolve legacy workflow",
+        kind: "invalid pinned workflow definition",
+    }
+}
+
+/// Migration 0017 selects the published or archived v1 seed (including
+/// the reserved fallback when a user owns the preferred ID). Recompute
+/// its canonical checksum before following any edges, in the insert transaction.
+fn approved_path(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+) -> Result<Vec<String>, SqliteStoreError> {
+    use crate::workflow::{
+        canonical::canonical_checksum,
+        def::{WorkflowDefinition, WorkflowVersion},
+    };
+    let definition = conn.query_row(
+        "SELECT d.def_id,d.name,d.description,d.created_at
+         FROM runs r JOIN workflow_defs d USING(def_id)
+         WHERE r.run_id=?1 AND r.def_version=1",
+        [run_id],
+        |r| {
+            Ok(WorkflowDefinition {
+                def_id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        },
+    )?;
+    let id = &definition.def_id;
+    let record = super::workflow_defs::get_version(conn, id, 1)?.ok_or_else(invalid_seed)?;
+    let version = WorkflowVersion::try_from(record).map_err(|_| invalid_seed())?;
+    let graph = super::workflow_defs::load_graph(conn, id, 1).map_err(|_| invalid_seed())?;
+    let digest = canonical_checksum(&definition, &version, &graph).map_err(|_| invalid_seed())?;
+    if version.checksum.as_ref() != Some(&digest) {
+        return Err(invalid_seed());
+    }
+    let mut cursor = "start";
+    let mut stages = Vec::new();
+    for _ in 0..graph.nodes.len() {
+        let port = if cursor == "start" { "ok" } else { "approved" };
+        let mut edges = graph
+            .edges
+            .iter()
+            .filter(|e| e.from_node == cursor && e.from_port == port);
+        let edge = edges.next().ok_or_else(invalid_seed)?;
+        if edges.next().is_some() {
+            return Err(invalid_seed());
+        }
+        cursor = &edge.to_node;
+        if cursor == "succeeded" {
+            return Ok(stages);
+        }
+        stages.push(cursor.to_owned());
+    }
+    Err(invalid_seed())
+}
+
+/// Existing runs keep their own persisted order across snapshots and retries.
+fn reset_stages(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    active: &str,
+) -> Result<(), SqliteStoreError> {
+    let ordinal: i64 = conn.query_row(
+        "SELECT ordinal FROM workflow_stages WHERE run_id=?1 AND stage_key=?2",
+        [run_id, active],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "UPDATE workflow_stages SET status=CASE
+        WHEN stage_key=?2 THEN 'running' WHEN ordinal<?3 THEN 'done' ELSE 'pending' END,
+        updated_at=?4 WHERE run_id=?1",
+        params![run_id, active, ordinal, now_unix()],
+    )?;
+    Ok(())
 }

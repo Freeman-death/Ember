@@ -4,8 +4,7 @@ pub mod graph;
 
 use super::manifest::copy_tree;
 use super::{
-    compute_manifest, get_run, io_with, revision_hash, stage_template, test_log, WorkflowError,
-    ENV_STAGING,
+    compute_manifest, get_run, io_with, revision_hash, test_log, WorkflowError, ENV_STAGING,
 };
 use crate::config::WorkflowConfig;
 use crate::store::{
@@ -67,19 +66,6 @@ pub fn snapshot_artifact(
         "running",
         "test",
     )?;
-    // Design/brief and build are evidenced by the snapshot itself; later
-    // stages reset so evidence for any older revision cannot be reused.
-    let template = stage_template(&run.kind)?;
-    for (i, key) in template.iter().enumerate() {
-        let status = if i < 2 {
-            "done"
-        } else if *key == "test" {
-            "running"
-        } else {
-            "pending"
-        };
-        db.set_workflow_stage_status(run_id, key, status)?;
-    }
     Ok(revision)
 }
 
@@ -100,7 +86,6 @@ fn handle_failure(
     reason: &str,
 ) -> Result<(), WorkflowError> {
     let attempt = run.rework_attempts + 1;
-    db.set_workflow_stage_status(&run.run_id, stage_key, "failed")?;
     if attempt > cfg.max_rework_attempts as i64 {
         db.apply_workflow_rework(
             &run.run_id,
@@ -122,22 +107,6 @@ fn handle_failure(
         "running",
         "build",
     )?;
-    let template = stage_template(&run.kind)?;
-    for key in template.iter() {
-        let status = match *key {
-            "build" => "running",
-            "test" | "review" | "approve" => "pending",
-            _ => {
-                let stages = db.list_workflow_stages(&run.run_id)?;
-                if stages.iter().any(|s| s.stage_key == *key && s.ordinal < 2) {
-                    "done"
-                } else {
-                    "pending"
-                }
-            }
-        };
-        db.set_workflow_stage_status(&run.run_id, key, status)?;
-    }
     Ok(())
 }
 
