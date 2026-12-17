@@ -20,6 +20,7 @@ pub mod agent_profiles;
 pub mod errors;
 pub mod events;
 pub mod jobs;
+mod legacy_command;
 pub mod memory;
 pub mod messages;
 pub mod roles;

@@ -11,6 +11,8 @@ use super::args::workflow_flag;
 /// sanitized `Display` (no absolute paths, raw SQL, or secrets).
 #[derive(Debug, thiserror::Error)]
 enum WorkflowCliError {
+    #[error("invalid workflow event")]
+    InvalidCommand,
     #[error("{0}")]
     Workflow(#[from] ember_workflow::WorkflowError),
     #[error("{0}")]
@@ -25,6 +27,19 @@ enum WorkflowCliError {
     },
 }
 
+fn create(rest: &[String], db: &Db, run_id: &str) -> Result<String, WorkflowCliError> {
+    let kind = workflow_flag(rest, "kind").ok_or(WorkflowCliError::MissingFlag(
+        "create requires --kind app|service",
+    ))?;
+    let title = workflow_flag(rest, "title").unwrap_or_default();
+    let created_by = workflow_flag(rest, "created-by").unwrap_or_else(|| "operator".into());
+    let id = run_id
+        .parse()
+        .map_err(|_| WorkflowCliError::InvalidCommand)?;
+    let id = ember_workflow::create_run_with_id(db, id, &kind, &title, &created_by)?;
+    Ok(format!("run={id} kind={kind}"))
+}
+
 fn dispatch_workflow_cmd(
     cmd: &str,
     rest: &[String],
@@ -34,15 +49,7 @@ fn dispatch_workflow_cmd(
     cfg: &WorkflowConfig,
 ) -> Result<String, WorkflowCliError> {
     match cmd {
-        "create" => {
-            let kind = workflow_flag(rest, "kind").ok_or(WorkflowCliError::MissingFlag(
-                "create requires --kind app|service",
-            ))?;
-            let title = workflow_flag(rest, "title").unwrap_or_default();
-            let created_by = workflow_flag(rest, "created-by").unwrap_or_else(|| "operator".into());
-            let id = ember_workflow::create_run(db, &kind, &title, &created_by)?;
-            Ok(format!("run={id} kind={kind}"))
-        }
+        "create" => create(rest, db, run_id),
         "snapshot" => {
             let source = workflow_flag(rest, "source").ok_or(WorkflowCliError::MissingFlag(
                 "snapshot requires --source DIR",
@@ -189,7 +196,18 @@ pub(crate) fn run_workflow_cli(args: &[String]) -> i32 {
     let root = data_dir.join("workflow");
     let cfg = WorkflowConfig::from_env();
     let run_id = workflow_flag(rest, "run").unwrap_or_default();
-    match dispatch_workflow_cmd(cmd, rest, &db, &run_id, &root, &cfg) {
+    eprintln!("ember workflow is deprecated for legacy operations. Migrate to ember workflow defs and ember run.");
+    let result = db.dispatch_legacy_command(cmd, &run_id, |verb, run| {
+        dispatch_workflow_cmd(verb, rest, &db, run, &root, &cfg)
+    });
+    let result = match result {
+        Ok(inner) => inner,
+        Err(e) => {
+            eprintln!("workflow: {e}");
+            return 1;
+        }
+    };
+    match result {
         Ok(out) => {
             println!("{out}");
             0

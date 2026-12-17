@@ -764,9 +764,12 @@ fn binary_cli_pilot_end_to_end() {
         let out = Command::new(env!("CARGO_BIN_EXE_ember"))
             .args(args)
             .env("EMBER_DATA_DIR", &data)
+            .env_remove("EMBER_DB")
             .env_remove("OPENROUTER_API_KEY")
             .output()
             .expect("run ember");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("deprecated"));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("deprecated"));
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -862,6 +865,29 @@ fn binary_cli_pilot_end_to_end() {
     assert!(ok, "{out}");
     assert!(out.contains(&format!("artifact_revision={rev}")), "{out}");
     assert!(out.contains("status=deployed"), "{out}");
+    let db = Db::open(&data.join("ember.db")).unwrap();
+    let events = db.list_events(Some(&run_id), 100).unwrap();
+    let mut verbs = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "user.command") {
+        assert_eq!(e.status, "done");
+        let value: serde_json::Value = serde_json::from_str(&e.payload_json).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        verbs.push(value["legacy_workflow"].as_str().unwrap().to_owned());
+    }
+    verbs.sort();
+    assert_eq!(
+        verbs,
+        [
+            "approve",
+            "create",
+            "promote",
+            "review",
+            "snapshot",
+            "status",
+            "test",
+            "verify-staging"
+        ]
+    );
 }
 
 /// Restores process env vars on drop so env-mutating tests below cannot
