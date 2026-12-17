@@ -148,6 +148,9 @@ fn start(
     payload["request_id"] = Value::String(format!("gate-{}", uuid::Uuid::new_v4()));
     payload["revision_hash"] = Value::String(revision.hash);
     payload["generation"] = Value::from(revision.generation);
+    if let Some(action) = config.action {
+        payload["action"] = Value::from(action.as_str());
+    }
     payload["prompt"] = Value::String(config.prompt.clone());
     conn.execute(
         "INSERT INTO events(run_id,kind,payload_json,dedup_key,status,attempts,max_attempts,available_at,created_at,done_at)
@@ -198,7 +201,7 @@ impl Db {
             {
                 return Err(InvalidTransition);
             }
-            gate::approve_on(&tx, attempt, revision, approver).map_err(error)?;
+            gate::approve_on(&tx, attempt, revision, config, approver).map_err(error)?;
         }
         let result = complete(&tx, id, &a, approved, Some(approver), now)?;
         tx.commit()?;
@@ -237,6 +240,6 @@ pub(super) fn authorized(
     Ok(gate::evaluate(conn,key(id,a),config).map_err(error)?.as_ref()==Some(&revision)
        && conn.query_row("SELECT EXISTS(SELECT 1 FROM workflow_approvals e JOIN run_artifact_epochs USING(run_id)
           WHERE e.run_id=?1 AND e.node_key=?2 AND e.branch_id=?3 AND e.attempt=?4
-          AND e.revision_hash=?5 AND e.id>approval_floor AND e.action='gate')",
-          params![id,a.node_key,a.branch_id,a.attempt,revision.hash],|r|r.get(0))?)
+          AND e.revision_hash=?5 AND e.id>approval_floor AND e.action=?6)",
+          params![id,a.node_key,a.branch_id,a.attempt,revision.hash,config.approval_action()],|r|r.get(0))?)
 }

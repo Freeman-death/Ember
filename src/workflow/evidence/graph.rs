@@ -76,19 +76,17 @@ pub struct TestResult<'a> {
     pub log_hash: &'a str,
 }
 
-fn active_role(
-    conn: &Connection,
-    key: Attempt<'_>,
-    allow_waiting: bool,
-) -> Result<Option<String>, GraphError> {
-    role_on(conn, key, allow_waiting, false)
+#[derive(Clone, Copy)]
+enum WriteScope {
+    Running,
+    Active,
+    Settling,
 }
 
 fn role_on(
     conn: &Connection,
     key: Attempt<'_>,
-    allow_waiting: bool,
-    settling: bool,
+    scope: WriteScope,
 ) -> Result<Option<String>, GraphError> {
     conn.query_row(
         "SELECT n.role FROM node_runs n JOIN runs r USING(run_id)
@@ -102,7 +100,7 @@ fn role_on(
             key.node_key,
             key.branch_id,
             key.attempt,
-            allow_waiting,settling
+            !matches!(scope, WriteScope::Running), matches!(scope, WriteScope::Settling)
         ],
         |r| r.get(0),
     )
@@ -171,7 +169,7 @@ pub fn snapshot(
 ) -> Result<Revision, GraphError> {
     {
         let conn = db.lock()?;
-        active_role(&conn, key, false)?;
+        role_on(&conn, key, WriteScope::Running)?;
         if generation(&conn, key.run_id)? != expected_generation {
             return Err(GraphError::Stale);
         }
@@ -226,7 +224,15 @@ pub(crate) fn install(
         source,
         path,
     } = snapshot;
-    let role = role_on(tx, key, settling, settling)?;
+    let role = role_on(
+        tx,
+        key,
+        if settling {
+            WriteScope::Settling
+        } else {
+            WriteScope::Running
+        },
+    )?;
     if generation(tx, key.run_id)? != expected_generation {
         return Err(GraphError::Stale);
     }
@@ -286,28 +292,14 @@ pub(crate) fn artifact_on(conn: &Connection, run_id: &str) -> Result<Option<Arti
         .optional()?)
 }
 
-fn write(
-    db: &Db,
-    key: Attempt<'_>,
-    revision: &Revision,
-    insert: impl FnOnce(&Connection, Option<String>) -> rusqlite::Result<usize>,
-) -> Result<i64, GraphError> {
-    let mut conn = db.lock()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = write_on(&tx, key, revision, false, insert)?;
-    crate::workflow::gate::wake_pending(&tx, key.run_id)?;
-    tx.commit()?;
-    Ok(id)
-}
-
 fn write_on(
     tx: &Connection,
     key: Attempt<'_>,
     revision: &Revision,
-    allow_waiting: bool,
+    scope: WriteScope,
     insert: impl FnOnce(&Connection, Option<String>) -> rusqlite::Result<usize>,
 ) -> Result<i64, GraphError> {
-    let role = active_role(tx, key, allow_waiting)?;
+    let role = role_on(tx, key, scope)?;
     let current: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM run_artifacts WHERE run_id=?1 AND artifact_revision=?2)",
         params![key.run_id, revision.hash],
@@ -330,10 +322,42 @@ pub fn record_review(
     passed: bool,
     summary: &str,
 ) -> Result<i64, GraphError> {
+    let mut conn = db.lock()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Only the sealed job's completion may speak for its reviewer thread.
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_agent_jobs j
+         JOIN node_runs n USING(run_id,node_key,branch_id,attempt)
+         WHERE j.run_id=?1 AND j.node_key=?2 AND j.branch_id=?3
+         AND j.attempt=?4 AND n.role='reviewer')",
+        params![key.run_id, key.node_key, key.branch_id, key.attempt],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(GraphError::Invalid);
+    }
+    let id = record_review_on(&tx, key, revision, actor, passed, summary, false)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub(crate) fn record_review_on(
+    conn: &Connection,
+    key: Attempt<'_>,
+    revision: &Revision,
+    actor: &str,
+    passed: bool,
+    summary: &str,
+    settling: bool,
+) -> Result<i64, GraphError> {
     if actor.trim().is_empty() {
         return Err(GraphError::Invalid);
     }
-    write(db, key, revision, |tx, role| {
+    let scope = if settling {
+        WriteScope::Settling
+    } else {
+        WriteScope::Running
+    };
+    let id = write_on(conn, key, revision, scope, |tx, role| {
         tx.execute(
             "INSERT INTO workflow_evidence(run_id,stage_key,node_key,branch_id,attempt,role,
          revision_hash,created_at,kind,status,actor,summary)
@@ -351,7 +375,9 @@ pub fn record_review(
                 summary
             ],
         )
-    })
+    })?;
+    crate::workflow::gate::wake_pending(conn, key.run_id)?;
+    Ok(id)
 }
 
 pub fn record_test(
@@ -379,7 +405,7 @@ pub(crate) fn record_test_on(
     {
         return Err(GraphError::Invalid);
     }
-    let id = write_on(conn, key, revision, true, |tx, role| {
+    let id = write_on(conn, key, revision, WriteScope::Active, |tx, role| {
         tx.execute(
             "INSERT INTO workflow_evidence(run_id,stage_key,node_key,branch_id,attempt,role,
          revision_hash,created_at,kind,status,command,exit_code,log_path,log_hash)
@@ -432,7 +458,7 @@ pub(crate) fn approve_on(
     if action.trim().is_empty() || approver.trim().is_empty() {
         return Err(GraphError::Invalid);
     }
-    write_on(conn, key, revision, true, |tx, role| {
+    write_on(conn, key, revision, WriteScope::Active, |tx, role| {
         tx.execute(
             "INSERT INTO workflow_approvals(run_id,stage_key,node_key,branch_id,attempt,role,
          revision_hash,created_at,action,approver)

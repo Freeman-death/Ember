@@ -173,6 +173,22 @@ fn default_from_port() -> String {
     "ok".to_owned()
 }
 
+impl WorkflowEdge {
+    /// Resolve shorthand before pinning the draft. Runtime routing always
+    /// uses the persisted traversal guard, even after an environment change.
+    pub(crate) fn traversal_limit(&self) -> Option<i64> {
+        self.max_traversals.or_else(|| {
+            if self.on_exhausted.is_none()
+                || !matches!(self.from_port.as_str(), "fail" | "rejected")
+            {
+                return None;
+            }
+            let limit = crate::config::WorkflowConfig::from_env().max_rework_attempts;
+            i64::try_from(limit).ok().filter(|n| *n > 0)
+        })
+    }
+}
+
 impl From<WorkflowEdgeRecord> for WorkflowEdge {
     fn from(record: WorkflowEdgeRecord) -> Self {
         Self {
@@ -262,6 +278,36 @@ pub enum SnapshotKind {
     Git,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateAction {
+    StagingDeploy,
+    PrivatePreview,
+    Send,
+    Publish,
+    Dns,
+    Deploy,
+}
+
+impl GateAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StagingDeploy => "staging_deploy",
+            Self::PrivatePreview => "private_preview",
+            Self::Send => "send",
+            Self::Publish => "publish",
+            Self::Dns => "dns",
+            Self::Deploy => "deploy",
+        }
+    }
+}
+
+impl GateConfig {
+    pub(crate) fn approval_action(&self) -> &'static str {
+        self.action.map_or("gate", GateAction::as_str)
+    }
+}
+
 impl NodeConfig {
     pub fn snapshot(&self) -> Option<&SnapshotConfig> {
         match self {
@@ -311,6 +357,9 @@ impl NodeConfig {
         }
 
         let parsed = json::parse(config_json).map_err(|_| bad_config("invalid JSON object"))?;
+        if parsed.get("action").is_some_and(Value::is_null) {
+            return Err(bad_config("action must be a supported action name"));
+        }
         if parsed
             .get("snapshot")
             .is_some_and(|value| !value.is_object())
@@ -425,6 +474,8 @@ pub struct GateConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SnapshotConfig>,
     pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<GateAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<GateRequirement>,
     #[serde(default = "independent_default", skip_serializing_if = "is_true")]

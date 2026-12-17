@@ -213,7 +213,7 @@ impl<'a> Topology<'a> {
                 &mut seen_ports[from],
             )?;
 
-            let exhausted = match (edge.max_traversals, edge.on_exhausted.as_deref()) {
+            let exhausted = match (edge.traversal_limit(), edge.on_exhausted.as_deref()) {
                 (None, None) => None,
                 (Some(limit), Some(target)) if limit > 0 => {
                     Some(self.endpoint(edge, "on_exhausted", target)?)

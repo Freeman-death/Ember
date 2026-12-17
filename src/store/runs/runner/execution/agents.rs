@@ -1,5 +1,6 @@
 //! Durable handoff to the isolated workflow runtime. A started job is never
 //! relaunched after an ambiguous crash, even if its last tool was a write.
+mod review;
 use super::*;
 use crate::workflow::def::AgentConfig;
 use crate::workflow::runner::branches::reference;
@@ -86,6 +87,13 @@ pub(super) fn enqueue(
         },
         None => w.input.to_string(),
     };
+    if cfg.role == "reviewer"
+        && crate::workflow::graph::artifact_on(conn, &a.run_id)
+            .map_err(gates::error)?
+            .is_some()
+    {
+        brief.push_str("\nReview the supplied snapshot. Only ok records a passing review. Use fail if you cannot inspect it or find blocking issues.");
+    }
     brief.push_str("\nFinish with complete_node. Allowed ports: ok, fail");
     for port in &cfg.ports {
         brief.push_str(", ");
@@ -112,6 +120,9 @@ pub(super) fn enqueue(
         params![a.run_id,a.node_key,a.branch_id,a.attempt,cfg.role,version])?;
     conn.execute("INSERT INTO workflow_agent_jobs(run_id,node_key,branch_id,attempt,state,deadline,brief) VALUES(?1,?2,?3,?4,'queued',?5,?6)",
         params![a.run_id,a.node_key,a.branch_id,a.attempt,deadline,brief])?;
+    if cfg.role == "reviewer" {
+        review::pin(conn, a, version, now)?;
+    }
     Ok(Some(WorkflowEventApplication::Applied))
 }
 
@@ -198,6 +209,7 @@ impl Db {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = active(&tx, thread_id, now)?;
+        review::record(&tx, id, thread_id, port, summary)?;
         settle(
             &tx,
             id,

@@ -149,3 +149,12 @@ process group is terminated and failed evidence with exit code `-1` and a
   tool, when approved, is arbitrary code execution by design —
   the boundary is the approval, the env allowlist, workspace
   cwd, and the timeout/group-kill.
+
+## Workflow action gates
+
+The host must keep the data directory private. Reviewers receive a
+hash-verified copy and need explicit read permissions. A review records
+the pinned agent's verdict. It cannot prove the agent inspected every
+file. An actor label alone cannot authorize an action. Local promotion
+rechecks evidence and the exact approval before installing the verified
+tree. External authorization records have no network side effects.

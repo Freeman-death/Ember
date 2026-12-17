@@ -31,6 +31,7 @@ pub mod errors;
 mod evidence;
 pub(crate) use evidence::current_approval_for;
 pub use evidence::graph;
+pub mod actions;
 pub mod executors;
 pub(crate) mod gate;
 pub mod interchange;

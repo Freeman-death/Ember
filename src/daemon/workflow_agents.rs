@@ -3,7 +3,11 @@
 use crate::agent::WorkflowSession;
 use crate::config::AppConfig;
 use crate::store::{now_unix, runs::AgentJob, Db};
+use cap_std::fs::Dir;
+use std::sync::Arc;
 use std::time::Duration;
+
+type ReviewRoot = Arc<(Dir, std::path::PathBuf)>;
 
 const POLL: Duration = Duration::from_millis(250);
 const REMINDER: &str = concat!(
@@ -15,6 +19,13 @@ pub(super) async fn drive(db: Db, config: AppConfig) {
     while db.interrupt_started_agents().is_err() {
         tokio::time::sleep(POLL).await;
     }
+    // Pin once for the lifetime of the engine, which owns its own Db.
+    // Missing authority only disables review of stored snapshots.
+    let root = config.data_dir.canonicalize().ok().and_then(|base| {
+        Dir::open_ambient_dir(&base, cap_std::ambient_authority())
+            .ok()
+            .map(|dir| Arc::new((dir, base)))
+    });
     let limit = crate::dispatcher::DEFAULT_DISPATCH_CONCURRENCY;
     let mut tasks = tokio::task::JoinSet::new();
     loop {
@@ -22,7 +33,12 @@ pub(super) async fn drive(db: Db, config: AppConfig) {
             let Ok(Some(job)) = db.take_agent_job() else {
                 break;
             };
-            tasks.spawn_local(worker(db.clone(), config.clone(), std::sync::Arc::new(job)));
+            tasks.spawn_local(worker(
+                db.clone(),
+                config.clone(),
+                Arc::new(job),
+                root.clone(),
+            ));
         }
         tokio::select! {
             _=tasks.join_next(), if !tasks.is_empty()=>{},
@@ -31,11 +47,17 @@ pub(super) async fn drive(db: Db, config: AppConfig) {
     }
 }
 
-async fn worker(db: Db, config: AppConfig, job: std::sync::Arc<AgentJob>) {
+async fn worker(db: Db, mut config: AppConfig, job: Arc<AgentJob>, root: Option<ReviewRoot>) {
     let worker = db.clone();
     let claimed = job.clone();
     let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
     let reason = tokio::task::spawn_blocking(move || {
+        let Ok(snapshot) = worker.review_workspace(&claimed, root.as_deref()) else {
+            return "review_snapshot_unavailable";
+        };
+        if let Some(tmp) = &snapshot {
+            config.workspace = tmp.path().to_owned();
+        }
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

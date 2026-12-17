@@ -1,5 +1,7 @@
 #[path = "gate_snapshot.rs"]
 mod gate_snapshot;
+#[path = "reviewer.rs"]
+mod reviewer;
 use super::*;
 use ember::workflow::graph::Revision;
 
@@ -20,6 +22,16 @@ fn project(root: &Path) -> std::path::PathBuf {
 }
 
 fn begin(root: &Path, start: Value, command: Value, gate: Value) -> Db {
+    begin_with(root, start, command, gate, |_| {})
+}
+
+fn begin_with(
+    root: &Path,
+    start: Value,
+    command: Value,
+    gate: Value,
+    mutate: impl FnOnce(&mut WorkflowDraft),
+) -> Db {
     let db = open(root);
     let mut draft = flow(&command);
     draft.graph.nodes[0].config = NodeConfig::parse("start", "start", &start.to_string()).unwrap();
@@ -39,10 +51,19 @@ fn begin(root: &Path, start: Value, command: Value, gate: Value) -> Db {
         edge.from_node = "verify".into();
         draft.graph.edges.push(edge);
     }
+    mutate(&mut draft);
     db.create_workflow_definition("flow", "Gate", "", &draft)
         .unwrap();
-    db.publish_workflow_definition("flow", 1, &Default::default())
-        .unwrap();
+    db.publish_workflow_definition(
+        "flow",
+        1,
+        &std::collections::BTreeSet::from([
+            "reviewer".to_owned(),
+            "engineer".to_owned(),
+            "qa".to_owned(),
+        ]),
+    )
+    .unwrap();
     let id = db
         .start_workflow_run(
             &NewWorkflowRun {
