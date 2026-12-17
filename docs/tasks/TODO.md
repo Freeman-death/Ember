@@ -136,8 +136,8 @@ and specialist roles start with no granted tools. The combined T05/T19 native ga
 Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
 - [x] Migration 0012, versioned role store and rebuilt role/run metadata tables
-- [ ] Land T20 slice 1 with T05 — classify tools and check registry coverage.
-- [ ] Land T20 slice 2 with T05 — propagate trust labels and taint through approval checks.
+- [ ] Land T20 slice 1 before v0.3.0 — classify tools and check registry coverage.
+- [ ] Land T20 slice 2 before v0.3.0 — propagate trust labels and taint through approval checks.
 - [x] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
 - [x] Role-aware prompt/model resolution with explicit unknown-model failure
 - [x] Advertised and runtime tool permission enforcement (built-ins included)
@@ -196,7 +196,10 @@ migration versions only after rebasing.
 - [ ] T11 — GitHub tools and webhooks (depends T03)
 - [ ] T12 — channel layer: outbox, inbound commands, identities (depends T01/T03)
 - [ ] T13 — Telegram two-way adapter (depends T12)
-- [ ] [T20](T20-agent-safety.md) — credential broker, egress policy, tripwires and `/halt` after release slices 1–2.
+- [ ] [T20](T20-agent-safety.md) — credential broker. Unattended T08, T11 and T13 use waits for T20.
+- [ ] T20 — egress policy
+- [ ] T20 — tripwires
+- [ ] T20 — `/halt`
 - [ ] [T19](T19-evaluation-harness.md) — live evaluation tier after T05, T04, T07 and remaining T20 controls.
 - [ ] T14 — evolve mode: per-agent settings and `/evolve` control (depends T05)
 - [ ] T15 — evolve engine: reflection, versioned changes, rollback (depends T01/T14/T18)
