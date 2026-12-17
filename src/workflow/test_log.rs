@@ -59,7 +59,7 @@ impl Spool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        crate::sys::env::apply_allowlisted_env(&mut cmd);
+        super::command::apply_environment(&mut cmd, &[])?;
         #[cfg(unix)]
         crate::sys::process::detach(&mut cmd);
         capture_with_timeout(

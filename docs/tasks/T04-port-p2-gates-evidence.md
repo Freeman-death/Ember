@@ -2,7 +2,25 @@
 
 - **Milestone:** M1 Core · **Depends on:** T02, T03 · **Blocks:** —
 - **Size:** M
-- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 merged in #121. Step 5 merged in #122. Step 6 is in progress.
+- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 merged in #121. Step 5 merged in #122. Step 6 merged in #123. Step 7 is in progress.
+
+## Step 7 compatibility commands
+
+For one release, `ember workflow` legacy operations warn on stderr and
+keep their synchronous output and exit codes. Use `ember workflow defs`
+and `ember run` for native graphs. The definitions CLI is unaffected.
+
+Each compatibility invocation queues and claims one `user.command`
+in a single transaction, even without a daemon. The event records the
+run and operation. Shell text, paths, approval details and other operands
+stay with the invoking process. The handler reads the claimed operation,
+executes outside the database lock, then records completion or failure.
+A recovered event cannot replay the operation without the original
+process. Inspect status before resubmitting an interrupted command.
+
+Publication validates the workflow `env_allow` list. Workflow commands
+apply the operator and workflow grants, then exclude secret-looking
+names, including prefix matches. See [SECURITY.md](../../SECURITY.md).
 
 ## Step 6 reviewer evidence and rework
 

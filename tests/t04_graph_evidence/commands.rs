@@ -584,3 +584,100 @@ mod gates;
 
 #[path = "rework.rs"]
 mod rework;
+
+#[tokio::test]
+async fn workflow_commands_exclude_secret_names_even_when_granted() {
+    if std::env::var_os("T04_SECRET_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::workflow_commands_exclude_secret_names_even_when_granted",
+            ])
+            .env("T04_SECRET_CHILD", "1")
+            .env(
+                "EMBER_SHELL_ENV_ALLOW",
+                "T04_GLOBAL_*,T04_EXACT,OPENROUTER_API_KEY",
+            )
+            .env("T04_GLOBAL_MODE", "global")
+            .env("T04_EXACT", "exact")
+            .env("T04_WORKFLOW_MODE", "workflow")
+            .env("T04_SAFE", "safe")
+            .env("T04_UNLISTED", "unlisted")
+            .env("OPENROUTER_API_KEY", "synthetic")
+            .env("T04_GLOBAL_PASSWORD", "synthetic")
+            .env("T04_GLOBAL_PAT", "synthetic")
+            .env("T04_GLOBAL_JWT", "synthetic")
+            .env("T04_WORKFLOW_DB_PWD", "synthetic")
+            .env("T04_GLOBAL_AUTHOR", "writer")
+            .env("T04_GLOBAL_ToKeN", "synthetic")
+            .env("T04_WORKFLOW_SECRET", "synthetic")
+            .env("T04_WORKFLOW_MY_WEIRD_KEY", "synthetic")
+            .env("T04_CREDENTIALS", "synthetic")
+            .env("LC_ACCESS_TOKEN", "synthetic")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    check_workflow_environment().await;
+}
+
+async fn check_workflow_environment() {
+    let command = r#"test -z "${T04_UNLISTED+x}${OPENROUTER_API_KEY+x}${T04_GLOBAL_PASSWORD+x}${T04_GLOBAL_PAT+x}${T04_GLOBAL_JWT+x}${T04_WORKFLOW_DB_PWD+x}${T04_GLOBAL_ToKeN+x}${T04_WORKFLOW_SECRET+x}${T04_WORKFLOW_MY_WEIRD_KEY+x}${T04_CREDENTIALS+x}${LC_ACCESS_TOKEN+x}" || exit 7
+test "$T04_GLOBAL_AUTHOR" = writer && test -n "$PWD" || exit 8
+printf '%s' "$T04_GLOBAL_MODE:$T04_EXACT:$T04_WORKFLOW_MODE:$T04_SAFE""#;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/file"), "fixture").unwrap();
+    let db = open(root);
+    let run = ember::workflow::create_run(&db, "app", "Env", "owner").unwrap();
+    ember::workflow::snapshot_artifact(&db, &run, &root.join("src"), &root.join("store")).unwrap();
+    let ev = ember::workflow::run_test_evidence(
+        &db,
+        &run,
+        command,
+        &root.join("src"),
+        &root.join("logs"),
+        &Default::default(),
+    )
+    .unwrap();
+    let mut draft = flow(&json!({"command":command}));
+    draft.settings = json!({"env_allow":["T04_WORKFLOW_*","T04_CREDENTIALS","T04_SAFE"]});
+    db.create_workflow_definition("flow", "Env", "", &draft)
+        .unwrap();
+    db.publish_workflow_definition("flow", 1, &Default::default())
+        .unwrap();
+    let id = db
+        .start_workflow_run(
+            &NewWorkflowRun {
+                run_id: KEY.run_id,
+                def_id: "flow",
+                def_version: 1,
+                mode: RunMode::Auto,
+                title: "Env",
+                input: &json!({}),
+                settings: &json!({}),
+                created_by: "test",
+            },
+            1,
+        )
+        .unwrap();
+    db.apply_workflow_event(id, 2).unwrap();
+    db.apply_workflow_event(last(&db).id, 3).unwrap();
+    db.execute_workflow_node(KEY.run_id, "start", "main", 1, 4)
+        .await
+        .unwrap();
+    db.apply_workflow_event(last(&db).id, 5).unwrap();
+    db.apply_workflow_event(last(&db).id, 6).unwrap();
+    assert_eq!(
+        complete(&db, "ok").await["tail"],
+        "global:exact:workflow:safe"
+    );
+    assert_eq!(ev.status, "pass");
+    assert_eq!(
+        fs::read_to_string(ev.log_path.unwrap()).unwrap(),
+        "global:exact::\n--- stderr ---\n"
+    );
+}

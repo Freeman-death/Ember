@@ -86,8 +86,19 @@ pub fn create_run(
     title: &str,
     created_by: &str,
 ) -> Result<String, WorkflowError> {
+    create_run_with_id(db, uuid::Uuid::new_v4(), kind, title, created_by)
+}
+
+/// The compatibility CLI reserves the event's run identity before dispatch.
+pub fn create_run_with_id(
+    db: &Db,
+    id: uuid::Uuid,
+    kind: &str,
+    title: &str,
+    created_by: &str,
+) -> Result<String, WorkflowError> {
     let template = stage_template(kind)?;
-    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_id = id.to_string();
     let now = now_unix();
     let first = template.first().copied().unwrap_or("design").to_string();
     let run = WorkflowRunRecord {

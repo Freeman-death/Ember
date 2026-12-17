@@ -36,9 +36,9 @@ a status entry.
   `dispatcher.claim_prewarm.skipped` and the first claim prepares as usual.
   SQLite synchronous stays FULL. WP-2 awaits review.
 
-- [T04 step 6](T04-port-p2-gates-evidence.md) is under review in [#123](https://github.com/Freeman-death/Ember/pull/123).
+- [T04 step 7](T04-port-p2-gates-evidence.md) is underway on `codex/legacy-command`.
 - T19 live evaluation and reports remain tracked by [#106](https://github.com/Freeman-death/Ember/issues/106).
-- [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
+- [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the merged [ASCII brand and splash](https://github.com/Freeman-death/Ember/pull/125).
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
 - Migrations through 0018 (`artifact_epochs`) are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
 
@@ -85,11 +85,15 @@ order: **#23 → #24 → #25/#26 → #27 → #28 → #30 → #29**.
 
 ### ASCII brand + splash (release gate, no dedicated issue yet)
 
-- [ ] Rebase/isolate `feat-ascii-brand` onto current `development`
-- [ ] Resolve `src/theme.rs` ownership and integrate `src/ascii.rs` + TUI hooks
-- [ ] Verify splash gates: `--fake`, `--once`, non-TTY, `EMBER_NO_SPLASH=1`, key skip
-- [ ] Review expected S2/S3 showcase changes against the binding TUI decisions
-- [ ] Merge PR with `ci.sh --full` evidence and 24/24 screenshots
+- [x] Rebase/isolate `feat-ascii-brand` onto current `development`
+- [x] Resolve `src/theme.rs` ownership and integrate `src/ascii.rs` + TUI hooks
+- [x] Verify splash gates: `--fake`, `--once`, non-TTY, `EMBER_NO_SPLASH=1`, key skip
+- [x] Review expected S2/S3 showcase changes against the binding TUI decisions
+- [x] Merge PR with `ci.sh --full` evidence and 24/24 screenshots
+
+[PR #125](https://github.com/Freeman-death/Ember/pull/125) merged as `633f013`.
+[Linux CI](https://github.com/Freeman-death/Ember/actions/runs/50066743428) passed.
+The native gate verified 24 screenshots in each mode.
 
 ### #27 — T02: workflow definitions as database tables
 
@@ -168,7 +172,7 @@ Independent review passed. T05 now supplies the role and version for reviewer ev
   `approval_survives_restart_and_binds_exact_attempt_and_generation`,
   `identical_snapshot_invalidates_pending_and_queued_gate_decisions` and
   `failed_branch_cannot_be_masked_by_another_test_pass`. All 20 P2 tests passed.
-- [ ] Consume T05 reviewer evidence; guarded rework; safe promotion/external records
+- [x] T05 reviewer evidence, guarded rework and safe promotion merged in [#123](https://github.com/Freeman-death/Ember/pull/123) (`6b2dc6c`). [CI](https://github.com/Freeman-death/Ember/actions/runs/50066280302) passed with 66 graph tests and all 20 P2 tests.
 - [ ] Deprecation-warning legacy CLI wrappers through `user.command` events
 - [ ] Port all 20 P2 tests without weakening, then remove `stage_template()`
 

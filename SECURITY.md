@@ -99,6 +99,15 @@ command text or print them to stdout or stderr. Logs persist locally and
 the tail is visible to downstream nodes. The published workflow's
 `settings.env_allow` extends the child allowlist for its command nodes.
 
+Graph commands and legacy workflow tests filter each inherited name after
+expanding grants. Even explicit grants and locale prefixes cannot pass
+names containing secret markers such as `SECRET`, `TOKEN`, `PASSWORD`,
+`CREDENTIAL`, the suffix `_PWD` or underscore-delimited `AUTH`, `KEY`,
+`PAT` or `JWT`, regardless of case.
+Both paths reject a global bare `*`. This extra check applies only to
+workflow commands. It checks names, so keep sensitive values out of all
+allowlisted variables.
+
 Snapshot declarations and revision gates use the same trusted workspace
 opt-in. Snapshot sources must stay beneath the pinned workspace. Git
 snapshots include untracked and ignored files, so select the source carefully.

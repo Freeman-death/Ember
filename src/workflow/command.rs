@@ -26,8 +26,36 @@ pub(crate) fn valid_allow(entry: &str) -> bool {
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-fn shell(workspace: &Dir, command: &str, allow: &[String]) -> io::Result<Command> {
-    if !cfg!(unix) || !allow.iter().all(|e| valid_allow(e)) {
+// Check each expanded name, including locale variables and operator grants.
+fn secret_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
+        "CREDENTIAL",
+        "AUTHORIZATION",
+        "OAUTH",
+        "COOKIE",
+        "BEARER",
+        "APIKEY",
+        "PRIVATEKEY",
+        "ACCESSKEY",
+        "SIGNINGKEY",
+        "DATABASE_URL",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+        || upper.ends_with("_PWD")
+        || upper
+            .split('_')
+            .any(|word| matches!(word, "KEY" | "PASS" | "PAT" | "JWT" | "AUTH"))
+}
+
+pub(super) fn apply_environment(cmd: &mut Command, allow: &[String]) -> io::Result<()> {
+    if !allow.iter().all(|e| valid_allow(e)) {
         return Err(denied());
     }
     let mut extra = std::env::var(env::ALLOW_ENV_VAR).unwrap_or_default();
@@ -38,12 +66,21 @@ fn shell(workspace: &Dir, command: &str, allow: &[String]) -> io::Result<Command
         extra.push(',');
         extra.push_str(entry);
     }
+    cmd.env_clear().envs(
+        env::filtered_env(std::env::vars_os(), Some(&extra))
+            .into_iter()
+            .filter(|(name, _)| name.to_str().is_some_and(|n| !secret_name(n))),
+    );
+    Ok(())
+}
+
+fn shell(workspace: &Dir, command: &str, allow: &[String]) -> io::Result<Command> {
+    if !cfg!(unix) {
+        return Err(denied());
+    }
     let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(command)
-        .stdin(Stdio::null())
-        .env_clear()
-        .envs(env::filtered_env(std::env::vars_os(), Some(&extra)));
+    cmd.arg("-c").arg(command).stdin(Stdio::null());
+    apply_environment(&mut cmd, allow)?;
     process::detach_at_dir(&mut cmd, workspace)?;
     Ok(cmd)
 }
