@@ -464,3 +464,19 @@ fn snapshot_requires_an_object_with_a_nonblank_source() {
         );
     }
 }
+
+#[test]
+fn gate_actions_are_typed_and_closed() {
+    for (action, allowed) in [
+        ("send", true),
+        ("staging_deploy", true),
+        ("arbitrary", false),
+    ] {
+        let cfg = serde_json::json!({"prompt":"Approve?","action":action,"requires":["test_pass","review_pass"]});
+        assert_eq!(
+            ember::workflow::def::NodeConfig::parse("verify", "gate", &cfg.to_string()).is_ok(),
+            allowed,
+            "{action}"
+        );
+    }
+}

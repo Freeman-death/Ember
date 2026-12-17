@@ -161,13 +161,37 @@ pub(crate) fn test_workspace(
 ) -> std::io::Result<(tempfile::TempDir, cap_std::fs::Dir)> {
     use cap_std::{ambient_authority, fs::Dir};
     let src = Dir::open_ambient_dir(snapshot, ambient_authority())?;
+    verified_workspace(&src, revision)
+}
+
+/// Only accept one stored leaf beneath the pinned data directory. Never
+/// resolve the database path with ambient authority, even for equal bytes.
+pub(crate) fn open_snapshot(
+    data: &cap_std::fs::Dir,
+    base: &Path,
+    snapshot: &Path,
+) -> std::io::Result<cap_std::fs::Dir> {
+    use cap_fs_ext::DirExt;
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let leaf = snapshot.file_name().ok_or_else(invalid)?;
+    if snapshot.parent() != Some(base.join("artifacts").as_path()) {
+        return Err(invalid());
+    }
+    data.open_dir_nofollow("artifacts")?.open_dir_nofollow(leaf)
+}
+
+pub(crate) fn verified_workspace(
+    src: &cap_std::fs::Dir,
+    revision: &str,
+) -> std::io::Result<(tempfile::TempDir, cap_std::fs::Dir)> {
+    use cap_std::{ambient_authority, fs::Dir};
     let temp = private_directory().tempdir()?;
     let dst = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
     let expected = revision
         .strip_prefix("git:")
         .and_then(|v| v.split_once(':'))
         .map_or(revision, |(_, hash)| hash);
-    if revision_hash(&copy_manifest(&src, &dst, false, None)?) != expected {
+    if revision_hash(&copy_manifest(src, &dst, false, None)?) != expected {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
     Ok((temp, dst))

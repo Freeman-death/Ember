@@ -4,6 +4,31 @@
 - **Size:** M
 - **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 merged in #121. Step 5 merged in #122. Step 6 is in progress.
 
+## Step 6 reviewer evidence and rework
+
+After a snapshot, an agent with the pinned role `reviewer` gets a verified
+private copy. Grant the role read access to inspect it. The seeded role
+has no tools and should report failure when inspection is impossible.
+At admission the runner pins the revision and generation. Only an `ok`
+completion from a different known role passes. A self-review or unknown
+producer routes an attempted pass to `fail` even with `independent: false`.
+The review exposes its pinned role version and attempt after restart. In-flight reviews may settle during a pause.
+
+Route `fail` or `rejected` to a rework node with `on_exhausted` set to
+the escalation destination. Set `max_traversals` explicitly or let draft
+creation pin the configured rework limit (default 3). The runner persists
+the traversal count across restart. Legacy P2 still uses its template
+until the compatibility work is complete.
+
+Set a gate's `action` to `staging_deploy`, `private_preview`, `send`,
+`publish`, `dns` or `deploy`. Each requires its own owner approval,
+passing tests and independent T05 reviewer evidence for the current
+revision. Approval alone performs no action. A trusted host calls
+`promote_to_staging` or `create_private_preview` to record intent and
+verify the tree before publication under the approval ID. Replay checks
+the existing tree. For the remaining actions, `authorize_external_action`
+only records authorization. No provider is contacted.
+
 ## Step 5 snapshots and gates
 
 Use the same trusted workspace opt-in as step 4. Put a snapshot declaration
@@ -46,8 +71,7 @@ current evidence. A successful sibling cannot mask a failed branch.
 Independent review is on by default. Both pinned roles
 must be known and different unless the workflow sets `independent` to
 false. The review actor's display name never establishes independence.
-The trusted host can record review evidence. Automatic reviewer completion
-ingestion is step 6.
+The trusted host can record review evidence outside T05 reviewer jobs. See step 6 for automatic reviewer evidence.
 
 Use `ember run approvals` to inspect the revision, generation, prompt and
 attempt. Use `ember run decide REQUEST_ID allow` or replace `allow` with
@@ -106,7 +130,7 @@ visible through the list APIs and legacy `approval_for` lookup.
 
 The graph host pins evidence to a run, node, branch and attempt. It reads
 the role from the active attempt and rejects writes after a retry or new
-snapshot. Trusted reviewer completions follow in step 6.
+snapshot. See step 6 for trusted reviewer completions.
 
 ## Step 2 compatibility
 

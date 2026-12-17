@@ -366,6 +366,12 @@ fn generic_chunks(ctx: &RouteContext) -> ChunkVec {
         {
             return write_file_chunks(ctx, path);
         }
+        if ctx.last_user.contains("T05_REVIEW_FAIL") {
+            return ctx.tool_call_chunks(
+                "complete_node",
+                serde_json::json!({"port":"fail","summary":"Review found defects","outputs":{}}),
+            );
+        }
         let outputs = if ctx.last_user.contains("T05_COMPLETE") {
             Some(serde_json::json!({"tasks":["one","two"]}))
         } else if ctx.last_user.contains("T05_INVALID") {

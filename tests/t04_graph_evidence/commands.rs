@@ -581,3 +581,6 @@ async fn evidence_workspace_is_private_before_the_shell_starts() {
 
 #[path = "gates.rs"]
 mod gates;
+
+#[path = "rework.rs"]
+mod rework;

@@ -11,12 +11,20 @@ pub(crate) fn evaluate(
     let Some(artifact) = graph::artifact_on(conn, key.run_id)? else {
         return Ok(None);
     };
-    for requirement in &config.requires {
+    // Action gates cannot opt out of either P2 check.
+    let requirements = if config.action.is_some() {
+        &[GateRequirement::TestPass, GateRequirement::ReviewPass][..]
+    } else {
+        &config.requires
+    };
+    for requirement in requirements {
         let (kind, independent) = match requirement {
             GateRequirement::TestPass => ("test", false),
-            GateRequirement::ReviewPass => ("review", config.independent),
+            GateRequirement::ReviewPass => {
+                ("review", config.action.is_some() || config.independent)
+            }
         };
-        if !satisfied(conn, key, kind, independent)? {
+        if !satisfied(conn, key, kind, independent, config.action.is_some())? {
             return Ok(None);
         }
     }
@@ -31,6 +39,7 @@ fn satisfied(
     key: Attempt<'_>,
     kind: &str,
     independent: bool,
+    action: bool,
 ) -> rusqlite::Result<bool> {
     conn.query_row(
         "WITH RECURSIVE visible(branch_id,passed) AS (
@@ -41,7 +50,7 @@ fn satisfied(
             JOIN branch_tokens b USING(group_id,run_id)
             WHERE g.run_id=?1 AND b.status IN ('succeeded','failed')
         ), current AS (
-            SELECT e.node_key,e.branch_id,e.run_id,e.attempt,e.status,e.role,e.exit_code,
+            SELECT e.node_key,e.branch_id,e.run_id,e.attempt,e.status,e.role,e.exit_code,e.actor,
               a.role AS producer,
               row_number() OVER (PARTITION BY e.node_key,e.branch_id ORDER BY e.id DESC) AS rank
             FROM workflow_evidence e JOIN run_artifacts a USING(run_id)
@@ -52,6 +61,12 @@ fn satisfied(
         )
         SELECT count(*)>0 AND count(*)=count(CASE WHEN
             e.status='pass' AND (?3!='test' OR e.exit_code=0)
+            AND (NOT ?5 OR ?3!='review' OR (
+                e.role='reviewer' AND n.role=e.role AND n.thread_id=e.actor
+                AND n.port='ok' AND n.status='succeeded' AND EXISTS (
+                    SELECT 1 FROM workflow_agent_jobs j WHERE j.run_id=n.run_id
+                    AND j.node_key=n.node_key AND j.branch_id=n.branch_id
+                    AND j.attempt=n.attempt AND j.state='settled')))
             AND (NOT ?4 OR (length(trim(e.role))>0 AND length(trim(producer))>0 AND e.role!=producer))
             AND NOT EXISTS(SELECT 1 FROM visible v WHERE v.branch_id=e.branch_id AND NOT v.passed)
             AND n.status IN ('running','succeeded')
@@ -60,16 +75,17 @@ fn satisfied(
             THEN 1 END)
         FROM current e LEFT JOIN node_runs n USING(run_id,node_key,branch_id,attempt)
         WHERE e.rank=1",
-        params![key.run_id,key.branch_id,kind,independent], |r| r.get(0))
+        params![key.run_id,key.branch_id,kind,independent,action], |r| r.get(0))
 }
 
 pub(crate) fn approve_on(
     conn: &Connection,
     key: Attempt<'_>,
     revision: &Revision,
+    config: &GateConfig,
     approver: &str,
 ) -> Result<(), GraphError> {
-    graph::approve_on(conn, key, revision, "gate", approver).map(|_| ())
+    graph::approve_on(conn, key, revision, config.approval_action(), approver).map(|_| ())
 }
 
 // A waiting owner must never be required to resolve an obsolete request.
