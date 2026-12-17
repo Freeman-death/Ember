@@ -4,7 +4,11 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-Verified against `development` at `4192a26` on 2026-12-16.
+Verified against `development` at `17d7045` on 2026-12-17.
+The source inventory grew from 353 test annotations at `v0.2.0` to 824.
+Count each revision with `git grep -E '^ *#\[(tokio::)?test' <rev> -- '*.rs' | wc -l`.
+Runtime counts vary by feature and platform. The #122 native gate passed
+722 default tests and 806 with security enabled.
 
 - [ ] Add `ember profile create` and `ember profile edit` for local prompt profiles ([PR #114](https://github.com/Freeman-death/Ember/pull/114)).
 
@@ -26,11 +30,11 @@ a status entry.
 
 ## Current focus
 
-- [T04 step 5](T04-port-p2-gates-evidence.md) is underway on `codex/t04-snapshots-gates`. Capture directory and Git revisions and require current evidence for owner approval.
+- [T04 step 6](T04-port-p2-gates-evidence.md) is under review in [#123](https://github.com/Freeman-death/Ember/pull/123).
 - T19 live evaluation and reports remain tracked by [#106](https://github.com/Freeman-death/Ember/issues/106).
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the outstanding ASCII brand and splash.
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
-- Migrations through 0017 are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
+- Migrations through 0018 (`artifact_epochs`) are registered. Check `MIGRATIONS` in `src/migrate.rs` before assigning another number.
 
 ## Phase 0 — foundations (complete)
 
@@ -132,8 +136,8 @@ and specialist roles start with no granted tools. The combined T05/T19 native ga
 Default prompt storage merged in [PR #62](https://github.com/Freeman-death/Ember/pull/62).
 
 - [x] Migration 0012, versioned role store and rebuilt role/run metadata tables
-- [ ] Land T20 slice 1 with T05 — classify tools and check registry coverage.
-- [ ] Land T20 slice 2 with T05 — propagate trust labels and taint through approval checks.
+- [ ] Land T20 slice 1 before v0.3.0 — classify tools and check registry coverage.
+- [ ] Land T20 slice 2 before v0.3.0 — propagate trust labels and taint through approval checks.
 - [x] Role model/prompts/idempotent import; exact existing prompt seeded as `main`
 - [x] Role-aware prompt/model resolution with explicit unknown-model failure
 - [x] Advertised and runtime tool permission enforcement (built-ins included)
@@ -152,8 +156,12 @@ Independent review passed. T05 now supplies the role and version for reviewer ev
 - [x] Pure extraction to `src/workflow/evidence.rs`; preserve all 20 current P2 tests
 - [x] Migration 0017 and transactional legacy workflow projection merged in [#119](https://github.com/Freeman-death/Ember/pull/119) (`1d1a2b3`).
 - [x] Revision-scoped evidence and approval invalidation merged in [#120](https://github.com/Freeman-death/Ember/pull/120) (`2f9cb2f`).
-- [x] Confined command execution and revision-bound test evidence merged in [#121](https://github.com/Freeman-death/Ember/pull/121) (`3aadc19`).
-- [ ] Snapshot declarations + evidence gates and exact revision-bound approvals
+- [x] Confined command execution and revision-bound test evidence merged in [#121](https://github.com/Freeman-death/Ember/pull/121) (`3aadc19`). [CI](https://github.com/Freeman-death/Ember/actions/runs/49954831526) passed with 30 graph tests and 20 P2 tests.
+- [x] Snapshot declarations, evidence gates and exact revision-bound approvals merged in [#122](https://github.com/Freeman-death/Ember/pull/122) (`17d7045`).
+  [CI](https://github.com/Freeman-death/Ember/actions/runs/50055322932) passed. The 52 graph tests include
+  `approval_survives_restart_and_binds_exact_attempt_and_generation`,
+  `identical_snapshot_invalidates_pending_and_queued_gate_decisions` and
+  `failed_branch_cannot_be_masked_by_another_test_pass`. All 20 P2 tests passed.
 - [ ] Consume T05 reviewer evidence; guarded rework; safe promotion/external records
 - [ ] Deprecation-warning legacy CLI wrappers through `user.command` events
 - [ ] Port all 20 P2 tests without weakening, then remove `stage_template()`
@@ -188,11 +196,20 @@ migration versions only after rebasing.
 - [ ] T11 — GitHub tools and webhooks (depends T03)
 - [ ] T12 — channel layer: outbox, inbound commands, identities (depends T01/T03)
 - [ ] T13 — Telegram two-way adapter (depends T12)
-- [ ] [T20](T20-agent-safety.md) — finish safety controls before unattended T08, T11 or T13 use.
+- [ ] [T20](T20-agent-safety.md) — credential broker. Unattended T08, T11 and T13 use waits for T20.
+- [ ] T20 — egress policy
+- [ ] T20 — tripwires
+- [ ] T20 — `/halt`
 - [ ] [T19](T19-evaluation-harness.md) — live evaluation tier after T05, T04, T07 and remaining T20 controls.
 - [ ] T14 — evolve mode: per-agent settings and `/evolve` control (depends T05)
 - [ ] T15 — evolve engine: reflection, versioned changes, rollback (depends T01/T14/T18)
 - [ ] T16 — visual workflow editor, n8n-style (depends T02/T03)
+- [ ] T00e — dispatcher wakeup
+- [ ] T00e — event retention
+- [ ] T00e — async database access
+- [ ] T00e — silent-failure policy
+- [ ] T00e — sleep-poll removal
+- [ ] T00e — benchmarks
 - [ ] Remove the `ember-ingress` compatibility wrapper only after its full
       compatibility release (separate issue; not part of #26)
 
