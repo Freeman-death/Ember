@@ -19,7 +19,7 @@ struct Work {
     outputs: BTreeMap<String, Value>,
 }
 
-fn execution_key(run_id: &str, a: &NodeAttempt) -> Result<String, WorkflowRunError> {
+pub(super) fn execution_key(run_id: &str, a: &NodeAttempt) -> Result<String, WorkflowRunError> {
     Ok(format!(
         "workflow:execution:v1:{}",
         serde_json::to_string(&(run_id, a))?
@@ -59,11 +59,41 @@ impl Db {
             tx.commit()?;
             work
         };
+        if let NodeConfig::Gate(cfg) = &work.config {
+            if self.command_workspace.is_some() {
+                let db = self.clone();
+                let cfg = cfg.clone();
+                return tokio::task::spawn_blocking(move || {
+                    gates::run(&db, &work.attempt.run_id, &a, &cfg, now)
+                })
+                .await
+                .map_err(|_| WorkflowRunError::InvalidTransition)?;
+            }
+        }
         if matches!(work.config, NodeConfig::Command(_)) && self.command_workspace.is_some() {
             let db = self.clone();
             return tokio::task::spawn_blocking(move || commands::run(&db, &a, &work, key, now))
                 .await
                 .map_err(|_| WorkflowRunError::InvalidTransition)?;
+        }
+        if work.config.snapshot().is_some()
+            && matches!(
+                work.config,
+                NodeConfig::Split(_) | NodeConfig::Foreach(_) | NodeConfig::Join(_)
+            )
+        {
+            return self.publish_result(
+                &a,
+                &work,
+                key,
+                |_, _| {
+                    Ok(Ok(StartOutcome::Completed {
+                        port: String::new(),
+                        output: work.input.clone(),
+                    }))
+                },
+                now,
+            );
         }
         let ctx = RunCtx {
             input: &work.input,
@@ -128,7 +158,7 @@ impl Db {
     }
 }
 
-fn eligible(
+pub(super) fn eligible(
     conn: &Connection,
     id: &str,
     a: &NodeAttempt,
@@ -189,7 +219,7 @@ fn prepare(
     let mut outputs = BTreeMap::new();
     if let NodeConfig::Condition(cfg) = &config {
         if let Some(name) = producer(cfg.expression.left())? {
-            if let Some(value) = lookup(conn, &attempt, name)? {
+            if let Some(value) = lookup(conn, &attempt.run_id, &attempt.branch_id, name)? {
                 outputs.insert(name.to_owned(), value);
             }
         }
@@ -205,9 +235,10 @@ fn prepare(
 
 // Prefer the latest local attempt, including failures (missing output).
 // A child may see its parent's pre-fork history but never a sibling's.
-fn lookup(
+pub(super) fn lookup(
     conn: &Connection,
-    a: &NodeRunRecord,
+    id: &str,
+    branch: &str,
     name: &str,
 ) -> Result<Option<Value>, WorkflowRunError> {
     let raw: Option<String> = conn
@@ -219,7 +250,7 @@ fn lookup(
            JOIN branch_groups g USING(run_id,group_id)
            WHERE b.run_id=?1 AND b.branch_id=?3))
          ORDER BY (n.branch_id=?3) DESC,n.attempt DESC LIMIT 1",
-            params![a.run_id, name, a.branch_id],
+            params![id, name, branch],
             |r| r.get(0),
         )
         .optional()?

@@ -81,10 +81,19 @@ fn active_role(
     key: Attempt<'_>,
     allow_waiting: bool,
 ) -> Result<Option<String>, GraphError> {
+    role_on(conn, key, allow_waiting, false)
+}
+
+fn role_on(
+    conn: &Connection,
+    key: Attempt<'_>,
+    allow_waiting: bool,
+    settling: bool,
+) -> Result<Option<String>, GraphError> {
     conn.query_row(
         "SELECT n.role FROM node_runs n JOIN runs r USING(run_id)
          WHERE n.run_id=?1 AND n.node_key=?2 AND n.branch_id=?3 AND n.attempt=?4
-         AND n.status='running' AND (r.status='running' OR (?5 AND r.status='waiting_input'))
+         AND n.status='running' AND (r.status='running' OR (?5 AND r.status='waiting_input') OR (?6 AND r.status='paused'))
          AND NOT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id=?1)
          AND NOT EXISTS(SELECT 1 FROM node_runs WHERE run_id=?1 AND node_key=?2
                          AND branch_id=?3 AND attempt>?4)",
@@ -93,7 +102,7 @@ fn active_role(
             key.node_key,
             key.branch_id,
             key.attempt,
-            allow_waiting
+            allow_waiting,settling
         ],
         |r| r.get(0),
     )
@@ -180,8 +189,45 @@ pub fn snapshot(
     }
     let mut conn = db.lock()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let role = active_role(&tx, key, false)?;
-    if generation(&tx, key.run_id)? != expected_generation {
+    let revision = install(
+        &tx,
+        key,
+        expected_generation,
+        &SnapshotMetadata {
+            hash,
+            manifest,
+            source: source.to_owned(),
+            path: staged.path().to_owned(),
+        },
+        false,
+    )?;
+    tx.commit()?;
+    let _ = staged.keep();
+    Ok(revision)
+}
+
+pub(crate) struct SnapshotMetadata {
+    pub hash: String,
+    pub manifest: String,
+    pub source: PathBuf,
+    pub path: PathBuf,
+}
+
+pub(crate) fn install(
+    tx: &Connection,
+    key: Attempt<'_>,
+    expected_generation: i64,
+    snapshot: &SnapshotMetadata,
+    settling: bool,
+) -> Result<Revision, GraphError> {
+    let SnapshotMetadata {
+        hash,
+        manifest,
+        source,
+        path,
+    } = snapshot;
+    let role = role_on(tx, key, settling, settling)?;
+    if generation(tx, key.run_id)? != expected_generation {
         return Err(GraphError::Stale);
     }
     tx.execute(
@@ -196,17 +242,19 @@ pub fn snapshot(
        params![
             key.run_id, hash, manifest,
             source.to_str().ok_or(GraphError::Invalid)?,
-            staged.path().to_str().ok_or(GraphError::Invalid)?,
+            path.to_str().ok_or(GraphError::Invalid)?,
             key.node_key, key.branch_id, key.attempt, role, now_unix(),
         ],
     )?;
-    let generation = generation(&tx, key.run_id)?;
+    let generation = generation(tx, key.run_id)?;
     if generation <= expected_generation {
         return Err(GraphError::Stale);
     }
-    tx.commit()?;
-    let _ = staged.keep();
-    Ok(Revision { hash, generation })
+    crate::workflow::gate::wake_pending(tx, key.run_id)?;
+    Ok(Revision {
+        hash: hash.clone(),
+        generation,
+    })
 }
 
 pub fn current_artifact(db: &Db, run_id: &str) -> Result<Option<Artifact>, GraphError> {
@@ -247,6 +295,7 @@ fn write(
     let mut conn = db.lock()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = write_on(&tx, key, revision, false, insert)?;
+    crate::workflow::gate::wake_pending(&tx, key.run_id)?;
     tx.commit()?;
     Ok(id)
 }
@@ -330,7 +379,7 @@ pub(crate) fn record_test_on(
     {
         return Err(GraphError::Invalid);
     }
-    write_on(conn, key, revision, true, |tx, role| {
+    let id = write_on(conn, key, revision, true, |tx, role| {
         tx.execute(
             "INSERT INTO workflow_evidence(run_id,stage_key,node_key,branch_id,attempt,role,
          revision_hash,created_at,kind,status,command,exit_code,log_path,log_hash)
@@ -354,7 +403,9 @@ pub(crate) fn record_test_on(
                 result.log_hash
             ],
         )
-    })
+    })?;
+    crate::workflow::gate::wake_pending(conn, key.run_id)?;
+    Ok(id)
 }
 
 pub fn approve(
@@ -364,10 +415,24 @@ pub fn approve(
     action: &str,
     approver: &str,
 ) -> Result<i64, GraphError> {
+    let mut conn = db.lock()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = approve_on(&tx, key, revision, action, approver)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub(crate) fn approve_on(
+    conn: &Connection,
+    key: Attempt<'_>,
+    revision: &Revision,
+    action: &str,
+    approver: &str,
+) -> Result<i64, GraphError> {
     if action.trim().is_empty() || approver.trim().is_empty() {
         return Err(GraphError::Invalid);
     }
-    write(db, key, revision, |tx, role| {
+    write_on(conn, key, revision, true, |tx, role| {
         tx.execute(
             "INSERT INTO workflow_approvals(run_id,stage_key,node_key,branch_id,attempt,role,
          revision_hash,created_at,action,approver)

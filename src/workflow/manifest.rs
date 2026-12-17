@@ -160,16 +160,45 @@ pub(crate) fn test_workspace(
     revision: &str,
 ) -> std::io::Result<(tempfile::TempDir, cap_std::fs::Dir)> {
     use cap_std::{ambient_authority, fs::Dir};
-    use sha2::{Digest, Sha256};
-    use std::io::{self, ErrorKind};
-
-    let invalid = || io::Error::from(ErrorKind::InvalidData);
     let src = Dir::open_ambient_dir(snapshot, ambient_authority())?;
     let temp = private_directory().tempdir()?;
     let dst = Dir::open_ambient_dir(temp.path(), ambient_authority())?;
+    let expected = revision
+        .strip_prefix("git:")
+        .and_then(|v| v.split_once(':'))
+        .map_or(revision, |(_, hash)| hash);
+    if revision_hash(&copy_manifest(&src, &dst, false, None)?) != expected {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok((temp, dst))
+}
+
+pub(super) fn copy_manifest(
+    src: &cap_std::fs::Dir,
+    dst: &cap_std::fs::Dir,
+    git: bool,
+    forbidden: Option<&cap_std::fs::Metadata>,
+) -> std::io::Result<Vec<ManifestEntry>> {
+    use cap_fs_ext::{FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+    use cap_std::fs::OpenOptions;
+    use sha2::{Digest, Sha256};
+    use std::io::{self, ErrorKind};
+    let invalid = || io::Error::from(ErrorKind::InvalidData);
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let destination = dst.dir_metadata()?;
     let mut pending = vec![PathBuf::from(".")];
     let mut manifest = Vec::new();
     while let Some(dir) = pending.pop() {
+        if let Some(data) = forbidden {
+            let current = src.metadata(&dir)?;
+            if [data, &destination]
+                .iter()
+                .any(|blocked| current.dev() == blocked.dev() && current.ino() == blocked.ino())
+            {
+                return Err(invalid());
+            }
+        }
         for entry in src.read_dir(&dir)? {
             let entry = entry?;
             let path = dir.join(entry.file_name());
@@ -181,13 +210,19 @@ pub(crate) fn test_workspace(
             if name.contains('\\') {
                 return Err(invalid());
             }
+            if git && name == ".git" {
+                continue;
+            }
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 pending.push(path);
             } else if kind.is_file() {
                 // Empty directories are absent from the revision manifest.
                 dst.create_dir_all(path.parent().ok_or_else(invalid)?)?;
-                let mut file = src.open(&path)?;
+                let mut file = src.open_with(&path, &options)?;
+                if !file.metadata()?.is_file() {
+                    return Err(invalid());
+                }
                 let mut copy = dst.create(&path)?;
                 let size = io::copy(&mut file, &mut copy)?;
                 #[cfg(unix)]
@@ -195,6 +230,9 @@ pub(crate) fn test_workspace(
                     use cap_std::fs::{Permissions, PermissionsExt};
                     let mode = file.metadata()?.permissions().mode();
                     copy.set_permissions(Permissions::from_mode(0o600 | (mode & 0o100)))?;
+                }
+                if forbidden.is_some() {
+                    copy.sync_all()?;
                 }
                 drop(copy);
                 let mut hash = Sha256::new();
@@ -210,8 +248,8 @@ pub(crate) fn test_workspace(
         }
     }
     manifest.sort_by(|a, b| a.path.cmp(&b.path));
-    if manifest.is_empty() || revision_hash(&manifest) != revision {
+    if manifest.is_empty() {
         return Err(invalid());
     }
-    Ok((temp, dst))
+    Ok(manifest)
 }

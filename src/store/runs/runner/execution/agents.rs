@@ -32,7 +32,7 @@ fn render(conn: &Connection, work: &Work, template: &str) -> ResultOf<Option<Str
                 |_| Ok(None),
             )?,
             path => reference(&format!("{{{{{path}}}}}"), &work.run_input, |key| {
-                lookup(conn, &work.attempt, key)
+                lookup(conn, &work.attempt.run_id, &work.attempt.branch_id, key)
             })?,
         };
         match value {

@@ -134,6 +134,7 @@ pub struct Db {
     conn: Arc<Mutex<Connection>>,
     pub path: std::path::PathBuf,
     pub(crate) command_slots: Option<Arc<tokio::sync::Semaphore>>,
+    pub(crate) command_data_path: Option<std::path::PathBuf>,
     pub(crate) command_workspace: Option<Arc<(cap_std::fs::Dir, cap_std::fs::Dir)>>,
     /// Provider usage captured at `StreamChunk::Final`, keyed by thread,
     /// waiting for the assistant message insert that owns its `ord`.
@@ -334,6 +335,7 @@ impl Db {
         data_dir: &Path,
     ) -> std::io::Result<Self> {
         use cap_std::{ambient_authority, fs::Dir};
+        self.command_data_path = Some(data_dir.canonicalize()?);
         self.command_workspace = Some(Arc::new((
             Dir::open_ambient_dir(workspace, ambient_authority())?,
             Dir::open_ambient_dir(data_dir, ambient_authority())?,
@@ -359,6 +361,7 @@ impl Db {
         crate::migrate::run(&mut conn)?;
         crate::agent::roles::seed_roles(&mut conn)?;
         Ok(Db {
+            command_data_path: None,
             command_workspace: None,
             command_slots: None,
             conn: Arc::new(Mutex::new(conn)),

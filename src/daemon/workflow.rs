@@ -42,6 +42,14 @@ impl EventHandler for WorkflowHandler {
             | "run.escalated"
             | "run.budget_paused" => return Ok(HandlerOutcome::Done),
             "node.ready" => ctx.db.dispatch_workflow_ready(ev.id, now).await,
+            "node.completed" if ctx.db.command_workspace.is_some() => {
+                // Copying a declared snapshot can include Git and large files.
+                let db = ctx.db.clone();
+                let id = ev.id;
+                tokio::task::spawn_blocking(move || db.apply_workflow_event(id, now))
+                    .await?
+                    .map(|_| HandlerOutcome::Done)
+            }
             _ => ctx
                 .db
                 .apply_workflow_event(ev.id, now)
