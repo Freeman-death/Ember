@@ -60,7 +60,13 @@ pub fn cursor_position(app: &App, area: Rect) -> Option<(u16, u16)> {
 
 /// Displayed clock-dependent text used to invalidate an otherwise unchanged frame.
 pub fn waiting_label(app: &App) -> Option<String> {
-    app.waiting_elapsed().map(fmt_waiting)
+    app.waiting_elapsed().map(|d| {
+        format!(
+            "{} thinking {}",
+            crate::ascii::Glyph::thinking_at(d, app.unicode),
+            fmt_waiting(d)
+        )
+    })
 }
 
 pub(super) fn fmt_waiting(d: std::time::Duration) -> String {
@@ -120,9 +126,12 @@ pub(super) fn bottom_line(
             pal.white_bold(),
         )]);
     }
+    if let Some(state) = app.state_segment() {
+        segments.push(vec![Span::styled(state, pal.white())]);
+    }
     // §4 waiting TTFT timer (absent once first content arrives).
     if let Some(wait) = waiting {
-        segments.push(vec![Span::styled(format!("thinking {wait}"), pal.muted())]);
+        segments.push(vec![Span::styled(wait.to_owned(), pal.muted())]);
     }
     // §4 TPS: provider-reported only; absent otherwise (never filler).
     if let Some(tps) = app.last_tps {
@@ -175,7 +184,7 @@ fn compact_bottom_line(
     width: u16,
 ) -> Line<'static> {
     let status = if let Some(wait) = waiting {
-        format!("thinking {wait}")
+        wait.to_owned()
     } else if let Some(limit) = app.context_limit {
         format!(
             "ctx {}%",

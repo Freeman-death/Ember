@@ -225,7 +225,7 @@ async fn try_attach_tui(config: &AppConfig) -> Option<i32> {
         return None;
     }
     match ember::daemon::client::probe_session(&socket).await {
-        Ok(_) => Some(tui_client::run_tui_client(&socket).await),
+        Ok(_) => Some(tui_client::run_tui_client(&socket, config.fake_model).await),
         Err(ember::daemon::client::ClientError::NotRunning)
         | Err(ember::daemon::client::ClientError::Connect) => {
             eprintln!(

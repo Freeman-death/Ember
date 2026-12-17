@@ -69,10 +69,19 @@ fn approval_diff_lines(view: &crate::tui::app::ApprovalView) -> Vec<String> {
     out
 }
 
-fn approval_rows(view: &ApprovalView, pal: Palette, inner_w: usize) -> Vec<Line<'static>> {
+fn approval_rows(
+    unicode: bool,
+    view: &ApprovalView,
+    pal: Palette,
+    inner_w: usize,
+) -> Vec<Line<'static>> {
     let target = approval_target(view);
     let mut rows: Vec<Line<'static>> = Vec::new();
-    let line1 = format!("approve {}?", view.tool);
+    let line1 = format!(
+        "{} approve {}?",
+        crate::ascii::Glyph::Approval.as_str(unicode),
+        view.tool
+    );
     rows.push(Line::from(Span::styled(line1, pal.white())));
     let line2 = target.map_or_else(
         || format!("tool: {}", view.tool),
@@ -286,7 +295,7 @@ pub(super) fn render_approval(buf: &mut Buffer, area: Rect, pal: Palette, app: &
     }
     let outer_w = usize::from(area.width).saturating_sub(8);
     let inner_w = outer_w.saturating_sub(4);
-    let rows = approval_rows(view, pal, inner_w);
+    let rows = approval_rows(app.unicode, view, pal, inner_w);
     let dlg_h = rows.len() + 2;
     let diff_h: usize = approval_diff_lines(view)
         .iter()

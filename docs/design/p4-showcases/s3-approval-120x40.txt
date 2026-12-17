@@ -6,7 +6,7 @@
   src/agent.rs
 
     ┌──────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-    │ approve write?  src/agent.rs                                                                                 │
+    │ ▲ approve write?                                                                                             │
     │ tool: write   path: src/agent.rs                                                                             │
     │ args: {"path": "src/agent.rs",                                                                               │
     │   "content": "let cfg = load().ok_or(eyre!(\"no config\"))?;"}                                               │

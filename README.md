@@ -500,3 +500,10 @@ non-zero on any missing/blank shot (T11), and `--verify` re-checks
 an existing capture set.
 
 License: Apache-2.0 (matching upstream Infinity).
+
+### Interactive startup
+
+The TUI plays a brief monochrome coal animation. Press any key to skip
+or set `EMBER_NO_SPLASH=1` to disable it. Fake sessions, `NO_COLOR`,
+`--once` and non-terminal output skip it. Brand glyphs use ASCII in
+non-UTF-8 locales.

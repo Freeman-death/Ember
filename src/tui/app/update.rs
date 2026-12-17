@@ -29,7 +29,10 @@ impl super::App {
                 ttft,
                 stream,
             } => self.on_round_finished(usage, ttft, stream),
-            UiEvent::TurnFinished => self.on_turn_finished(),
+            UiEvent::TurnFinished => {
+                self.done_at = Some(self.clock.now());
+                self.on_turn_finished();
+            }
             UiEvent::ProfilesUnavailable => {
                 if matches!(self.overlay, Some(Overlay::Profiles { .. })) {
                     self.overlay = None;
@@ -57,6 +60,7 @@ impl super::App {
             }
             UiEvent::SessionHistory(messages) => self.replace_history(messages),
             UiEvent::TurnFailed(message) => {
+                self.error_at = Some(self.clock.now());
                 if self.input.is_empty() {
                     self.input = self.submitted_prompt.take().unwrap_or_default();
                     self.cursor = self.input.len();
