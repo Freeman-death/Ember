@@ -1,5 +1,9 @@
-//! Workflow briefs can contain arbitrary upstream model output. Conservatively
-//! treat every attempt as tainted, even across restarts and downstream edges.
+//! Trust labels, durable provenance and exact-call capability narrowing.
+mod gate;
+pub(crate) mod trust;
+pub(crate) use gate::authorize;
+#[cfg(test)]
+mod offline;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
     ReadLocal,

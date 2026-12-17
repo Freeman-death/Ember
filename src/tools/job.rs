@@ -268,7 +268,9 @@ impl Tool<ChannelSender> for DelayedJobTool {
             "run_delayed_job {}",
             serde_json::to_string(&args).unwrap_or_default()
         );
-        if let Err(denial) = self.approver.approve_bound_result(
+        if let Err(denial) = crate::safety::authorize(
+            &self.db,
+            self.approver.as_ref(),
             "run_delayed_job",
             &summary,
             &thread_id,

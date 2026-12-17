@@ -5,6 +5,42 @@
 - **Naming:** code lives in `src/safety/`. It is **not** the frozen P5–P7 "security mode" (`src/security*.rs`), which is a different product feature. Do not touch frozen code.
 - **Repo rules that apply:** agent.md 7, 8, 9, 10 (confinement, env allowlist, fail closed), 16, 17, 19, 23
 
+## v0.3.0 implementation and offline verification
+
+The [tool catalog and trust rules](../WORKFLOW-TOOLS.md) cover interactive,
+worker and workflow tools. Migration 0019 adds provenance tables for
+messages, threads, workflow briefs and snapshot generations. Message
+appends, child creation and snapshot publication record trust in their
+existing transactions. A resumed thread also checks its ancestors,
+including pre-upgrade histories. Raw issue fields taint workflow attempts.
+A fresh node can use an extracted numeric issue ID without carrying the
+issue body into its context. Free text, including a string in JSON,
+cannot clear taint. Missing tool metadata at result ingestion is untrusted.
+
+While tainted, a network, exec, external action, secret-bearing or memory
+write requires an interactive, exact-call decision with a reason. Lacking
+an owner channel denies access. All exec is treated as network-capable.
+Workflow roles remain restricted to the existing allowlist and local
+write broker. Unattended approval stays disabled.
+
+The offline Rust fixtures run in default CI alongside the T19 manifest
+suite, which prohibits agent and shell nodes. Run them with
+
+```sh
+cargo test --locked --lib safety::offline
+cargo test --locked --test t03_runner execution::agent_execution::safety_extracted_issue_number_stays_clean_but_raw_text_survives_daemon_restart -- --exact
+cargo test --locked --lib safety::tests
+```
+
+The adversarial cases use a scripted read of hostile issue text, exercise
+networked shell and push at the approval boundary without invoking them,
+and verify a denied memory write leaves no row. Other cases check a
+fresh child, tainted snapshot propagation, restart, legacy histories,
+store failure, numeric extraction and TUI decision binding. The gate
+cannot infer whether owner-pasted text came from an outside source.
+Network isolation, credentials, policy tables and tripwires remain later
+slices.
+
 ## Summary
 
 Make unattended agents safe against the two failures that matter most once

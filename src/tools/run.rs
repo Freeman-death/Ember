@@ -92,10 +92,15 @@ impl RunTool {
         if self.id.name() != "run_status" {
             let summary = args.to_string();
             if summary.len() > 4096
-                || self
-                    .approver
-                    .approve_bound_result(self.id.name(), &summary, thread, id)
-                    .is_err()
+                || crate::safety::authorize(
+                    &self.db,
+                    self.approver.as_ref(),
+                    self.id.name(),
+                    &summary,
+                    thread,
+                    id,
+                )
+                .is_err()
             {
                 return Err("run action denied");
             }

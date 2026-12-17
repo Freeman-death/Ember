@@ -38,6 +38,7 @@ pub struct Revision {
 
 #[derive(Debug)]
 pub struct Artifact {
+    pub tainted: bool,
     pub revision: Revision,
     pub role: Option<String>,
     pub node_key: String,
@@ -258,6 +259,7 @@ pub(crate) fn install(
     if generation <= expected_generation {
         return Err(GraphError::Stale);
     }
+    crate::safety::trust::snapshot(tx, key.run_id, generation)?;
     crate::workflow::gate::wake_pending(tx, key.run_id)?;
     Ok(Revision {
         hash: hash.clone(),
@@ -273,12 +275,14 @@ pub(crate) fn artifact_on(conn: &Connection, run_id: &str) -> Result<Option<Arti
     Ok(conn
         .query_row(
             "SELECT artifact_revision,generation,role,node_key,branch_id,attempt,
-                artifact_snapshot
+                artifact_snapshot,COALESCE(t.tainted,1)
          FROM run_artifacts JOIN run_artifact_epochs USING(run_id)
+         LEFT JOIN artifact_trust t USING(run_id,generation)
          WHERE run_id=?1 AND NOT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id=?1)",
             [run_id],
             |r| {
                 Ok(Artifact {
+                    tainted: r.get(7)?,
                     revision: Revision {
                         hash: r.get(0)?,
                         generation: r.get(1)?,

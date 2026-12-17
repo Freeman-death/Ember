@@ -311,6 +311,18 @@ impl DaemonApprover {
 }
 
 impl Approver for DaemonApprover {
+    fn interactive(&self) -> Option<Box<dyn Approver>> {
+        if self.mode != "deny" {
+            Some(Box::new(Self {
+                mode: "ask".into(),
+                audit_path: self.audit_path.clone(),
+                hub: self.hub.clone(),
+            }))
+        } else {
+            None
+        }
+    }
+
     fn approve(&self, tool: &str, summary: &str) -> Decision {
         let decision = match self.mode_decision() {
             Some(d) => d,

@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 type Tools = Vec<Box<dyn Tool<ChannelSender>>>;
 
-fn check(tools: Tools, expected: &[&str]) {
+fn check(tools: &Tools, expected: &[&str]) {
     let names = tools.iter().map(|t| t.name()).collect::<BTreeSet<_>>();
     assert_eq!(names.len(), tools.len(), "duplicate runtime registration");
     assert_eq!(names.len(), expected.len());
@@ -49,7 +49,7 @@ fn upstream_builtin_names_match_the_catalog() {
         }),
         Box::new(SleepUntilEventOrInputTool),
     ];
-    check(tools, BUILTINS);
+    check(&tools, BUILTINS);
 }
 
 #[test]
@@ -68,9 +68,9 @@ fn root_worker_and_workflow_registries_are_classified() {
             tokio::sync::mpsc::unbounded_channel().0,
         )
     };
-    check(root(), TOOL_NAMES);
+    check(&root(), TOOL_NAMES);
     check(
-        worker_tools(&ws, &approver, &db, 40),
+        &worker_tools(&ws, &approver, &db, 40),
         &["read", "list", "search"],
     );
     let mut role = db.active_agent_role("reviewer").unwrap().unwrap();
@@ -79,7 +79,7 @@ fn root_worker_and_workflow_registries_are_classified() {
         serde_json::json!({"fs":{"read":["**"],"write":["**"]},"approvals":{"write_local":"ask"}})
             .to_string();
     check(
-        workflow_tools(root(), &db, "thread", &role, &ws),
+        &workflow_tools(root(), &db, "thread", &role, &ws),
         &["read", "list", "search", "write", "edit", "complete_node"],
     );
     assert_eq!(metadata("complete_node"), Some((Class::WriteLocal, false)));

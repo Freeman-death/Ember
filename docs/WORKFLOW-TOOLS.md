@@ -33,8 +33,8 @@ It rejects multiply linked files. Other glob syntax grants nothing.
 Edit also requires read access. The optional tool call budget includes
 completion attempts, including rejected outputs.
 
-All workflow briefs are treated as potentially tainted, including retries
-and results propagated through fan-out. File tool responses are delimited
+All workflow writes require owner review, including retries and results
+propagated through fan-out. File tool responses are delimited
 as untrusted input. Shell, child creation, external actions and persistent
 memory changes are unavailable to workflow roles. Writes and edits require
 an exact-call approval from the owner. No unattended grants are supported.
@@ -55,3 +55,29 @@ wrappers inherit the wrapped identifier. Completion and thread coordination
 are local protocol writes. When upgrading the agent core, compare its
 injected built-ins with the six concrete constructors exercised by
 `upstream_builtin_names_match_the_catalog`.
+
+## Context trust
+
+Ember records message provenance as `owner`, `workflow`, `local_tool` or
+`external_untrusted` in the same transaction as each message. A read from a
+local file can introduce hostile issue text. Tool results follow their
+registered producer flag. Unknown results, child reports and older tool
+histories with no provenance are treated as untrusted. OpenRouter receives
+tool output in delimiters. These are a prompt hint only.
+
+Taint persists across restarts and flows to children, including fresh
+children. A separate workflow attempt can start clean when its template
+uses only trusted literals and deterministically extracted numbers,
+booleans, nulls or arrays of those values. Interpolated strings and
+nonempty objects are untrusted. Reviewer threads also inherit the
+snapshot's trust for its generation. Missing brief or snapshot provenance
+fails closed.
+
+In tainted contexts, shell and delayed execution, network access,
+external actions, secret-bearing tools and durable memory writes need a
+human decision for each exact call. The prompt includes the reason,
+arguments, caller and call ID. An unattended or disconnected transport
+denies the request, even under an allow policy. Explicit deny stays in
+force. Shell commands are all considered network-capable. This control
+does not add an operating-system network sandbox or grant additional tools
+to workflow roles.

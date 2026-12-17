@@ -72,7 +72,10 @@ pub fn all_tools(
         db: db.clone(),
         stop_sender,
     });
-    tools.push(memory::RememberTool { db: db.clone() });
+    tools.push(memory::RememberTool {
+        db: db.clone(),
+        approver: approver.clone(),
+    });
     run::register(&mut tools, db, approver, &data_dir);
     let shell = workflow::WorkflowToolShell {
         db: db.clone(),

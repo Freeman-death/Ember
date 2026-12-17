@@ -158,6 +158,18 @@ impl TuiApprover {
 }
 
 impl Approver for TuiApprover {
+    fn interactive(&self) -> Option<Box<dyn Approver>> {
+        if self.mode != "deny" {
+            Some(Box::new(Self {
+                mode: "ask".into(),
+                audit_path: self.audit_path.clone(),
+                slot: self.slot.clone(),
+            }))
+        } else {
+            None
+        }
+    }
+
     fn approve(&self, tool: &str, summary: &str) -> Decision {
         let decision = match self.mode_decision() {
             Some(d) => d,

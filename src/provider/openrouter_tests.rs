@@ -51,6 +51,10 @@ fn body_conversion_includes_tool_result_and_calls() {
     let msgs = body["messages"].as_array().expect("messages");
     assert_eq!(msgs.len(), 4); // system, user, assistant(toolcall), tool
     assert_eq!(msgs[3]["role"], "tool");
+    assert!(msgs[3]["content"]
+        .as_str()
+        .unwrap()
+        .contains("<untrusted>\nfile body\n</untrusted>"));
     assert_eq!(msgs[3]["tool_call_id"], "c1");
     assert_eq!(msgs[2]["tool_calls"][0]["function"]["name"], "read");
 }

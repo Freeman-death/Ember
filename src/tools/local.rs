@@ -202,8 +202,14 @@ impl LocalTools {
         tool_call_id: &str,
     ) -> Result<(), ApprovalDenial> {
         let summary = format!("{tool} {}", serde_json::to_string(args).unwrap_or_default());
-        self.approver
-            .approve_bound_result(tool, &summary, thread_id, tool_call_id)
+        crate::safety::authorize(
+            &self.db,
+            self.approver.as_ref(),
+            tool,
+            &summary,
+            thread_id,
+            tool_call_id,
+        )
     }
 
     fn do_read(&self, args: &serde_json::Value) -> String {

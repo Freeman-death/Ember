@@ -38,3 +38,14 @@ Do not regenerate expected results from the system under test.
 
 This tier measures deterministic workflow behavior. Live quality scores,
 cost history and report comparisons are outside this slice.
+
+## Offline safety fixtures
+
+Run `cargo test --locked --lib --test t03_runner -- safety` for the
+adversarial cases included in the default CI suite. They use temporary
+databases, scripted providers and local approval channels. The cases cover
+injected issue text, denied shell, push and memory writes, exact-call
+review in the TUI, inherited child and snapshot taint, daemon restart and
+clean extraction of a numeric issue field. These Rust fixtures exercise
+the tool boundary directly because the manifest evaluator forbids tools
+and agents.
