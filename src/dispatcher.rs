@@ -46,6 +46,8 @@ pub const DEFAULT_CLAIM_LIMIT: usize = 32;
 /// What a handler decided for one event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandlerOutcome {
+    /// A bounded worker owns this lease and acknowledges after publication.
+    Deferred,
     Done,
     /// Retry after `after_secs` (0 = store backoff); `reason` becomes
     /// the row's `last_error`.
@@ -299,6 +301,7 @@ async fn handle_and_apply(
         return Some(Applied::Failed);
     };
     match handler.handle(ev, ctx).await {
+        Ok(HandlerOutcome::Deferred) => None,
         Ok(HandlerOutcome::Done) => {
             if db.complete_event(ev.id, now).ok()? {
                 Some(Applied::Done)

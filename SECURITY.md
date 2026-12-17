@@ -89,6 +89,16 @@ inherited unless listed. Because the child environment is the model's
 write target for `shell`, the allowlist is also the boundary for what a
 prompt-injected command can read: keep it minimal.
 
+Graph command nodes require a trusted host. The daemon enables them only
+with `EMBER_WORKFLOW_COMMANDS=1` at startup. Review **all** published
+workflows and who can start or edit them before enabling this option.
+Commands run as the daemon user. Pinning the starting directory prevents
+cwd substitution but does not sandbox shell instructions or restrict
+absolute paths, network access or subprocesses. Never put secrets in
+command text or print them to stdout or stderr. Logs persist locally and
+the tail is visible to downstream nodes. The published workflow's
+`settings.env_allow` extends the child allowlist for its command nodes.
+
 Workflow test commands have an additional wall-clock guard
 (`EMBER_WORKFLOW_TEST_TIMEOUT_SECS`, default 1800s): on timeout the whole
 process group is terminated and failed evidence with exit code `-1` and a

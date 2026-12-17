@@ -25,6 +25,7 @@
 use crate::store::{now_unix, Db, WorkflowRunRecord};
 
 pub mod canonical;
+pub(crate) mod command;
 pub mod def;
 pub mod errors;
 mod evidence;

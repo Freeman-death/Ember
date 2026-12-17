@@ -1,7 +1,9 @@
-//! Evaluate pure built-ins outside the database lock. The reducer alone
+//! Evaluate admitted nodes outside the database lock. The reducer alone
 //! applies the queued result and advances the workflow.
 mod agents;
+mod commands;
 use super::*;
+use crate::dispatcher::HandlerOutcome;
 use crate::store::runs::{node_run_record, NodeRunRecord};
 use crate::workflow::def::NodeConfig;
 use crate::workflow::executors::{ExecutionError, NodeExecutor, RunCtx, StartOutcome};
@@ -15,6 +17,13 @@ struct Work {
     input: Value,
     run_input: Value,
     outputs: BTreeMap<String, Value>,
+}
+
+fn execution_key(run_id: &str, a: &NodeAttempt) -> Result<String, WorkflowRunError> {
+    Ok(format!(
+        "workflow:execution:v1:{}",
+        serde_json::to_string(&(run_id, a))?
+    ))
 }
 
 impl Db {
@@ -33,10 +42,7 @@ impl Db {
             branch_id: branch_id.into(),
             attempt,
         };
-        let key = format!(
-            "workflow:execution:v1:{}",
-            serde_json::to_string(&(run_id, &a))?
-        );
+        let key = execution_key(run_id, &a)?;
         let work = {
             let mut conn = self.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -53,13 +59,19 @@ impl Db {
             tx.commit()?;
             work
         };
+        if matches!(work.config, NodeConfig::Command(_)) && self.command_workspace.is_some() {
+            let db = self.clone();
+            return tokio::task::spawn_blocking(move || commands::run(&db, &a, &work, key, now))
+                .await
+                .map_err(|_| WorkflowRunError::InvalidTransition)?;
+        }
         let ctx = RunCtx {
             input: &work.input,
             run_input: &work.run_input,
             outputs: &work.outputs,
         };
         let outcome = work.config.start(&work.attempt, &ctx).await;
-        self.publish_result(&a, &work, key, outcome, now)
+        self.publish_result(&a, &work, key, |_, _| Ok(outcome), now)
     }
 
     fn publish_result(
@@ -67,7 +79,10 @@ impl Db {
         a: &NodeAttempt,
         work: &Work,
         key: String,
-        outcome: Result<StartOutcome, ExecutionError>,
+        settle: impl FnOnce(
+            &Connection,
+            &mut Value,
+        ) -> Result<Result<StartOutcome, ExecutionError>, WorkflowRunError>,
         now: i64,
     ) -> Result<WorkflowEventApplication, WorkflowRunError> {
         let run_id = &work.attempt.run_id;
@@ -78,7 +93,7 @@ impl Db {
             return Ok(WorkflowEventApplication::Unchanged);
         }
         let mut payload = serde_json::to_value(a)?;
-        let kind = match outcome {
+        let kind = match settle(&tx, &mut payload)? {
             Ok(StartOutcome::Completed { port, output }) => {
                 payload["port"] = Value::String(port);
                 payload["output"] = output;
@@ -138,6 +153,14 @@ fn eligible(
         NodeRunStatus::Running
             if matches!(run.status, RunStatus::Running | RunStatus::WaitingInput) => {}
         _ => return Err(WorkflowRunError::InvalidTransition),
+    }
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM node_runs WHERE run_id=?1 AND node_key=?2
+         AND branch_id=?3 AND attempt>?4)",
+        params![id, a.node_key, a.branch_id, a.attempt],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
     }
     if a.branch_id != "main"
         && !conn.query_row(
@@ -211,19 +234,20 @@ impl Db {
         &self,
         event_id: i64,
         now: i64,
-    ) -> Result<(), WorkflowRunError> {
+    ) -> Result<HandlerOutcome, WorkflowRunError> {
         let event = read_workflow_event(&*self.lock()?, event_id)?;
         let RunnerInput::Attempt(a, AttemptEvent::Ready) = event.input else {
             return Err(WorkflowRunError::InvalidEvent);
         };
         let id = &event.run_id;
         self.apply_event(event_id, now, true)?;
-        let (status, paused, active) = self
+        let (status, paused, active, command) = self
             .lock()?
             .query_row(
                 "SELECT n.status, r.status='paused', r.status IN ('running','waiting_input')
-             AND (n.branch_id='main' OR b.status='active')
+             AND (n.branch_id='main' OR b.status='active'), w.kind='command'
              FROM node_runs n JOIN runs r USING(run_id)
+             JOIN workflow_nodes w ON w.def_id=n.def_id AND w.version=n.def_version AND w.node_key=n.node_key
              LEFT JOIN branch_tokens b USING(run_id,branch_id)
              WHERE n.run_id=?1 AND n.node_key=?2 AND n.branch_id=?3 AND n.attempt=?4",
                 params![id, a.node_key, a.branch_id, a.attempt],
@@ -232,6 +256,7 @@ impl Db {
                         r.get::<_, NodeRunStatus>(0)?,
                         r.get::<_, bool>(1)?,
                         r.get::<_, bool>(2)?,
+                        r.get::<_, bool>(3)?,
                     ))
                 },
             )
@@ -239,9 +264,12 @@ impl Db {
             .ok_or(WorkflowRunError::NodeAttemptMissing)?;
         if (paused && status == NodeRunStatus::Running) || status == NodeRunStatus::Ready {
             self.release_claimed_event(event_id)?;
-            return Ok(());
+            return Ok(HandlerOutcome::Done);
         }
         if status == NodeRunStatus::Running && active {
+            if let (true, Some(slots)) = (command, &self.command_slots) {
+                return commands::dispatch(self, event_id, now, event.run_id, a, slots);
+            }
             match self
                 .execute_workflow_node(id, &a.node_key, &a.branch_id, a.attempt, now)
                 .await
@@ -255,6 +283,6 @@ impl Db {
                 }
             }
         }
-        Ok(())
+        Ok(HandlerOutcome::Done)
     }
 }

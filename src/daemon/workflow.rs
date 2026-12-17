@@ -42,10 +42,13 @@ impl EventHandler for WorkflowHandler {
             | "run.escalated"
             | "run.budget_paused" => return Ok(HandlerOutcome::Done),
             "node.ready" => ctx.db.dispatch_workflow_ready(ev.id, now).await,
-            _ => ctx.db.apply_workflow_event(ev.id, now).map(|_| ()),
+            _ => ctx
+                .db
+                .apply_workflow_event(ev.id, now)
+                .map(|_| HandlerOutcome::Done),
         };
         match result {
-            Ok(()) => Ok(HandlerOutcome::Done),
+            Ok(outcome) => Ok(outcome),
             Err(WorkflowRunError::Store(_)) => Err("workflow store unavailable".into()),
             Err(error) => Ok(HandlerOutcome::Fail(error.to_string())),
         }
