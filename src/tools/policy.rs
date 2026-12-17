@@ -83,27 +83,42 @@ pub(crate) fn workflow_tools(
         names: serde_json::from_str(&role.tools_json).unwrap_or_default(),
         permissions: serde_json::from_str(&role.permissions_json).unwrap_or_default(),
     });
-    let mut allowed: Vec<Registered> = tools
+    use crate::safety::{Id, Registry};
+    let mut allowed = Registry::default();
+    for inner in tools
         .into_iter()
         .filter(|tool| tool.supports_sync() && policy.allows(tool.name()))
-        .map(|inner| {
-            Box::new(Guarded {
+    {
+        if let Some(id) = Id::lookup(inner.name()) {
+            allowed.push(Guarded {
+                id,
                 inner,
                 workspace: workspace.clone(),
                 policy: policy.clone(),
                 db: db.clone(),
-            }) as Registered
-        })
-        .collect();
-    allowed.push(Box::new(Complete {
+            });
+        }
+    }
+    allowed.push(Complete {
         limit: policy.limit,
         thread: thread.to_owned(),
         db: db.clone(),
-    }));
-    allowed
+    });
+    allowed.finish()
 }
 
+impl crate::safety::Classified for Complete {
+    fn catalog_id(&self) -> crate::safety::Id {
+        crate::safety::Id::Complete
+    }
+}
+impl crate::safety::Classified for Guarded {
+    fn catalog_id(&self) -> crate::safety::Id {
+        self.id
+    }
+}
 struct Guarded {
+    id: crate::safety::Id,
     workspace: Arc<local::Workspace>,
     inner: Registered,
     policy: Arc<Policy>,

@@ -9,22 +9,28 @@ use serde_json::{json, Value};
 use std::{path::Path, sync::Arc, time::Duration};
 
 pub(super) fn register(
-    tools: &mut Vec<Box<dyn Tool<ChannelSender>>>,
+    tools: &mut crate::safety::Registry,
     db: &Db,
     approver: &Arc<dyn Approver>,
     dir: &Path,
 ) {
-    for name in ["run_start", "run_status", "run_command"] {
-        tools.push(Box::new(RunTool {
-            name,
+    use crate::safety::Id;
+    for id in [Id::RunStart, Id::RunStatus, Id::RunCommand] {
+        tools.push(RunTool {
+            id,
             db: db.clone(),
             approver: approver.clone(),
             socket: ControlConfig::resolve(dir).socket_path,
-        }));
+        });
+    }
+}
+impl crate::safety::Classified for RunTool {
+    fn catalog_id(&self) -> crate::safety::Id {
+        self.id
     }
 }
 struct RunTool {
-    name: &'static str,
+    id: crate::safety::Id,
     db: Db,
     approver: Arc<dyn Approver>,
     socket: std::path::PathBuf,
@@ -82,13 +88,13 @@ impl RunTool {
         if !allowed {
             return Err("main conversation required");
         }
-        let cmd = request(self.name, args).ok_or("invalid run arguments")?;
-        if self.name != "run_status" {
+        let cmd = request(self.id.name(), args).ok_or("invalid run arguments")?;
+        if self.id.name() != "run_status" {
             let summary = args.to_string();
             if summary.len() > 4096
                 || self
                     .approver
-                    .approve_bound_result(self.name, &summary, thread, id)
+                    .approve_bound_result(self.id.name(), &summary, thread, id)
                     .is_err()
             {
                 return Err("run action denied");
@@ -113,10 +119,10 @@ impl RunTool {
 #[async_trait]
 impl Tool<ChannelSender> for RunTool {
     fn name(&self) -> &str {
-        self.name
+        self.id.name()
     }
     fn description(&self) -> &str {
-        match self.name {
+        match self.id.name() {
             "run_start" => "Start a published workflow definition",
             "run_status" => "Inspect one workflow run",
             _ => "Pause, resume, continue or cancel a workflow run",
@@ -124,7 +130,7 @@ impl Tool<ChannelSender> for RunTool {
     }
     fn parameters(&self) -> Value {
         let text = json!({"type":"string"});
-        let (properties, required) = match self.name {
+        let (properties, required) = match self.id.name() {
             "run_start" => (
                 json!({"def_id":text,"mode":{"enum":["auto","step"]},"input":{"type":"object"}}),
                 json!(["def_id"]),

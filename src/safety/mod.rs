@@ -4,36 +4,17 @@
 pub enum Class {
     ReadLocal,
     WriteLocal,
+    Network,
+    SecretBearing,
     Exec,
     ExternalAction,
     MemoryWrite,
 }
 
-pub const BUILTINS: &[&str] = &[
-    "spawn_thread",
-    "report_to_parent",
-    "close_thread",
-    "send_message_to_child",
-    "cancel_subscription",
-    "sleep_until_event_or_input",
-];
-
-pub fn metadata(name: &str) -> Option<(Class, bool)> {
-    use Class::{Exec, ExternalAction, MemoryWrite, ReadLocal, WriteLocal};
-    Some(match name {
-        "read" | "list" | "search" | "load_skill" | "workflow_status" | "run_status" => {
-            (ReadLocal, true)
-        }
-        "write" | "edit" => (WriteLocal, true),
-        "shell" | "run_delayed_job" => (Exec, true),
-        "remember" => (MemoryWrite, false),
-        "workflow_create" | "workflow_approve" | "workflow_promote" | "workflow_preview"
-        | "stop_child" | "run_start" | "run_command" => (ExternalAction, true),
-        "complete_node" => (ExternalAction, false),
-        _ if BUILTINS.contains(&name) => (ExternalAction, true),
-        _ => return None,
-    })
-}
+mod registry;
+pub use registry::TOOL_NAMES;
+pub use registry::{metadata, BUILTINS};
+pub(crate) use registry::{Classified, Id, Registry};
 
 #[test]
 fn registry_is_classified() {
@@ -88,3 +69,6 @@ fn inherited_taint_is_sticky() {
     assert!(child.requires_review(Class::MemoryWrite));
     assert!(!child.requires_review(Class::ReadLocal));
 }
+
+#[cfg(test)]
+mod tests;

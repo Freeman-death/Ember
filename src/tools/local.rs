@@ -631,20 +631,30 @@ pub fn local_tools(
     db: &Db,
     child_max_tool_calls: u64,
 ) -> Vec<Box<dyn Tool<ChannelSender>>> {
+    registry(workspace, approver, db, child_max_tool_calls).finish()
+}
+
+pub(super) fn registry(
+    workspace: &Arc<Workspace>,
+    approver: &Arc<dyn Approver>,
+    db: &Db,
+    child_max_tool_calls: u64,
+) -> crate::safety::Registry {
     let mk = || LocalTools {
         workspace: workspace.clone(),
         approver: approver.clone(),
         db: db.clone(),
         child_max_tool_calls,
     };
-    vec![
-        Box::new(ReadTool(mk())) as Box<dyn Tool<ChannelSender>>,
-        Box::new(ListTool(mk())),
-        Box::new(SearchTool(mk())),
-        Box::new(WriteTool(mk())),
-        Box::new(EditTool(mk())),
-        Box::new(ShellTool(mk())),
-    ]
+    use crate::safety::Registry;
+    let mut tools = Registry::default();
+    tools.push(ReadTool(mk()));
+    tools.push(ListTool(mk()));
+    tools.push(SearchTool(mk()));
+    tools.push(WriteTool(mk()));
+    tools.push(EditTool(mk()));
+    tools.push(ShellTool(mk()));
+    tools
 }
 
 /// Read-only tool set for worker (child) threads: `read`, `list`,
@@ -663,11 +673,12 @@ pub fn worker_tools(
         db: db.clone(),
         child_max_tool_calls,
     };
-    vec![
-        Box::new(ReadTool(mk())) as Box<dyn Tool<ChannelSender>>,
-        Box::new(ListTool(mk())),
-        Box::new(SearchTool(mk())),
-    ]
+    use crate::safety::Registry;
+    let mut tools = Registry::default();
+    tools.push(ReadTool(mk()));
+    tools.push(ListTool(mk()));
+    tools.push(SearchTool(mk()));
+    tools.finish()
 }
 
 #[cfg(test)]

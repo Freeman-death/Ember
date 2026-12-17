@@ -39,3 +39,19 @@ as untrusted input. Shell, child creation, external actions and persistent
 memory changes are unavailable to workflow roles. Writes and edits require
 an exact-call approval from the owner. No unattended grants are supported.
 This conservative policy does not infer clean provenance from model output.
+
+## Tool classification
+
+The catalog in `src/safety/registry.rs` generates tool identifiers, names
+and metadata together. Each entry declares its capability class and
+`produces_untrusted`. The class set is `read_local`, `write_local`,
+`network`, `exec`, `external_action`, `secret_bearing` and `memory_write`.
+An entry can produce untrusted data even when it reads a local file.
+Classification grants no permission and does not enable unattended approval.
+
+The registry accepts only tools implementing `Classified` with a catalog
+identifier. It converts these to the agent core's tool list. A mismatched tool name is withheld. Workflow
+wrappers inherit the wrapped identifier. Completion and thread coordination
+are local protocol writes. When upgrading the agent core, compare its
+injected built-ins with the six concrete constructors exercised by
+`upstream_builtin_names_match_the_catalog`.
