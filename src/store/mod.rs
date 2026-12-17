@@ -355,6 +355,8 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "cache_size", -16_000)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         // T00 Q4: numbered migrations (src/migrate.rs) replace the
         // former SCHEMA batch + ad-hoc ALTER/rebuild blocks. 0001 is
         // the old SCHEMA verbatim; 0002/0003 are the old ad-hoc repairs.

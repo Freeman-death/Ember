@@ -5,10 +5,9 @@ pub(in crate::store) fn enqueue_event_on(
     conn: &Connection,
     ev: &NewEvent,
 ) -> Result<EnqueueResult, SqliteStoreError> {
-    let n = conn.execute(
-        "INSERT OR IGNORE INTO events \
+    let n = conn.prepare_cached("INSERT OR IGNORE INTO events \
          (run_id, kind, payload_json, dedup_key, status, attempts, max_attempts, available_at, created_at) \
-         VALUES (?1,?2,?3,?4,'pending',0,?5,?6,?7)",
+         VALUES (?1,?2,?3,?4,'pending',0,?5,?6,?7)")?.execute(
         params![
             ev.run_id,
             ev.kind,

@@ -543,6 +543,9 @@ async fn run_loop(
     let mut registry = registry;
     workflow::register(&mut registry);
     let dispatcher = Dispatcher::new(db.clone(), registry, config.dispatcher.clone());
+    if !dispatcher.claim_prewarmed {
+        logger.log(Level::Warn, "dispatcher.claim_prewarm.skipped", &[]);
+    }
     let mut sigterm = signal(SignalKind::terminate()).map_err(|_| DaemonError::Signals)?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(|_| DaemonError::Signals)?;
     // The control socket is served for the daemon's lifetime; a client

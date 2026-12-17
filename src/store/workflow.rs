@@ -26,14 +26,12 @@ impl Db {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         crate::migrate::ensure_legacy_seed(&tx, &run.kind)?;
-        tx.execute(
-            "INSERT INTO workflow_runs (run_id, kind, title, created_by, template_version, status, current_stage, artifact_revision, artifact_manifest_json, artifact_source, artifact_snapshot, rework_attempts, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        tx.prepare_cached("INSERT INTO workflow_runs (run_id, kind, title, created_by, template_version, status, current_stage, artifact_revision, artifact_manifest_json, artifact_source, artifact_snapshot, rework_attempts, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)")?.execute(
             params![run.run_id, run.kind, run.title, run.created_by, run.template_version, run.status, run.current_stage, run.artifact_revision, run.artifact_manifest_json, run.artifact_source, run.artifact_snapshot, run.rework_attempts, run.created_at, run.updated_at],
         )
         ?;
         for (ordinal, key) in stages {
-            tx.execute(
-                "INSERT INTO workflow_stages (run_id, stage_key, ordinal, template_version, status, created_at, updated_at) VALUES (?1,?2,?3,?4,'pending',?5,?5)",
+            tx.prepare_cached("INSERT INTO workflow_stages (run_id, stage_key, ordinal, template_version, status, created_at, updated_at) VALUES (?1,?2,?3,?4,'pending',?5,?5)")?.execute(
                 params![run.run_id, key, ordinal, run.template_version, run.created_at],
             )
             ?;
@@ -48,8 +46,7 @@ impl Db {
     ) -> Result<Option<WorkflowRunRecord>, SqliteStoreError> {
         let conn = self.lock()?;
         let row = conn
-            .query_row(
-                "SELECT run_id, kind, title, created_by, template_version, status, current_stage, artifact_revision, artifact_manifest_json, artifact_source, artifact_snapshot, rework_attempts, created_at, updated_at FROM workflow_runs WHERE run_id=?1",
+            .prepare_cached("SELECT run_id, kind, title, created_by, template_version, status, current_stage, artifact_revision, artifact_manifest_json, artifact_source, artifact_snapshot, rework_attempts, created_at, updated_at FROM workflow_runs WHERE run_id=?1")?.query_row(
                 params![run_id],
                 |r| {
                     Ok(WorkflowRunRecord {
@@ -89,8 +86,7 @@ impl Db {
         current_stage: &str,
     ) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
-        conn.execute(
-            "UPDATE workflow_runs SET artifact_revision=?2, artifact_manifest_json=?3, artifact_source=?4, artifact_snapshot=?5, status=?6, current_stage=?7, updated_at=?8 WHERE run_id=?1",
+        conn.prepare_cached("UPDATE workflow_runs SET artifact_revision=?2, artifact_manifest_json=?3, artifact_source=?4, artifact_snapshot=?5, status=?6, current_stage=?7, updated_at=?8 WHERE run_id=?1")?.execute(
             params![run_id, revision, manifest_json, source, snapshot, status, current_stage, now_unix()],
         )
         ?;
@@ -104,10 +100,10 @@ impl Db {
         current_stage: &str,
     ) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE workflow_runs SET status=?2, current_stage=?3, updated_at=?4 WHERE run_id=?1",
-            params![run_id, status, current_stage, now_unix()],
-        )?;
+        )?
+        .execute(params![run_id, status, current_stage, now_unix()])?;
         Ok(())
     }
 
@@ -117,7 +113,7 @@ impl Db {
     ) -> Result<Vec<WorkflowStageRecord>, SqliteStoreError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT run_id, stage_key, ordinal, template_version, status, created_at, updated_at FROM workflow_stages WHERE run_id=?1 ORDER BY ordinal ASC",
             )
             ?;
@@ -146,10 +142,10 @@ impl Db {
         status: &str,
     ) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE workflow_stages SET status=?3, updated_at=?4 WHERE run_id=?1 AND stage_key=?2",
-            params![run_id, stage_key, status, now_unix()],
-        )?;
+        )?
+        .execute(params![run_id, stage_key, status, now_unix()])?;
         Ok(())
     }
 
@@ -373,14 +369,12 @@ impl Db {
     ) -> Result<i64, SqliteStoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO workflow_rework (run_id, stage_key, attempt, reason, evidence_id, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+        tx.prepare_cached("INSERT INTO workflow_rework (run_id, stage_key, attempt, reason, evidence_id, created_at) VALUES (?1,?2,?3,?4,?5,?6)")?.execute(
             params![run_id, stage_key, attempt, reason, evidence_id, now_unix()],
         )
         ?;
         let id = tx.last_insert_rowid();
-        tx.execute(
-            "UPDATE workflow_runs SET rework_attempts=?2, status=?3, current_stage=?4, updated_at=?5 WHERE run_id=?1",
+        tx.prepare_cached("UPDATE workflow_runs SET rework_attempts=?2, status=?3, current_stage=?4, updated_at=?5 WHERE run_id=?1")?.execute(
             params![run_id, attempt, status, current_stage, now_unix()],
         )
         ?;
