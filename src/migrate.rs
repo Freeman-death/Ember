@@ -32,6 +32,7 @@
 //! * `0014`–`0016` track workflow jobs, approvals and dispatch indexes.
 //! * `0017` projects legacy runs and binds evidence to graph attempts.
 //! * `0018` tracks snapshot generations without rewriting decision history.
+//! * `0019` persists thread, message, brief and artifact trust.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -151,6 +152,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "artifact_epochs",
         sql: include_str!("migrations/0018_artifact_epochs.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "context_trust",
+        sql: include_str!("migrations/0019_context_trust.sql"),
     },
 ];
 

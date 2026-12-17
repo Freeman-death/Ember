@@ -110,6 +110,7 @@ impl ConversationStore for SqliteConversationStore {
                 params![session_id.as_str(), next, dedup_id, json],
             )
             ?;
+            crate::safety::trust::message(&tx, session_id.as_str(), next, msg)?;
             // Persist queued provider usage for this assistant/tool-call
             // message in the SAME transaction. INSERT OR IGNORE: a usage
             // conflict must never lose the message. A non-conflict usage
@@ -198,6 +199,7 @@ impl ConversationStore for SqliteConversationStore {
             params![new_id.as_str(), parent_thread_id.as_str(), root, child_depth, now_unix()],
         )
         ?;
+        crate::safety::trust::inherit(&tx, parent_thread_id.as_str(), new_id.as_str())?;
         tx.commit()?;
         Ok(new_id)
     }

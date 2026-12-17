@@ -1,15 +1,7 @@
-//! Tool approval: read-only tools run automatically; mutating tools
-//! (write/edit/shell/delayed job) go through an `Approver`. The default
-//! terminal approver prompts on `/dev/tty` (so it works even when stdin is
-//! piped) and fails closed if no terminal is available. Every decision is
-//! appended to an audit log in the data dir. Approval is bound to the exact
-//! tool name + arguments shown in the prompt; it is never stored as a
-//! blanket grant: `Approver::approve` is evaluated synchronously on every
-//! call, so a decision for one summary cannot be replayed for a different
-//! (mutated) summary, and there is no token or cached grant to present
-//! stale. Newlines in the tool/summary are squashed before auditing (and
-//! before prompting) so a crafted summary cannot forge extra audit lines
-//! or fake prompt lines.
+//! Mutating calls bind the exact tool, arguments, thread and call ID.
+//! The default approver asks on /dev/tty and denies when unavailable.
+//! Decisions are audited with newlines squashed. Grants are never cached.
+//! Sensitive calls in tainted contexts always require a human channel.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -25,6 +17,11 @@ pub enum Decision {
 }
 
 pub trait Approver: Send + Sync {
+    /// Fixed decisions cannot stand in for an interactive review.
+    fn interactive(&self) -> Option<Box<dyn Approver>> {
+        None
+    }
+
     fn approve(&self, tool: &str, summary: &str) -> Decision;
 
     /// Approval bound to the calling thread + tool call (P1 §5.3/T7):
@@ -223,6 +220,17 @@ impl PolicyApprover {
 }
 
 impl Approver for PolicyApprover {
+    fn interactive(&self) -> Option<Box<dyn Approver>> {
+        if self.mode != "deny" && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            Some(Box::new(Self {
+                mode: "ask".into(),
+                audit_path: self.audit_path.clone(),
+            }))
+        } else {
+            None
+        }
+    }
+
     fn approve(&self, tool: &str, summary: &str) -> Decision {
         let decision = audit_decision(self.decide(summary, || {
             prompt_on_tty_with_text(&prompt_text(tool, summary))

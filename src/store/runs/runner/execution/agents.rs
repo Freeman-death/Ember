@@ -2,6 +2,7 @@
 //! relaunched after an ambiguous crash, even if its last tool was a write.
 mod review;
 use super::*;
+use crate::safety::trust;
 use crate::workflow::def::AgentConfig;
 use crate::workflow::runner::branches::reference;
 
@@ -17,7 +18,8 @@ pub(crate) struct AgentJob {
     pub(crate) deadline: i64,
 }
 
-fn render(conn: &Connection, work: &Work, template: &str) -> ResultOf<Option<String>> {
+fn render(conn: &Connection, work: &Work, template: &str) -> ResultOf<Option<(String, bool)>> {
+    let mut tainted = false;
     let mut brief = String::new();
     let mut rest = template;
     while let Some((before, tail)) = rest.split_once("{{") {
@@ -36,6 +38,7 @@ fn render(conn: &Connection, work: &Work, template: &str) -> ResultOf<Option<Str
                 lookup(conn, &work.attempt.run_id, &work.attempt.branch_id, key)
             })?,
         };
+        tainted |= value.as_ref().is_some_and(|v| !trust::structured(v));
         match value {
             Some(Value::String(text)) => brief.push_str(&text),
             Some(value) => brief.push_str(&value.to_string()),
@@ -47,7 +50,7 @@ fn render(conn: &Connection, work: &Work, template: &str) -> ResultOf<Option<Str
         rest = after;
     }
     brief.push_str(rest);
-    Ok((brief.len() <= 65536).then_some(brief))
+    Ok((brief.len() <= 65536).then_some((brief, tainted)))
 }
 
 pub(super) fn enqueue(
@@ -75,7 +78,7 @@ pub(super) fn enqueue(
     let Some((version, budgets)) = version else {
         return Ok(None);
     };
-    let mut brief = match a
+    let (mut brief, tainted) = match a
         .prompt_override
         .as_deref()
         .or(cfg.brief_template.as_deref())
@@ -85,7 +88,7 @@ pub(super) fn enqueue(
             Ok(None) | Err(WorkflowRunError::InvalidPinnedGraph) => return Ok(None),
             Err(err) => return Err(err),
         },
-        None => w.input.to_string(),
+        None => (w.input.to_string(), !trust::structured(&w.input)),
     };
     if cfg.role == "reviewer"
         && crate::workflow::graph::artifact_on(conn, &a.run_id)
@@ -120,6 +123,11 @@ pub(super) fn enqueue(
         params![a.run_id,a.node_key,a.branch_id,a.attempt,cfg.role,version])?;
     conn.execute("INSERT INTO workflow_agent_jobs(run_id,node_key,branch_id,attempt,state,deadline,brief) VALUES(?1,?2,?3,?4,'queued',?5,?6)",
         params![a.run_id,a.node_key,a.branch_id,a.attempt,deadline,brief])?;
+    conn.execute(
+        "INSERT INTO brief_trust(run_id,node_key,branch_id,attempt,tainted)
+       VALUES(?1,?2,?3,?4,?5)",
+        params![a.run_id, a.node_key, a.branch_id, a.attempt, tainted],
+    )?;
     if cfg.role == "reviewer" {
         review::pin(conn, a, version, now)?;
     }
@@ -288,6 +296,7 @@ impl Db {
             params![thread,job.role,job.version,run,a.node_key,a.branch_id,a.attempt])?)?;
         expect_changed(tx.execute("UPDATE node_runs SET thread_id=?1 WHERE run_id=?2 AND node_key=?3 AND branch_id=?4 AND attempt=?5 AND thread_id IS NULL",
             params![thread,run,a.node_key,a.branch_id,a.attempt])?)?;
+        trust::bind(&tx, thread, job.role == "reviewer")?;
         if active(&tx, thread, crate::store::now_unix())? != job.id {
             return Err(INVALID);
         }

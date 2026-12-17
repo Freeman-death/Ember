@@ -62,17 +62,20 @@ pub fn all_tools(
     child_max_tool_calls: u64,
     stop_sender: subagent::StopChildSender,
 ) -> Vec<Box<dyn Tool<ChannelSender>>> {
-    let mut tools = local::local_tools(workspace, approver, db, child_max_tool_calls);
-    tools.push(Box::new(job::DelayedJobTool {
+    let mut tools = local::registry(workspace, approver, db, child_max_tool_calls);
+    tools.push(job::DelayedJobTool {
         db: db.clone(),
         approver: approver.clone(),
         data_dir: data_dir.clone(),
-    }) as Box<dyn Tool<ChannelSender>>);
-    tools.push(Box::new(subagent::StopChildTool {
+    });
+    tools.push(subagent::StopChildTool {
         db: db.clone(),
         stop_sender,
-    }) as Box<dyn Tool<ChannelSender>>);
-    tools.push(Box::new(memory::RememberTool { db: db.clone() }) as Box<dyn Tool<ChannelSender>>);
+    });
+    tools.push(memory::RememberTool {
+        db: db.clone(),
+        approver: approver.clone(),
+    });
     run::register(&mut tools, db, approver, &data_dir);
     let shell = workflow::WorkflowToolShell {
         db: db.clone(),
@@ -80,43 +83,24 @@ pub fn all_tools(
         data_dir,
         cfg: crate::config::WorkflowConfig::from_env(),
     };
-    tools.push(Box::new(skill::LoadSkillTool { db: db.clone() }) as Box<dyn Tool<ChannelSender>>);
-    tools.push(Box::new(workflow::WorkflowCreateTool {
+    tools.push(skill::LoadSkillTool { db: db.clone() });
+    tools.push(workflow::WorkflowCreateTool {
         shell: shell.clone(),
-    }) as Box<dyn Tool<ChannelSender>>);
-    tools.push(Box::new(workflow::WorkflowStatusTool {
+    });
+    tools.push(workflow::WorkflowStatusTool {
         shell: shell.clone(),
-    }) as Box<dyn Tool<ChannelSender>>);
-    tools.push(Box::new(workflow::WorkflowApproveTool {
+    });
+    tools.push(workflow::WorkflowApproveTool {
         shell: shell.clone(),
-    }) as Box<dyn Tool<ChannelSender>>);
-    tools.push(Box::new(workflow::WorkflowPromoteTool {
+    });
+    tools.push(workflow::WorkflowPromoteTool {
         shell: shell.clone(),
-    }) as Box<dyn Tool<ChannelSender>>);
-    tools.push(Box::new(workflow::WorkflowPreviewTool { shell }) as Box<dyn Tool<ChannelSender>>);
-    tools
+    });
+    tools.push(workflow::WorkflowPreviewTool { shell });
+    tools.finish()
 }
 
-pub const TOOL_NAMES: &[&str] = &[
-    "read",
-    "list",
-    "search",
-    "write",
-    "edit",
-    "shell",
-    "run_delayed_job",
-    "stop_child",
-    "remember",
-    "load_skill",
-    "workflow_create",
-    "workflow_status",
-    "workflow_approve",
-    "workflow_promote",
-    "workflow_preview",
-    "run_start",
-    "run_status",
-    "run_command",
-];
+pub use crate::safety::TOOL_NAMES;
 
 mod policy;
 pub(crate) use policy::workflow_tools;
