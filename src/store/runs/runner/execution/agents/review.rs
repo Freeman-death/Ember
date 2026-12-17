@@ -76,13 +76,13 @@ impl Db {
     }
 }
 
-pub(super) fn record(
+pub(super) fn record<'a>(
     conn: &Connection,
     id: i64,
     thread: &str,
-    port: &str,
+    mut port: &'a str,
     summary: &str,
-) -> ResultOf<()> {
+) -> ResultOf<&'a str> {
     let (run, a) = identity(conn, id)?;
     let (role, version): (String, i64) = conn.query_row(
         "SELECT n.role,n.role_version FROM node_runs n JOIN thread_scopes s
@@ -93,9 +93,18 @@ pub(super) fn record(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if role != "reviewer" {
-        return Ok(());
+        return Ok(port);
     }
     if let Some(artifact) = pinned(conn, &run, &a, version)? {
+        // A positive verdict must not route past a missing or identical producer.
+        if port == "ok"
+            && !artifact
+                .role
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty() && name != role)
+        {
+            port = "fail";
+        }
         graph::record_review_on(
             conn,
             gates::key(&run, &a),
@@ -107,7 +116,7 @@ pub(super) fn record(
         )
         .map_err(gates::error)?;
     }
-    Ok(())
+    Ok(port)
 }
 
 #[cfg(test)]
@@ -136,15 +145,31 @@ mod tests {
             "INSERT INTO runs(run_id,def_id,def_version,status,created_by,created_at,updated_at)
             VALUES('fixture','legacy-app',1,'running','owner',1,1);
             INSERT INTO node_runs(run_id,def_id,def_version,node_key,branch_id,attempt,status,role,role_version)
-            VALUES('fixture','legacy-app',1,'review','main',1,'running','reviewer',1);
+            VALUES('fixture','legacy-app',1,'review','main',1,'running','reviewer',1),
+                  ('fixture','legacy-app',1,'build','main',1,'running','engineer',1);
             INSERT INTO workflow_agent_jobs(run_id,node_key,branch_id,attempt,state,deadline,brief)
             VALUES('fixture','review','main',1,'queued',9223372036854775807,'inspect');"
         ).unwrap();
         let source = dir.join("src");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("file"), "reviewed").unwrap();
-        graph::snapshot(&db, KEY, 0, &source, &dir.join("data")).unwrap();
-        let row = db.list_node_runs("fixture").unwrap().remove(0);
+        graph::snapshot(
+            &db,
+            graph::Attempt {
+                node_key: "build",
+                ..KEY
+            },
+            0,
+            &source,
+            &dir.join("data"),
+        )
+        .unwrap();
+        let row = db
+            .list_node_runs("fixture")
+            .unwrap()
+            .into_iter()
+            .find(|n| n.node_key == KEY.node_key)
+            .unwrap();
         pin(&db.lock().unwrap(), &row, 1, 1).unwrap();
         let job = db.take_agent_job().unwrap().unwrap();
         db.bind_agent(&job, "worker").unwrap();

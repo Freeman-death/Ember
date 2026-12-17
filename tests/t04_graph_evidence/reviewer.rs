@@ -30,8 +30,15 @@ fn insert_agent(draft: &mut WorkflowDraft, edge_index: usize, key: &str, config:
 }
 
 async fn queue(root: &Path, reviewer: &str, action: Option<&str>) -> Db {
+    queue_for(root, "engineer", reviewer, action).await
+}
+
+async fn queue_for(root: &Path, producer: &str, reviewer: &str, action: Option<&str>) -> Db {
     project(root);
     let mut gate = json!({"prompt":"Allow?","requires":["test_pass","review_pass"]});
+    if producer == "reviewer" {
+        gate["independent"] = json!(false);
+    }
     if let Some(action) = action {
         gate["action"] = json!(action);
     }
@@ -45,7 +52,7 @@ async fn queue(root: &Path, reviewer: &str, action: Option<&str>) -> Db {
                 draft,
                 0,
                 "produce",
-                &json!({"role":"engineer","brief_template":"T05_COMPLETE","snapshot":{"source":"project"}}),
+                &json!({"role":producer,"brief_template":"T05_COMPLETE","snapshot":{"source":"project"}}),
             );
             insert_agent(
                 draft,
@@ -63,7 +70,7 @@ async fn queue(root: &Path, reviewer: &str, action: Option<&str>) -> Db {
     assert_eq!(produced.kind, "node.completed", "{produced:?}");
     db.apply_workflow_event(produced.id, now_unix()).unwrap();
     let artifact = graph::current_artifact(&db, KEY.run_id).unwrap().unwrap();
-    assert_eq!(artifact.role.as_deref(), Some("engineer"));
+    assert_eq!(artifact.role.as_deref(), Some(producer));
     assert_eq!(artifact.node_key, "produce");
     db.apply_workflow_event(last(&db).id, now_unix()).unwrap();
     advance(&db, KEY, "ok").await;
@@ -76,7 +83,7 @@ async fn queue(root: &Path, reviewer: &str, action: Option<&str>) -> Db {
     db
 }
 
-async fn run_agent(root: &Path, db: &Db) -> ember::store::EventRecord {
+pub(crate) async fn run_agent(root: &Path, db: &Db) -> ember::store::EventRecord {
     let config = AppConfig {
         workspace: root.join("src"),
         data_dir: root.into(),
@@ -121,7 +128,8 @@ async fn request(root: &Path, reviewer: &str, action: Option<&str>) -> Db {
 async fn reviewer_complete_node_role_is_enforced() {
     for name in ["engineer", "reviewer"] {
         let dir = tempfile::tempdir().unwrap();
-        let db = request(dir.path(), name, None).await;
+        drop(request(dir.path(), name, None).await);
+        let db = open(dir.path());
         let evidence = graph::current_evidence(&db, REVIEW, "review").unwrap();
         if name == "engineer" {
             assert!(evidence.is_none());
@@ -139,6 +147,8 @@ async fn reviewer_complete_node_role_is_enforced() {
                 .find(|n| n.node_key == "inspect")
                 .unwrap();
             assert_eq!(ev.actor, row.thread_id.unwrap());
+            assert_eq!(ev.role_version, Some(1));
+            assert_eq!(ev.attempt, REVIEW.attempt);
             assert_eq!(last(&db).kind, "node.gate_requested");
             assert_eq!(
                 db.execute_workflow_node(KEY.run_id, "inspect", "main", 1, now_unix())
@@ -297,4 +307,21 @@ async fn host_cannot_replace_a_pending_reviewer_verdict() {
     assert!(
         graph::record_review(&db, REVIEW, &ev.revision, &ev.actor, true, "replacement").is_err()
     );
+}
+
+#[tokio::test]
+async fn reviewer_cannot_pass_its_own_revision_even_with_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = queue_for(dir.path(), "reviewer", "reviewer", None).await;
+    let event = run_agent(dir.path(), &db).await;
+    assert_eq!(event.kind, "node.completed");
+    let ev = graph::current_evidence(&db, REVIEW, "review")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.status, "fail");
+    db.apply_workflow_event(event.id, now_unix()).unwrap();
+    db.apply_workflow_event(last(&db).id, now_unix()).unwrap();
+    execute(&db, GATE).await;
+    port(&db, "rejected");
+    assert!(db.list_workflow_approvals(KEY.run_id).unwrap().is_empty());
 }

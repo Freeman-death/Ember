@@ -1,7 +1,7 @@
 #[path = "gate_snapshot.rs"]
 mod gate_snapshot;
 #[path = "reviewer.rs"]
-mod reviewer;
+pub(crate) mod reviewer;
 use super::*;
 use ember::workflow::graph::Revision;
 

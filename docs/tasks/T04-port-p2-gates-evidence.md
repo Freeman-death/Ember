@@ -10,7 +10,9 @@ After a snapshot, an agent with the pinned role `reviewer` gets a verified
 private copy. Grant the role read access to inspect it. The seeded role
 has no tools and should report failure when inspection is impossible.
 At admission the runner pins the revision and generation. Only an `ok`
-completion passes. In-flight reviews may settle during a pause.
+completion from a different known role passes. A self-review or unknown
+producer routes an attempted pass to `fail` even with `independent: false`.
+The review exposes its pinned role version and attempt after restart. In-flight reviews may settle during a pause.
 
 Route `fail` or `rejected` to a rework node with `on_exhausted` set to
 the escalation destination. Set `max_traversals` explicitly or let draft

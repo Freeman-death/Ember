@@ -48,6 +48,8 @@ pub struct Artifact {
 
 #[derive(Debug)]
 pub struct Evidence {
+    pub attempt: i64,
+    pub role_version: Option<i64>,
     pub id: i64,
     pub revision: Revision,
     pub role: Option<String>,
@@ -487,9 +489,12 @@ pub fn current_evidence(
         .lock()?
         .query_row(
             "SELECT e.id,e.revision_hash,generation,e.role,e.status,e.actor,
-                e.summary,e.command,e.exit_code,e.log_path,e.log_hash
+                e.summary,e.command,e.exit_code,e.log_path,e.log_hash,e.attempt,n.role_version
          FROM workflow_evidence e JOIN run_artifacts a USING(run_id)
          JOIN run_artifact_epochs USING(run_id)
+         LEFT JOIN node_runs n ON n.run_id=e.run_id AND n.node_key=e.node_key
+          AND n.branch_id=e.branch_id AND n.attempt=e.attempt AND n.role=e.role
+          AND n.thread_id=e.actor AND e.kind='review'
          WHERE e.run_id=?1 AND e.node_key=?2 AND e.branch_id=?3 AND e.attempt=?4
          AND e.kind=?5 AND e.revision_hash=a.artifact_revision AND e.id>evidence_floor
          AND NOT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id=?1)
@@ -499,6 +504,8 @@ pub fn current_evidence(
             params![key.run_id, key.node_key, key.branch_id, key.attempt, kind],
             |r| {
                 Ok(Evidence {
+                    attempt: r.get(11)?,
+                    role_version: r.get(12)?,
                     id: r.get(0)?,
                     revision: Revision {
                         hash: r.get(1)?,

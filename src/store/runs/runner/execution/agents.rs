@@ -209,7 +209,7 @@ impl Db {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = active(&tx, thread_id, now)?;
-        review::record(&tx, id, thread_id, port, summary)?;
+        let port = review::record(&tx, id, thread_id, port, summary)?;
         settle(
             &tx,
             id,
