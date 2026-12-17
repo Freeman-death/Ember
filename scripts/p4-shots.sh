@@ -147,7 +147,7 @@ start_session() { # name w h datadir
     [ -S "$WORK/$4/ember.sock" ] || return 1
   fi
   tmux new-session -d -s "$SESS" -x "$2" -y "$3" -c "$REPO" \
-    "EMBER_DATA_DIR=$WORK/$4 $BIN --fake" || return 1
+    "EMBER_NO_SPLASH=1 EMBER_DATA_DIR=$WORK/$4 $BIN --fake" || return 1
   # Keys sent before the TUI is up are lost (typed into a not-yet-ready
   # input, Enter dropped) — wait for the bottom line before returning.
   local waited=0 txt

@@ -193,6 +193,8 @@ impl super::App {
     fn send_prompt(&mut self, text: String) -> Vec<Effect> {
         self.transcript.push(TranscriptLine::User(text.clone()));
         self.busy = true;
+        self.done_at = None;
+        self.error_at = None;
         self.cancelling = false;
         self.submitted_prompt = Some(text.clone());
         self.thinking.clear();

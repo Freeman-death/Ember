@@ -91,7 +91,7 @@ pub(crate) async fn run_tui(
     let config_handle = session.config.clone();
 
     let no_color = std::env::var_os("NO_COLOR").is_some();
-    let app = App::with_real_clock(
+    let mut app = App::with_real_clock(
         AppConfig {
             model_label: model_label.clone(),
             context_limit: None,
@@ -104,6 +104,7 @@ pub(crate) async fn run_tui(
         Ok(history) => UiEvent::SessionHistory(history),
         Err(_) => UiEvent::Notice("Could not load saved conversation history.".into()),
     });
+    app.set_unicode(ember::ascii::unicode_supported());
     let app = FrameApp::shared(app);
     refresh_tui_snapshots(&session, &app).await;
 
@@ -116,6 +117,7 @@ pub(crate) async fn run_tui(
         interrupt: interrupt.clone(),
         slot: approval_slot.clone(),
         shutdown: ui_shutdown.clone(),
+        fake_model: config_handle.fake_model,
     });
 
     let catalog = tokio::task::spawn_local({
