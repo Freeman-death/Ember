@@ -6,7 +6,7 @@ use infinity_agent_core::traits::ConversationStore as _;
 use infinity_agent_core::ThreadId;
 use std::sync::Arc;
 
-use super::prompt::{assemble_prompt, is_worker_thread};
+use super::prompt::{assemble_profile_prompt, is_worker_thread};
 use super::Session;
 
 /// Serialized schema bytes for one resolved tool (name + description +
@@ -176,7 +176,7 @@ impl Session {
     }
 
     /// Measured `/context` breakdown (P4 §3) from the actual
-    /// resolve-time sections: prompt sections via [`assemble_prompt`]
+    /// resolve-time sections: prompt sections via [`assemble_profile_prompt`]
     /// (the same strings `resolve` injects), tool definitions from the
     /// tool objects this thread resolves to (name/description/
     /// parameters JSON — the schemas upstream serializes; upstream
@@ -189,7 +189,12 @@ impl Session {
         let thread_id = self.thread_id();
         let tid = ThreadId::from(thread_id.clone());
         let is_worker = is_worker_thread(&self.db, &thread_id);
-        let sections = match assemble_prompt(&self.db, &thread_id, is_worker) {
+        let sections = match assemble_profile_prompt(
+            &self.db,
+            &self.profile_id.borrow(),
+            &thread_id,
+            is_worker,
+        ) {
             Ok((_, sections)) => sections,
             Err(_) => {
                 return ContextSnapshot {

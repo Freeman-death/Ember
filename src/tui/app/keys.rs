@@ -454,6 +454,18 @@ impl super::App {
                 }
                 PickerKeyOutcome::Continue => {}
             },
+            Some(Overlay::Profiles { ids, selected, .. }) => {
+                match sessions_overlay_key(selected, ids.len(), key, ctrl) {
+                    ListKeyOutcome::Closed => self.overlay = None,
+                    ListKeyOutcome::Enter => {
+                        if let Some(id) = ids.get(*selected).cloned() {
+                            self.overlay = None;
+                            return vec![Effect::SwitchProfile(id)];
+                        }
+                    }
+                    ListKeyOutcome::Continue => {}
+                }
+            }
             Some(Overlay::Sessions { selected }) => {
                 match sessions_overlay_key(selected, self.sessions.len(), key, ctrl) {
                     ListKeyOutcome::Closed => self.overlay = None,

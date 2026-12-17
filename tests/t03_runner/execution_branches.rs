@@ -129,3 +129,51 @@ async fn join_any_loser_cannot_execute_while_cancellation_is_pending() {
     ));
     assert_eq!(events(&db), before);
 }
+
+#[tokio::test]
+async fn foreach_and_join_snapshots_publish_once_before_progressing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/file"), "one").unwrap();
+    let mut flow = foreach("{{run.input.tasks}}");
+    for node in &mut flow.graph.nodes {
+        let (kind, cfg) = match node.node_key.as_str() {
+            "fan" => (
+                "foreach",
+                json!({"items":"{{run.input.tasks}}","snapshot":{"source":"."}}),
+            ),
+            "join" => (
+                "join",
+                json!({"wait_for":{"mode":"all"},"snapshot":{"source":"."}}),
+            ),
+            _ => continue,
+        };
+        node.config = NodeConfig::parse(&node.node_key, kind, &cfg.to_string()).unwrap();
+    }
+    let db = before_fan(
+        &root.join("db"),
+        &flow,
+        &json!({"tasks":[]}),
+        &json!({}),
+        &json!({}),
+    )
+    .with_command_workspace(&root.join("src"), root)
+    .unwrap();
+    for (generation, key) in [(1, "fan"), (2, "join")] {
+        begin_attempt(&db, key, 1, 50);
+        settle(&db, key, "main").await;
+        let artifact = ember::workflow::graph::current_artifact(&db, RUN_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(artifact.node_key, key);
+        assert_eq!(artifact.revision.generation, generation);
+        assert_eq!(
+            db.execute_workflow_node(RUN_ID, key, "main", 1, 90)
+                .await
+                .unwrap(),
+            WorkflowEventApplication::Unchanged
+        );
+    }
+    begin_attempt(&db, "finish", 1, 100);
+}

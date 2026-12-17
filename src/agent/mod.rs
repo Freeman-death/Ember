@@ -8,8 +8,11 @@ pub mod context;
 mod interactive;
 pub mod model;
 pub mod prompt;
+pub mod roles;
 pub mod session;
 pub mod supervisor;
+mod workflow;
+pub(crate) use workflow::WorkflowSession;
 
 use crate::store::{SqliteConversationStore, SqliteStateStore};
 use infinity_agent_core::system::local::LaunchingSystem;

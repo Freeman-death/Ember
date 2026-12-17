@@ -90,11 +90,21 @@ struct ShowReply<'a> {
     status: VersionStatus,
 }
 
-struct UnavailableRoles;
-
-impl RoleCatalog for UnavailableRoles {
-    fn contains_role(&self, _role: &str) -> bool {
-        false
+struct ActiveRoles(BTreeSet<String>);
+impl ActiveRoles {
+    fn load(db: &Db) -> Result<Self, SqliteStoreError> {
+        Ok(Self(
+            db.active_role_versions()?
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| name != "main")
+                .collect(),
+        ))
+    }
+}
+impl RoleCatalog for ActiveRoles {
+    fn contains_role(&self, role: &str) -> bool {
+        self.0.contains(role)
     }
 }
 
@@ -148,11 +158,12 @@ pub fn execute(db: &Db, request: &WorkflowDefsRequest) -> Result<String, Workflo
         }
         Validate { def_id, version } => {
             let snapshot = db.load_workflow_definition(def_id, *version)?;
-            validate(&snapshot.graph, &UnavailableRoles)?;
+            validate(&snapshot.graph, &ActiveRoles::load(db)?)?;
             json_line(&json!({"def_id": def_id, "version": version, "valid": true}))
         }
         Publish { def_id, version } => {
-            let version = db.publish_workflow_definition(def_id, *version, &BTreeSet::new())?;
+            let version =
+                db.publish_workflow_definition(def_id, *version, &ActiveRoles::load(db)?.0)?;
             version_line(&version)
         }
         Archive { def_id, version } => {

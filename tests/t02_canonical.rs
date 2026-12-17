@@ -25,7 +25,7 @@ fn fixture() -> (WorkflowDefinition, WorkflowVersion, WorkflowGraph) {
     let entry = WorkflowNode {
         node_key: "entry".into(),
         label: "Begin".into(),
-        config: NodeConfig::Start(EmptyConfig {}),
+        config: NodeConfig::Start(EmptyConfig { snapshot: None }),
         break_before: false,
         pos_x: None,
         pos_y: None,
@@ -34,6 +34,7 @@ fn fixture() -> (WorkflowDefinition, WorkflowVersion, WorkflowGraph) {
         node_key: "worker".into(),
         label: "Build".into(),
         config: NodeConfig::Agent(AgentConfig {
+            snapshot: None,
             role: "engineer".into(),
             brief_template: Some("Build\ncarefully".into()),
             output_schema: Some(json!({"z": true, "a": false})),

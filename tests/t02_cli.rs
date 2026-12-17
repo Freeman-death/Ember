@@ -278,6 +278,17 @@ fn validate_and_publish_name_a_missing_role_without_modifying_the_draft() {
     std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
     let run = |args: &[&str]| cli(dir, &socket, &[&["workflow", "defs"][..], args].concat());
     successful(run(&["import", file.to_str().unwrap()]));
+    // T05 seeds qa. An archived role must still fail both operations.
+    successful(run(&["validate", "pilot", "2"]));
+    let conn = rusqlite::Connection::open(dir.join("ember.db")).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE agent_roles SET status='archived' WHERE role='qa'",
+            []
+        )
+        .unwrap(),
+        1
+    );
     for operation in ["validate", "publish"] {
         let rejected = run(&[operation, "pilot", "2"]);
         assert_eq!(rejected.status.code(), Some(1));
@@ -292,6 +303,9 @@ fn validate_and_publish_name_a_missing_role_without_modifying_the_draft() {
         .unwrap();
     assert_eq!(row.status, "draft");
     assert!(row.checksum.is_none());
+    conn.execute("UPDATE agent_roles SET status='active' WHERE role='qa'", [])
+        .unwrap();
+    successful(run(&["publish", "pilot", "2"]));
 }
 
 #[test]

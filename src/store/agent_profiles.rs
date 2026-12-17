@@ -14,6 +14,109 @@ pub struct AgentProfile {
 }
 
 impl Db {
+    pub fn create_agent_profile(
+        &self,
+        id: &str,
+        name: &str,
+        prompt: &str,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let changed = self.lock()?.execute(
+            "INSERT INTO agent_profiles (profile_id, name, system_prompt, worker_preamble)
+             SELECT ?1, ?2, ?3, coalesce(?4, (SELECT worker_preamble FROM agent_profiles WHERE profile_id=?5))
+             WHERE ?4 IS NOT NULL OR EXISTS (SELECT 1 FROM agent_profiles WHERE profile_id=?5)
+             ON CONFLICT(profile_id) DO NOTHING",
+            params![id, name, prompt, worker, DEFAULT_AGENT_PROFILE_ID],
+        )?;
+        if changed == 0 {
+            return Err(SqliteStoreError::ProfileCreationFailed);
+        }
+        Ok(())
+    }
+
+    pub fn edit_agent_profile(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        prompt: Option<&str>,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let changed = self.lock()?.execute(
+            "UPDATE agent_profiles SET name=coalesce(?2, name),
+             system_prompt=coalesce(?3, system_prompt),
+             worker_preamble=coalesce(?4, worker_preamble) WHERE profile_id=?1",
+            params![id, name, prompt, worker],
+        )?;
+        if changed == 0 {
+            return Err(SqliteStoreError::AgentProfileUnavailable);
+        }
+        Ok(())
+    }
+
+    /// The persisted selection for the next agent session.
+    pub fn selected_agent_profile_id(&self) -> Result<String, SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT p.profile_id FROM agent_profile_selection s
+             JOIN agent_profiles p ON p.profile_id=s.profile_id WHERE s.singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(SqliteStoreError::AgentProfileUnavailable)
+    }
+
+    /// Bound picker rows before materializing IDs or sending them over the socket.
+    pub fn profile_picker_ids(&self) -> Result<Vec<String>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT CASE WHEN length(CAST(profile_id AS BLOB)) <= 4096 THEN profile_id END
+             FROM agent_profiles ORDER BY profile_id LIMIT 1025",
+        )?;
+        let mut ids = Vec::new();
+        let mut remaining = 1024 * 1024usize;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if ids.len() == 1024 {
+                return Err(SqliteStoreError::ResponseTooLarge);
+            }
+            let id = row
+                .get::<_, Option<String>>(0)?
+                .ok_or(SqliteStoreError::ResponseTooLarge)?;
+            remaining = remaining
+                .checked_sub(id.len())
+                .ok_or(SqliteStoreError::ResponseTooLarge)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// List profile IDs and mark the one selected for the next session.
+    pub fn list_agent_profiles(&self) -> Result<Vec<(String, bool)>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT p.profile_id, s.profile_id IS NOT NULL FROM agent_profiles p
+             LEFT JOIN agent_profile_selection s ON s.singleton=1 AND s.profile_id=p.profile_id
+             ORDER BY p.profile_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<_, _>>().map_err(Into::into)
+    }
+
+    /// Validate and save the new selection in one SQLite statement.
+    pub fn select_agent_profile(&self, profile_id: &str) -> Result<(), SqliteStoreError> {
+        let changed = self.lock()?.execute(
+            "INSERT INTO agent_profile_selection (singleton, profile_id)
+             SELECT 1, profile_id FROM agent_profiles WHERE profile_id=?1
+             ON CONFLICT(singleton) DO UPDATE SET profile_id=excluded.profile_id",
+            [profile_id],
+        )?;
+        if changed == 0 {
+            return Err(SqliteStoreError::AgentProfileUnavailable);
+        }
+        Ok(())
+    }
+
     /// Load prompt text for one profile. Startup resolution fails closed if
     /// the profile is absent instead of silently restoring compiled defaults.
     pub fn agent_profile(&self, profile_id: &str) -> Result<AgentProfile, SqliteStoreError> {

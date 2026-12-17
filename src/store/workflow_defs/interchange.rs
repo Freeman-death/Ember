@@ -134,7 +134,11 @@ fn compare_existing(
         settings: document.draft.settings.clone(),
         ..version.clone()
     };
-    let imported_bytes = canonical_json(definition, &draft, &document.draft.graph)?;
+    let mut imported = document.draft.graph.clone();
+    for edge in &mut imported.edges {
+        edge.max_traversals = edge.traversal_limit();
+    }
+    let imported_bytes = canonical_json(definition, &draft, &imported)?;
     if stored_bytes != imported_bytes {
         return Err(import_conflict(document, "version content differs"));
     }

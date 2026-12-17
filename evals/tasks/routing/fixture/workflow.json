@@ -1,0 +1,58 @@
+{
+  "def_id": "routing",
+  "name": "Typed condition routing",
+  "version": 1,
+  "settings": {},
+  "nodes": [
+    {
+      "node_key": "start",
+      "kind": "start",
+      "config": {}
+    },
+    {
+      "node_key": "check",
+      "kind": "condition",
+      "config": {
+        "expression": {
+          "op": "==",
+          "left": "{{run.input.accepted}}",
+          "right": true
+        }
+      }
+    },
+    {
+      "node_key": "finish",
+      "kind": "end",
+      "config": {
+        "outcome": "succeeded"
+      }
+    },
+    {
+      "node_key": "reject",
+      "kind": "end",
+      "config": {
+        "outcome": "failed"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "edge_id": "start-ok",
+      "from_node": "start",
+      "from_port": "ok",
+      "to_node": "check"
+    },
+    {
+      "edge_id": "check-true",
+      "from_node": "check",
+      "from_port": "true",
+      "to_node": "finish"
+    },
+    {
+      "edge_id": "check-false",
+      "from_node": "check",
+      "from_port": "false",
+      "to_node": "reject"
+    }
+  ]
+}

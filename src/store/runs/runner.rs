@@ -6,6 +6,9 @@ pub(in crate::store) use budget::refresh as refresh_run_budget;
 mod cancel;
 mod controls;
 mod execution;
+mod gates;
+mod snapshots;
+pub(crate) use execution::AgentJob;
 
 use super::{get_run_on, Db, NodeRunStatus, RunMode, RunRecord, RunStatus, SqliteStoreError};
 use crate::store::events::enqueue_event_on;
@@ -53,6 +56,8 @@ pub enum WorkflowRunError {
     RunAlreadyExists,
     #[error("workflow run was not found")]
     RunMissing,
+    #[error("legacy run is read-only here, use ember workflow")]
+    LegacyRun,
     #[error("workflow event was not found")]
     EventMissing,
     #[error("invalid workflow budget")]
@@ -107,7 +112,50 @@ impl Db {
     ) -> Result<i64, WorkflowRunError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version = get_version(&tx, run.def_id, run.def_version)?;
+        let event = Self::insert_pinned_run(&tx, run, now)?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    pub(crate) fn start_latest_workflow(
+        &self,
+        def_id: &str,
+        mode: RunMode,
+        input: &Value,
+        now: i64,
+    ) -> Result<RunRecord, WorkflowRunError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = tx.query_row(
+            "SELECT MAX(version) FROM workflow_def_versions WHERE def_id=?1 AND status='published'",
+            [def_id], |r| r.get::<_,Option<i64>>(0)
+        )?.ok_or(WorkflowRunError::DefinitionNotPublished)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        Self::insert_pinned_run(
+            &tx,
+            &NewWorkflowRun {
+                run_id: &id,
+                def_id,
+                def_version: version,
+                mode,
+                title: def_id,
+                input,
+                settings: &serde_json::json!({}),
+                created_by: "owner",
+            },
+            now,
+        )?;
+        let run = get_run_on(&tx, &id)?.ok_or(WorkflowRunError::RunMissing)?;
+        tx.commit()?;
+        Ok(run)
+    }
+
+    fn insert_pinned_run(
+        tx: &Connection,
+        run: &NewWorkflowRun<'_>,
+        now: i64,
+    ) -> Result<i64, WorkflowRunError> {
+        let version = get_version(tx, run.def_id, run.def_version)?;
         let version = version
             .filter(|v| v.status == "published")
             .ok_or(WorkflowRunError::DefinitionNotPublished)?;
@@ -136,9 +184,55 @@ impl Db {
         if changed != 1 {
             return Err(WorkflowRunError::RunAlreadyExists);
         }
-        let event = enqueue_follow_up(&tx, run.run_id, RUN_STARTED, &StartPayload {}, now)?;
+        enqueue_follow_up(tx, run.run_id, RUN_STARTED, &StartPayload {}, now)
+    }
+
+    /// Apply an owner command and record its receipt in a single transaction.
+    /// The prompt belongs to the immutable attempt, never to events.tail.
+    pub(crate) fn submit_workflow_command(
+        &self,
+        id: &str,
+        mut payload: Value,
+        now: i64,
+    ) -> Result<RunRecord, WorkflowRunError> {
+        let command: controls::Command = parse_payload(&payload.to_string())?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let run = get_run_on(&tx, id)?.ok_or(WorkflowRunError::RunMissing)?;
+        ensure_graph_control(&tx, &run)?;
+        if !matches!(
+            command,
+            controls::Command::Cancel {}
+                | controls::Command::Pause {}
+                | controls::Command::Resume {}
+        ) && budget::refresh(&tx, id, now)?
+        {
+            tx.commit()?;
+            return Err(WorkflowRunError::InvalidTransition);
+        }
+        if let Some(object) = payload.as_object_mut() {
+            object.remove("prompt_override");
+        }
+        let event = NewEvent::new(
+            Some(id.to_owned()),
+            "user.command",
+            payload.to_string(),
+            format!("workflow:owner:{}", uuid::Uuid::new_v4()),
+            now,
+        );
+        let EnqueueResult::Inserted(event_id) = enqueue_event_on(&tx, &event)? else {
+            return Err(WorkflowRunError::EventNotInserted);
+        };
+        controls::apply(&tx, &run, event_id, &command, now)?;
+        controls::sync_status(&tx, id)?;
+        budget::refresh(&tx, id, now)?;
+        expect_changed(tx.execute(
+            "UPDATE events SET status='done',done_at=?2 WHERE id=?1 AND status='pending'",
+            params![event_id, now],
+        )?)?;
+        let result = get_run_on(&tx, id)?.ok_or(WorkflowRunError::RunMissing)?;
         tx.commit()?;
-        Ok(event)
+        Ok(result)
     }
 
     /// Apply a trusted persisted event identified by its queue row ID.
@@ -160,10 +254,12 @@ impl Db {
         now: i64,
         dispatch_ready: bool,
     ) -> Result<WorkflowEventApplication, WorkflowRunError> {
+        let mut staged = snapshots::stage(self, event_id)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let event = read_workflow_event(&tx, event_id)?;
         let run = get_run_on(&tx, &event.run_id)?.ok_or(WorkflowRunError::RunMissing)?;
+        ensure_graph_control(&tx, &run)?;
         // Recheck in the admission transaction, including after a long queue wait.
         let ready = matches!(event.input, RunnerInput::Attempt(_, AttemptEvent::Ready));
         // Capture pause under the same lock as admission. A socket resume
@@ -206,7 +302,7 @@ impl Db {
             RunnerInput::Command(command) => controls::apply(&tx, &run, event_id, &command, now)?,
             RunnerInput::RunStarted => apply_start(&tx, &run, now)?,
             RunnerInput::Attempt(attempt, input) => {
-                apply_attempt(&tx, &run, &attempt, &input, now)?
+                snapshots::apply(&tx, &run, &attempt, input, event_id, &mut staged, now)?
             }
         };
         if application == WorkflowEventApplication::Applied {
@@ -214,6 +310,8 @@ impl Db {
             budget::refresh(&tx, &run.run_id, now)?;
         }
         tx.commit()?;
+        drop(conn);
+        snapshots::retain(staged);
         Ok(application)
     }
 }
@@ -243,6 +341,17 @@ enum RunnerInput {
 struct StoredWorkflowEvent {
     run_id: String,
     input: RunnerInput,
+}
+
+fn ensure_graph_control(conn: &Connection, run: &RunRecord) -> Result<(), WorkflowRunError> {
+    if matches!(
+        run.def_id.as_str(),
+        "legacy-app" | "legacy-service" | "ember-p2-app" | "ember-p2-service"
+    ) && Db::legacy_workflow_on(conn, &run.run_id)?
+    {
+        return Err(WorkflowRunError::LegacyRun);
+    }
+    Ok(())
 }
 
 fn read_workflow_event(

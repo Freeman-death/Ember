@@ -121,6 +121,7 @@ impl Db {
             }
         })?;
         let graph = load_graph(&tx, def_id, version)?;
+        crate::workflow::validate::command_env(&draft.settings)?;
         validate(&graph, &PreloadedRoles(available_roles))?;
         let checksum = canonical_checksum(&definition.into(), &draft, &graph)?;
         let changed = tx.execute(
@@ -360,6 +361,13 @@ fn insert_graph(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     for edge in &graph.edges {
+        let limit = edge.traversal_limit();
+        if edge.on_exhausted.is_some() && limit.is_none() {
+            return Err(ValidationError::InvalidGuard {
+                edge_id: edge.edge_id.clone(),
+            }
+            .into());
+        }
         let inserted = edge_insert.execute(params![
             def_id,
             version,
@@ -367,7 +375,7 @@ fn insert_graph(
             edge.from_node,
             edge.from_port,
             edge.to_node,
-            edge.max_traversals,
+            limit,
             edge.on_exhausted,
         ])?;
         ensure_changed(inserted, def_id, version)?;

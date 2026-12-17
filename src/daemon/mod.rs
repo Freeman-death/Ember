@@ -43,7 +43,9 @@ pub mod session_conn;
 pub mod snapshot;
 mod transport;
 mod workflow;
+mod workflow_agents;
 pub mod workflow_defs;
+mod workflow_runs;
 
 use crate::approver::Approver;
 use crate::config::AppConfig;
@@ -139,6 +141,7 @@ pub enum DaemonError {
     Engine(runtime::EngineError),
     Runtime,
     Signals,
+    CommandWorkspace,
     Control(ControlError),
     /// `--http` was requested in a build without `--features
     /// http-ingress`: refusing to start rather than silently running
@@ -166,6 +169,9 @@ impl fmt::Display for DaemonError {
             DaemonError::Log => f.write_str("cannot open the daemon log"),
             DaemonError::Engine(e) => write!(f, "{e}"),
             DaemonError::Runtime => f.write_str("cannot start the daemon I/O runtime"),
+            DaemonError::CommandWorkspace => {
+                f.write_str("cannot open workflow command directories")
+            }
             DaemonError::Signals => f.write_str("cannot install the daemon signal handlers"),
             DaemonError::Control(e) => write!(f, "{e}"),
             DaemonError::HttpIngressDisabled => f.write_str(
@@ -393,6 +399,22 @@ impl Daemon {
         let lock = InstanceLock::acquire(&config.data_dir, std::process::id())?;
         let mut logger = JsonLogger::open(config.log.clone()).map_err(|_| DaemonError::Log)?;
         let db = Db::open(&app.db_path)?;
+        let db = if std::env::var_os("EMBER_WORKFLOW_COMMANDS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            let mut db = db
+                .with_command_workspace(&app.workspace, &config.data_dir)
+                .map_err(|_| DaemonError::CommandWorkspace)?;
+            use tokio::sync::Semaphore;
+            let limit = config
+                .dispatcher
+                .concurrency
+                .clamp(1, Semaphore::MAX_PERMITS);
+            db.command_slots = Some(Arc::new(Semaphore::new(limit)));
+            db
+        } else {
+            db
+        };
         let pid = std::process::id();
         let started_at = now_unix();
         db.set_daemon_state("instance_pid", &pid.to_string())?;
@@ -562,7 +584,11 @@ async fn run_loop(
         &mut sigint,
         control_state.as_deref(),
     )
-    .await?;
+    .await;
+    if let Some(slots) = &db.command_slots {
+        slots.close();
+    }
+    let exit = exit?;
     // Stop the control listener (a signal-initiated drain must not leave
     // it accepting) and let any in-flight connection handler finish.
     if let Some(state) = &control_state {

@@ -35,6 +35,7 @@ pub(crate) fn print_help() {
     );
     println!("  ember resume [<run>|--all]    resume a paused run's queue");
     println!("  ember events [--run <id>] [--follow]  list/stream queued events");
+    println!("  ember profile <command>       list, use, create or edit agent prompt profiles");
     println!("  ember workflow <cmd> ...       P2 app/service workflow (create|snapshot|test|review|approve|promote|preview|external|status|verify-staging)");
     println!("  ember import hermes [--skills] [--env]  copy Hermes skills/key into ~/.config/ember (explicit, one-time)");
     println!("  ember security <cmd> ...       P5 security mode (status|validate-scope); separate state, fail-closed scope gate");

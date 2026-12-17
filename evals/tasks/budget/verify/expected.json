@@ -1,0 +1,11 @@
+{
+  "status": "paused",
+  "nodes": [
+    {
+      "node_key": "start",
+      "attempt": 1,
+      "status": "ready",
+      "port": null
+    }
+  ]
+}

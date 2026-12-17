@@ -137,6 +137,18 @@ impl super::App {
     /// Commands answered with a host effect (or a transcript clear).
     fn effect_command(&mut self, text: &str) -> Option<Vec<Effect>> {
         match text {
+            "/profile" => {
+                if self.busy {
+                    self.push_notice("Wait for the current turn to finish.".into());
+                    return Some(Vec::new());
+                }
+                self.overlay = Some(super::Overlay::Profiles {
+                    ids: Vec::new(),
+                    active: String::new(),
+                    selected: 0,
+                });
+                Some(vec![Effect::ListProfiles])
+            }
             "/new" => Some(vec![Effect::NewThread]),
             "/quit" | "/exit" => Some(vec![Effect::Quit]),
             "/clear" => {
@@ -181,6 +193,8 @@ impl super::App {
     fn send_prompt(&mut self, text: String) -> Vec<Effect> {
         self.transcript.push(TranscriptLine::User(text.clone()));
         self.busy = true;
+        self.done_at = None;
+        self.error_at = None;
         self.cancelling = false;
         self.submitted_prompt = Some(text.clone());
         self.thinking.clear();

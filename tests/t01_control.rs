@@ -108,10 +108,12 @@ fn spawn_shipped_daemon(dir: &Path, extra: &[(&str, &str)]) -> Child {
     cmd.spawn().expect("spawn ember daemon")
 }
 
-/// Wait for the control socket to exist, then return its path.
+/// Binding creates the socket path before listen makes it connectable.
 fn wait_for_socket(dir: &Path) -> PathBuf {
     let path = socket_path(dir);
-    wait_until("control socket", Duration::from_secs(60), || path.exists());
+    wait_until("control socket", Duration::from_secs(60), || {
+        std::os::unix::net::UnixStream::connect(&path).is_ok()
+    });
     path
 }
 
@@ -169,26 +171,37 @@ fn status_of(path: &Path) -> StatusResult {
 
 /// Open a raw connection, write `line`, read one response line back.
 ///
-/// A `BrokenPipe` on write is tolerated: for an oversized line the
-/// server stops reading at the bound, writes its `payload_too_large`
-/// frame and closes, so it may close while a large client write is
-/// still in flight. That race must not hide the response — the
-/// assertions on the returned frame are unchanged, and a missing or
-/// wrong frame still fails the read/assert below. (QA regression fix:
-/// this helper previously panicked with BrokenPipe ~1 in 7 runs.)
+/// The server replies as soon as an oversized line exceeds the bound.
+/// macOS may report a disconnected writer before the unread reply is
+/// consumed. Require the typed refusal in that case, and propagate all
+/// write failures on ordinary requests.
 fn raw_roundtrip(path: &Path, line: &str) -> String {
     rt().block_on(async {
         let mut stream = UnixStream::connect(path).await.expect("connect");
-        match stream.write_all(line.as_bytes()).await {
-            Ok(()) => {
-                let _ = stream.flush().await;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-            Err(e) => panic!("write request: {e}"),
+        let sent = stream.write_all(line.as_bytes()).await;
+        if let Err(e) = &sent {
+            use std::io::ErrorKind::{BrokenPipe, NotConnected};
+            assert!(
+                line.trim_end_matches('\n').len() > protocol::MAX_REQUEST_BYTES
+                    && matches!(e.kind(), BrokenPipe | NotConnected),
+                "write request: {e}"
+            );
+        } else {
+            stream.flush().await.expect("flush request");
         }
         let mut reader = BufReader::new(stream);
         let mut text = String::new();
         reader.read_line(&mut text).await.expect("read response");
+        if sent.is_err() {
+            let frame: ResponseEnvelope = serde_json::from_str(&text).expect("oversized reply");
+            assert!(matches!(
+                frame.body,
+                protocol::Response::Error {
+                    code: protocol::ErrorCode::PayloadTooLarge,
+                    ..
+                }
+            ));
+        }
         text
     })
 }

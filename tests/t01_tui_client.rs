@@ -179,6 +179,8 @@ fn describe(ev: &UiEvent) -> String {
         UiEvent::OAuthRequired { url } => format!("OAuth({url})"),
         UiEvent::RoundFinished { .. } => "RoundFinished".into(),
         UiEvent::TurnFinished => "TurnFinished".into(),
+        UiEvent::ProfilesUnavailable => "ProfilesUnavailable".into(),
+        UiEvent::Profiles { ids, active } => format!("Profiles({ids:?}, {active})"),
         UiEvent::SessionHistory(messages) => format!("SessionHistory({messages:?})"),
         UiEvent::TurnFailed(message) => format!("TurnFailed({message})"),
         UiEvent::TurnCancelled => "TurnCancelled".into(),
@@ -1359,6 +1361,52 @@ fn attach_reports_the_database_prompt_byte_count() {
 }
 
 #[test]
+fn daemon_snapshots_keep_the_loaded_profile_until_restart() {
+    let dir = short_data_dir("profile-switch");
+    let db = ember::store::Db::open(&dir.path().join("ember.db")).expect("initialize schema");
+    let default_id = ember::store::DEFAULT_AGENT_PROFILE_ID;
+    let old_bytes = db
+        .agent_profile(default_id)
+        .expect("default profile")
+        .system_prompt
+        .len();
+    let prompt = "Profil concentré";
+    rusqlite::Connection::open(dir.path().join("ember.db"))
+        .expect("open fixture database")
+        .execute(
+            "INSERT INTO agent_profiles (profile_id, name, system_prompt, worker_preamble)
+             VALUES ('focused', 'Focused', ?1, 'Focused worker')",
+            [prompt],
+        )
+        .expect("add alternate profile");
+
+    let current_bytes = || {
+        let path = wait_for_socket(dir.path());
+        let (_, snapshot) = rt()
+            .block_on(SessionClient::connect_attach(&path, "profile-switch"))
+            .expect("attach and read snapshot");
+        snapshot
+            .context_segments
+            .into_iter()
+            .find_map(|(label, bytes)| (label == "System prompt").then_some(bytes))
+    };
+
+    let daemon = spawn_daemon(dir.path(), &[]);
+    wait_for_socket(dir.path());
+    db.select_agent_profile("focused")
+        .expect("persist new selection");
+    let before_restart = current_bytes();
+    stop_daemon(daemon);
+
+    let daemon = spawn_daemon(dir.path(), &[]);
+    let after_restart = current_bytes();
+    stop_daemon(daemon);
+
+    assert_eq!(before_restart, Some(old_bytes));
+    assert_eq!(after_restart, Some(prompt.len()));
+}
+
+#[test]
 fn oversized_persisted_memory_fails_attach_before_snapshot_materialization() {
     let dir = short_data_dir("oversized-snapshot");
     let daemon = spawn_daemon(dir.path(), &[]);
@@ -1395,4 +1443,53 @@ fn oversized_persisted_memory_fails_attach_before_snapshot_materialization() {
         assert_raw_error(&attach, "snapshot-attach", ErrorCode::PayloadTooLarge);
     });
     stop_daemon(daemon);
+}
+
+#[test]
+fn live_profile_switch_keeps_daemon_conversation_and_refreshes_context() {
+    use ember::tui::Effect;
+    let dir = short_data_dir("switch-live");
+    let db = ember::store::Db::open(&dir.path().join("ember.db")).unwrap();
+    let prompt = "Live profile é";
+    db.create_agent_profile("focused", "Focused", prompt, None)
+        .unwrap();
+    let daemon = spawn_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    let result = rt().block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut client, initial) = SessionClient::connect_attach(&path, "profile-live")
+                .await
+                .unwrap();
+            client.prompt("before").unwrap();
+            collect_until_turn_finished(&mut client, 20).await;
+            client.effect(&Effect::ListProfiles).unwrap();
+            loop {
+                if let SessionEvent::Ui(UiEvent::Profiles { ids, active }) =
+                    client.events.recv().await.unwrap()
+                {
+                    assert_eq!(ids, ["default", "focused"]);
+                    assert_eq!(active, "default");
+                    break;
+                }
+            }
+            client
+                .effect(&Effect::SwitchProfile("focused".into()))
+                .unwrap();
+            loop {
+                if let SessionEvent::Snapshot(snapshot) = client.events.recv().await.unwrap() {
+                    assert_eq!(snapshot.root_thread_id, initial.root_thread_id);
+                    assert!(snapshot
+                        .context_segments
+                        .contains(&("System prompt".into(), prompt.len())));
+                    break;
+                }
+            }
+            client.prompt("after").unwrap();
+            collect_until_turn_finished(&mut client, 20).await;
+        })
+        .await
+    });
+    stop_daemon(daemon);
+    result.unwrap();
+    assert_eq!(db.selected_agent_profile_id().unwrap(), "focused");
 }

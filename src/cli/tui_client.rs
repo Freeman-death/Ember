@@ -108,7 +108,7 @@ fn bridge_approval(
 
 /// Run the TUI against the daemon at `socket_path`. Returns the
 /// process exit code. The daemon session survives our exit.
-pub(crate) async fn run_tui_client(socket_path: &Path) -> i32 {
+pub(crate) async fn run_tui_client(socket_path: &Path, fake: bool) -> i32 {
     let client_id = format!("tui-{}", uuid::Uuid::new_v4());
     let (client, snapshot) = match SessionClient::connect_attach(socket_path, &client_id).await {
         Ok(pair) => pair,
@@ -147,6 +147,7 @@ pub(crate) async fn run_tui_client(socket_path: &Path) -> i32 {
         interrupt: interrupt_flag.clone(),
         slot: Some(slot.clone()),
         shutdown: ui_shutdown.clone(),
+        fake_model: fake || snapshot.suppress_tps,
     });
 
     let handle = client.handle();
@@ -176,6 +177,7 @@ fn build_app(snapshot: &SessionSnapshot) -> SharedApp {
         },
         no_color,
     );
+    app.set_unicode(ember::ascii::unicode_supported());
     app.set_model_items(
         snapshot
             .model_items

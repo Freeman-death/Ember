@@ -330,7 +330,10 @@ fn draft_writes_refuse_configs_that_cannot_be_read_back() {
     let mut blank = valid.clone();
     blank.settings = json!({"mode":"uncommitted"});
     blank.graph.nodes[1].config = NodeConfig::Command(CommandConfig {
+        snapshot: None,
         command: " ".into(),
+        timeout_secs: None,
+        evidence: None,
     });
 
     let mut too_deep = valid.clone();

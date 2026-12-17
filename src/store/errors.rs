@@ -52,8 +52,10 @@ pub enum SqliteStoreError {
     },
     #[error("sqlite store: cannot activate unknown skill '{skill_name}'")]
     UnknownSkill { skill_name: String },
-    #[error("sqlite store: default agent profile is unavailable")]
+    #[error("sqlite store: agent profile is unavailable")]
     AgentProfileUnavailable,
+    #[error("profile ID already exists or the default worker preamble is unavailable")]
+    ProfileCreationFailed,
     #[error("response exceeds the maximum size")]
     ResponseTooLarge,
     #[error("sqlite store: bad flag column")]

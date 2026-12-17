@@ -63,6 +63,10 @@ fn main() {
     // repo"` keeps the prompt (the token is `--once`, not `status`).
     if let Some(sub) = args.get(1).map(|s| s.as_str()) {
         let code = match sub {
+            "eval" => Some(cli::eval_cmd::run(&args[2..])),
+            "run" => Some(cli::run_cmd::run(&args[2..])),
+            "roles" => Some(cli::roles_cmd::run(&args[2..])),
+            "profile" => Some(cli::profile_cmd::run(&args[2..])),
             "status" => Some(cli::daemon_cmd::run_status_cli(&args[2..])),
             "pause" => Some(cli::daemon_cmd::run_pause_cli(&args[2..])),
             "resume" => Some(cli::daemon_cmd::run_resume_cli(&args[2..])),

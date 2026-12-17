@@ -52,8 +52,10 @@ workflow agent lifecycle, structured completion, the "main agent" as a role.
 - **D6 — Approvals in unattended runs.** A workflow agent cannot prompt a TTY.
   Tool calls needing approval become `gate`-like approval requests delivered
   through channels (T12); the agent thread waits as persisted state
-  (`sleep_until_event_or_input` pattern). Roles may pre-authorize tool classes
-  inside their worktree (`approvals.auto_in_worktree = true`).
+  (`sleep_until_event_or_input` pattern). Land [T20](T20-agent-safety.md)
+  slices 1–2 with T05. Keep unattended auto-approval disabled until T20
+  is complete. Only then may roles pre-authorize tool classes inside their
+  worktree (`approvals.auto_in_worktree = true`), subject to T20 checks.
 - **D7 — The main agent is a role too** (`main`): talks to you, can start runs
   (`run_start`), summarise plans, answer status; it never executes workflow
   nodes itself.

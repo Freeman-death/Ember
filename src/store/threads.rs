@@ -17,6 +17,7 @@ impl Db {
                  (SELECT message_json FROM messages WHERE thread_id=t.thread_id ORDER BY ord ASC LIMIT 1) \
                  FROM threads t LEFT JOIN messages m ON m.thread_id=t.thread_id \
                  WHERE t.parent_thread_id IS NULL AND t.deleted_at IS NULL AND t.is_compaction=0 \
+                 AND NOT EXISTS (SELECT 1 FROM thread_scopes s WHERE s.thread_id=t.thread_id AND s.run_id IS NOT NULL) \
                  GROUP BY t.thread_id ORDER BY COALESCE(MAX(m.rowid),0) DESC, t.thread_id ASC",
             )
             ?;
@@ -39,7 +40,8 @@ impl Db {
         Ok(self.lock()?.query_row(
             "SELECT EXISTS (SELECT 1 FROM threads WHERE thread_id = ?1
              AND parent_thread_id IS NULL AND root_thread_id = thread_id
-             AND deleted_at IS NULL AND is_compaction = 0)",
+             AND deleted_at IS NULL AND is_compaction = 0
+             AND NOT EXISTS (SELECT 1 FROM thread_scopes s WHERE s.thread_id=?1 AND s.run_id IS NOT NULL))",
             [id],
             |row| row.get(0),
         )?)

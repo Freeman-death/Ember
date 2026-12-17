@@ -45,6 +45,11 @@ pub enum UiEventWire {
         stream_ms: u64,
     },
     TurnFinished,
+    ProfilesUnavailable,
+    Profiles {
+        ids: Vec<String>,
+        active: String,
+    },
     SessionHistory {
         messages: Vec<HistoryMessage>,
     },
@@ -88,6 +93,11 @@ impl UiEventWire {
                 stream_ms: stream.as_millis() as u64,
             },
             UiEvent::TurnFinished => UiEventWire::TurnFinished,
+            UiEvent::ProfilesUnavailable => Self::ProfilesUnavailable,
+            UiEvent::Profiles { ids, active } => Self::Profiles {
+                ids: ids.clone(),
+                active: active.clone(),
+            },
             UiEvent::SessionHistory(messages) => UiEventWire::SessionHistory {
                 messages: messages.clone(),
             },
@@ -123,6 +133,8 @@ impl UiEventWire {
                 stream: Duration::from_millis(stream_ms),
             },
             UiEventWire::TurnFinished => UiEvent::TurnFinished,
+            UiEventWire::ProfilesUnavailable => UiEvent::ProfilesUnavailable,
+            UiEventWire::Profiles { ids, active } => UiEvent::Profiles { ids, active },
             UiEventWire::SessionHistory { messages } => UiEvent::SessionHistory(messages),
             UiEventWire::TurnFailed { message } => UiEvent::TurnFailed(message),
             UiEventWire::TurnCancelled => UiEvent::TurnCancelled,

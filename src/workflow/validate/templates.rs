@@ -3,8 +3,26 @@ use super::ValidationError;
 
 pub(super) fn validate(
     node: &WorkflowNode,
-    upstream: impl FnMut(&str) -> bool,
+    mut upstream: impl FnMut(&str) -> bool,
 ) -> Result<(), ValidationError> {
+    if let Some(snapshot) = node.config.snapshot() {
+        let mut check = ReferenceCheck {
+            node,
+            field: "snapshot.source",
+            upstream: |key: &str| {
+                (!matches!(node.config, NodeConfig::Gate(_)) && key == node.node_key)
+                    || upstream(key)
+            },
+        };
+        let source = snapshot.source.trim();
+        if source.contains("{{") || source.contains("}}") {
+            let reference = source
+                .strip_prefix("{{")
+                .and_then(|s| s.strip_suffix("}}"))
+                .ok_or_else(|| check.malformed())?;
+            check.reference(reference)?;
+        }
+    }
     let (field, text, single_reference) = match &node.config {
         NodeConfig::Agent(config) => {
             let Some(brief) = &config.brief_template else {
@@ -67,6 +85,16 @@ impl<F: FnMut(&str) -> bool> ReferenceCheck<'_, F> {
         let mut parts = reference.trim().split('.');
         let root = parts.next();
         let next = parts.next();
+        if self.field != "snapshot.source"
+            && root == Some("item")
+            && matches!(self.node.config, NodeConfig::Agent(_))
+        {
+            return if next.is_none_or(segment) && parts.all(segment) {
+                Ok(())
+            } else {
+                Err(self.malformed())
+            };
+        }
         let producer = match (root, next) {
             (Some("run"), Some("input")) => None,
             (Some("nodes"), Some(key)) if segment(key) && parts.next() == Some("output") => {

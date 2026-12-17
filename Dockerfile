@@ -11,11 +11,13 @@ WORKDIR /app
 
 COPY Cargo.toml Cargo.lock README.md ./
 COPY src ./src
+COPY assets/roles ./assets/roles
 COPY tests ./tests
 COPY scripts ./scripts
 
 
 FROM base AS test
+COPY evals ./evals
 
 # rust:1-slim-bookworm uses the minimal rustup profile; fmt/clippy are not included by default.
 RUN rustup component add rustfmt clippy

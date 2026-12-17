@@ -13,6 +13,16 @@ pub(super) async fn handle_effect(
         hub.send_ui(UiEventWire::Notice { text });
     };
     match eff {
+        Effect::ListProfiles
+        | Effect::SwitchProfile(_)
+        | Effect::ResumeSession(_)
+        | Effect::NewThread => {
+            if let Some(s) = session {
+                let (event, refresh) = crate::tui::selection_effect(s, &eff).await;
+                hub.send_ui(UiEventWire::from_event(&event));
+                return refresh;
+            }
+        }
         Effect::PersistModel {
             provider_id,
             model_id,
@@ -27,21 +37,6 @@ pub(super) async fn handle_effect(
                     settings.provider_id = Some(provider_id.clone());
                     settings.model_id = Some(model_id.clone());
                 });
-            }
-        }
-        effect @ (Effect::ResumeSession(_) | Effect::NewThread) => {
-            if let Some(session) = session {
-                let target = match &effect {
-                    Effect::ResumeSession(id) => Some(id.as_str()),
-                    _ => None,
-                };
-                match session.select_tui_thread(target).await {
-                    Ok(messages) => {
-                        hub.send_ui(UiEventWire::SessionHistory { messages });
-                        return true;
-                    }
-                    Err(error) => notice(format!("Could not switch sessions. {error}")),
-                }
             }
         }
         Effect::StopChild(id) => {

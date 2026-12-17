@@ -96,7 +96,7 @@ pub(crate) fn lock_app(app: &SharedApp) -> std::sync::MutexGuard<'_, FrameApp> {
 
 #[derive(Default)]
 struct DrawState {
-    last: Option<(Size, Option<String>)>,
+    last: Option<(Size, Option<String>, Option<String>)>,
 }
 
 impl DrawState {
@@ -112,8 +112,9 @@ impl DrawState {
                 && self
                     .last
                     .as_ref()
-                    .is_some_and(|(previous_size, previous_label)| {
+                    .is_some_and(|(previous_size, previous_label, state)| {
                         *previous_size == size
+                            && *state == app.app.state_segment()
                             && *previous_label == ember::tui::render::waiting_label(&app.app)
                     })
             {
@@ -121,12 +122,14 @@ impl DrawState {
             }
         }
 
+        let mut state = None;
         let mut waiting_label = None;
         // The terminal may clear on resize before invoking this callback
         // and flushes afterward. Hold the app lock only during composition.
         let result = terminal.draw(|f| {
             let mut app = lock_app(shared);
             let area = f.area();
+            state = app.app.state_segment();
             waiting_label = ember::tui::render::waiting_label(&app.app);
             *f.buffer_mut() = ember::tui::render::render_with_waiting_label(
                 &app.app,
@@ -141,7 +144,7 @@ impl DrawState {
         match result {
             Ok(frame) => {
                 let mut app = lock_app(shared);
-                self.last = Some((frame.area.as_size(), waiting_label));
+                self.last = Some((frame.area.as_size(), waiting_label, state));
                 app.approval_presented = app.app.approval_active();
                 Ok(true)
             }
@@ -153,7 +156,9 @@ impl DrawState {
     }
 }
 
+mod splash;
 pub(crate) struct UiFrameCtx {
+    pub(crate) fake_model: bool,
     pub(crate) app: SharedApp,
     pub(crate) ui_rx: std::sync::mpsc::Receiver<ember::tui::UiEvent>,
     pub(crate) effect_tx: tokio::sync::mpsc::UnboundedSender<ember::tui::Effect>,
@@ -279,6 +284,13 @@ pub(crate) fn spawn_ui_thread(ctx: UiFrameCtx) -> std::thread::JoinHandle<()> {
             }
         });
         let _ = terminal.clear();
+        if ember::ascii::splash_enabled(ctx.fake_model) && std::env::var_os("NO_COLOR").is_none() {
+            if let Some(AppInput::Paste(text)) =
+                splash::play(&mut terminal, &input_rx, ember::ascii::unicode_supported())
+            {
+                lock_app(&ctx.app).edit().update(AppInput::Paste(text));
+            }
+        }
         let mut quit = false;
         let mut draw = DrawState::default();
         while !quit && !ctx.shutdown.load(Ordering::SeqCst) {
@@ -447,6 +459,18 @@ async fn handle_idle_effect(
         let _ = ui_tx.send(ember::tui::UiEvent::Notice(text));
     };
     match eff {
+        Effect::ListProfiles
+        | Effect::SwitchProfile(_)
+        | Effect::ResumeSession(_)
+        | Effect::NewThread => {
+            if let Some(s) = session {
+                let (event, refresh) = ember::tui::selection_effect(s, &eff).await;
+                let _ = ui_tx.send(event);
+                if refresh {
+                    refresh_tui_snapshots(s, app).await;
+                }
+            }
+        }
         Effect::PersistModel {
             provider_id,
             model_id,
@@ -460,21 +484,6 @@ async fn handle_idle_effect(
                 settings.provider_id = Some(provider_id.clone());
                 settings.model_id = Some(model_id.clone());
             });
-        }
-        effect @ (Effect::ResumeSession(_) | Effect::NewThread) => {
-            if let Some(session) = session {
-                let target = match &effect {
-                    Effect::ResumeSession(id) => Some(id.as_str()),
-                    _ => None,
-                };
-                match session.select_tui_thread(target).await {
-                    Ok(history) => {
-                        let _ = ui_tx.send(ember::tui::UiEvent::SessionHistory(history));
-                        refresh_tui_snapshots(session, app).await;
-                    }
-                    Err(error) => notice(format!("Could not switch sessions. {error}")),
-                }
-            }
         }
         Effect::StopChild(id) => {
             if let Some(s) = session {
@@ -682,6 +691,11 @@ mod redraw_tests {
         assert!(paint(&mut draw, &mut terminal, &app));
         clock.advance(Duration::from_millis(1));
         assert!(!paint(&mut draw, &mut terminal, &app));
+        clock.advance(Duration::from_millis(200));
+        assert!(paint(&mut draw, &mut terminal, &app));
+        // After ten seconds the timer rounds to seconds. The spinner still ticks.
+        clock.advance(Duration::from_millis(9800));
+        assert!(paint(&mut draw, &mut terminal, &app));
         clock.advance(Duration::from_millis(200));
         assert!(paint(&mut draw, &mut terminal, &app));
 

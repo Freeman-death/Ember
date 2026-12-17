@@ -80,6 +80,7 @@ pub struct Session {
     pub stop_sender: tools::subagent::StopChildSender,
     pub handle: ThreadHandle,
     pub db: Db,
+    pub(crate) profile_id: std::rc::Rc<std::cell::RefCell<String>>,
     pub selection: Arc<Mutex<ModelSelection>>,
     pub registry: Arc<ProviderRegistry>,
     /// Concrete scripted provider when `--fake` registered one (tests read
@@ -143,6 +144,7 @@ fn tool_result_ok(summary: &str) -> bool {
 
 async fn attach_or_launch_root(
     system: &super::EmberSystem,
+    db: &Db,
     config: &AppConfig,
 ) -> Result<ThreadHandle, SessionError> {
     // Attach-or-launch the root: per-thread tools/prompt/model resolve
@@ -150,6 +152,9 @@ async fn attach_or_launch_root(
     // resumed after restart resolves the same (scoped) configuration.
     let settings = config.current_settings();
     if let Some(saved_id) = settings.thread_id {
+        if db.is_workflow_thread(&saved_id)? {
+            return Err("Workflow threads cannot be resumed as interactive sessions.".into());
+        }
         let tid = ThreadId::from(saved_id);
         if let Some(h) = system.thread_handle(&tid).await? {
             return Ok(h);
@@ -273,6 +278,12 @@ fn handle_turn_event(
     Ok(false)
 }
 
+fn refresh_startup_skills(db: &Db, config: &AppConfig) {
+    // Refresh the frontmatter-only registry before the first thread resolves.
+    let roots = crate::skills::skill_roots(&config.workspace, &config.user_skills_dir);
+    let _ = db.refresh_skill_registry(&crate::skills::discover_skills(&roots));
+}
+
 impl Session {
     pub async fn start(
         config: AppConfig,
@@ -303,19 +314,19 @@ impl Session {
         interactive_startup: bool,
     ) -> Result<Session, SessionError> {
         let db = Db::open(&config.db_path)?;
-        // Slice-6 discovery: refresh the frontmatter-only registry
-        // before the first resolve (bodies are never stored).
-        {
-            let roots = crate::skills::skill_roots(&config.workspace, &config.user_skills_dir);
-            let _ = db.refresh_skill_registry(&crate::skills::discover_skills(&roots));
-        }
+        let profile_id = std::rc::Rc::new(std::cell::RefCell::new(db.selected_agent_profile_id()?));
+        refresh_startup_skills(&db, &config);
         let (registry, scripted) = build_registry(&config);
+        let main = db
+            .active_agent_role("main")?
+            .ok_or("main role unavailable")?;
+        let role_model = (cli_model.is_none() && !main.model.is_empty()).then_some(main.model);
         let selection = Arc::new(Mutex::new(
             select_model(
                 &config,
                 &registry,
                 cli_provider,
-                cli_model,
+                cli_model.or_else(|| role_model.clone()),
                 !interactive_startup,
             )
             .await,
@@ -323,6 +334,7 @@ impl Session {
         let interactive = InteractiveControl::default();
         let model_source = InteractiveModelSource {
             source: DynamicModelSource {
+                role_model,
                 registry: registry.clone(),
                 selection: selection.clone(),
                 db: db.clone(),
@@ -341,6 +353,7 @@ impl Session {
             tokio::sync::mpsc::unbounded_channel::<tools::subagent::StopChildRequest>();
         let thread_config_source = EmberThreadConfigSource {
             db: db.clone(),
+            profile_id: profile_id.clone(),
             workspace,
             approver,
             child_max_tool_calls: config.budget.child_max_tool_calls,
@@ -359,7 +372,7 @@ impl Session {
         .thread_config(thread_config_source)
         .start();
 
-        let handle = attach_or_launch_root(&system, &config).await?;
+        let handle = attach_or_launch_root(&system, &db, &config).await?;
         let root_id = handle.thread_id().as_str().to_string();
         if let Ok(mut guard) = system_slot.lock() {
             *guard = Some(system);
@@ -377,6 +390,7 @@ impl Session {
             stop_sender: stop_tx,
             handle,
             db,
+            profile_id,
             selection,
             registry,
             scripted,

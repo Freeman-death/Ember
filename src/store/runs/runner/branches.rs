@@ -15,7 +15,7 @@ struct Context<'a> {
     now: i64,
 }
 
-fn config<'a>(graph: &'a WorkflowGraph, key: &str) -> ResultOf<&'a NodeConfig> {
+pub(super) fn config<'a>(graph: &'a WorkflowGraph, key: &str) -> ResultOf<&'a NodeConfig> {
     graph
         .nodes
         .iter()
@@ -31,13 +31,42 @@ pub(super) fn begin(
     now: i64,
 ) -> ResultOf<()> {
     let graph = pinned_graph(conn, run)?;
+    let node = config(&graph, &attempt.node_key)?;
+    if node.snapshot().is_some() {
+        // Successful coordinators also need an out-of-transaction snapshot.
+        if !matches!(node, NodeConfig::Join(_))
+            || conn.query_row(
+                "SELECT result='ok' FROM branch_groups WHERE run_id=?1 AND join_node=?2
+             AND parent_branch_id=?3 AND join_attempt=?4",
+                params![
+                    run.run_id,
+                    attempt.node_key,
+                    attempt.branch_id,
+                    attempt.attempt
+                ],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
+    }
+    coordinate(conn, run, &graph, attempt, now)
+}
+
+pub(super) fn coordinate(
+    conn: &Connection,
+    run: &RunRecord,
+    graph: &WorkflowGraph,
+    attempt: &NodeAttempt,
+    now: i64,
+) -> ResultOf<()> {
     let ctx = Context {
         conn,
         run,
-        graph: &graph,
+        graph,
         now,
     };
-    match config(&graph, &attempt.node_key)? {
+    match config(graph, &attempt.node_key)? {
         NodeConfig::Split(_) | NodeConfig::Foreach(_) => ctx.fork(attempt),
         NodeConfig::Join(_) => {
             // The aggregate is generated solely by release(), never by a worker.

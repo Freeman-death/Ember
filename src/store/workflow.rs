@@ -7,6 +7,17 @@ use super::{
 use rusqlite::{params, OptionalExtension};
 
 impl Db {
+    // A P2 run stays under legacy control until the compatibility cutover.
+    // Native graph runs using a seeded definition have no workflow_runs row.
+    pub(crate) fn legacy_workflow_on(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<bool, SqliteStoreError> {
+        let mut stmt =
+            conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE run_id=?1)")?;
+        Ok(stmt.query_row([id], |row| row.get(0))?)
+    }
+
     pub fn insert_workflow_run(
         &self,
         run: &WorkflowRunRecord,
@@ -14,6 +25,7 @@ impl Db {
     ) -> Result<(), SqliteStoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
+        crate::migrate::ensure_legacy_seed(&tx, &run.kind)?;
         tx.prepare_cached("INSERT INTO workflow_runs (run_id, kind, title, created_by, template_version, status, current_stage, artifact_revision, artifact_manifest_json, artifact_source, artifact_snapshot, rework_attempts, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)")?.execute(
             params![run.run_id, run.kind, run.title, run.created_by, run.template_version, run.status, run.current_stage, run.artifact_revision, run.artifact_manifest_json, run.artifact_source, run.artifact_snapshot, run.rework_attempts, run.created_at, run.updated_at],
         )
@@ -137,16 +149,66 @@ impl Db {
         Ok(())
     }
 
+    // Capture before reading the run. A concurrent snapshot (even of
+    // identical bytes) must invalidate work already in progress.
+    pub(crate) fn workflow_generation(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<i64>, SqliteStoreError> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT generation FROM run_artifact_epochs WHERE run_id=?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn insert_workflow_evidence(
         &self,
         ev: &WorkflowEvidenceRecord,
     ) -> Result<i64, SqliteStoreError> {
+        self.insert_current_evidence(ev, self.workflow_generation(&ev.run_id)?)
+    }
+
+    pub(crate) fn insert_current_evidence(
+        &self,
+        ev: &WorkflowEvidenceRecord,
+        generation: Option<i64>,
+    ) -> Result<i64, SqliteStoreError> {
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO workflow_evidence (run_id, stage_key, kind, status, revision_hash, actor, command, exit_code, log_path, log_hash, summary, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![ev.run_id, ev.stage_key, ev.kind, ev.status, ev.revision_hash, ev.actor, ev.command, ev.exit_code, ev.log_path, ev.log_hash, ev.summary, ev.created_at],
-        )
-        ?;
+        let written = conn.execute(
+            "INSERT INTO workflow_evidence
+             (run_id, stage_key, node_key, kind, status, revision_hash, actor,
+              command, exit_code, log_path, log_hash, summary, created_at)
+             SELECT ?1,?2,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12
+             FROM workflow_stages JOIN run_artifacts USING(run_id)
+             JOIN run_artifact_epochs USING(run_id)
+             WHERE run_id=?1 AND stage_key=?2
+               AND artifact_revision=?5 AND generation=?13",
+            params![
+                ev.run_id,
+                ev.stage_key,
+                ev.kind,
+                ev.status,
+                ev.revision_hash,
+                ev.actor,
+                ev.command,
+                ev.exit_code,
+                ev.log_path,
+                ev.log_hash,
+                ev.summary,
+                ev.created_at,
+                generation
+            ],
+        )?;
+        if written != 1 {
+            return Err(SqliteStoreError::Database {
+                operation: "record legacy workflow decision",
+                kind: "missing legacy stage or stale snapshot",
+            });
+        }
         Ok(conn.last_insert_rowid())
     }
 
@@ -154,13 +216,28 @@ impl Db {
         &self,
         run_id: &str,
     ) -> Result<Vec<WorkflowEvidenceRecord>, SqliteStoreError> {
+        self.workflow_evidence(run_id, false)
+    }
+
+    pub(crate) fn workflow_evidence(
+        &self,
+        run_id: &str,
+        current_only: bool,
+    ) -> Result<Vec<WorkflowEvidenceRecord>, SqliteStoreError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, run_id, stage_key, kind, status, revision_hash, actor, command, exit_code, log_path, log_hash, summary, created_at FROM workflow_evidence WHERE run_id=?1 ORDER BY id ASC",
+                "SELECT id, run_id, stage_key, kind, status, revision_hash, actor, command, exit_code, log_path, log_hash, summary, created_at FROM workflow_evidence
+                 WHERE run_id=?1
+                   AND id > CASE WHEN ?2 THEN
+                     (SELECT evidence_floor FROM run_artifact_epochs WHERE run_id=?1)
+                     ELSE 0 END
+                   AND (NOT ?2 OR revision_hash=(
+                     SELECT artifact_revision FROM run_artifacts WHERE run_id=?1
+                   )) ORDER BY id ASC",
             )
             ?;
-        let rows = stmt.query_map(params![run_id], |r| {
+        let rows = stmt.query_map(params![run_id, current_only], |r| {
             Ok(WorkflowEvidenceRecord {
                 id: r.get(0)?,
                 run_id: r.get(1)?,
@@ -191,12 +268,47 @@ impl Db {
         revision_hash: &str,
         approver: &str,
     ) -> Result<i64, SqliteStoreError> {
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO workflow_approvals (run_id, stage_key, action, revision_hash, approver, created_at) VALUES (?1,'approve',?2,?3,?4,?5)",
-            params![run_id, action, revision_hash, approver, now_unix()],
+        self.insert_current_approval(
+            run_id,
+            action,
+            revision_hash,
+            approver,
+            self.workflow_generation(run_id)?,
         )
-        ?;
+    }
+
+    pub(crate) fn insert_current_approval(
+        &self,
+        run_id: &str,
+        action: &str,
+        revision_hash: &str,
+        approver: &str,
+        generation: Option<i64>,
+    ) -> Result<i64, SqliteStoreError> {
+        let conn = self.lock()?;
+        let written = conn.execute(
+            "INSERT INTO workflow_approvals
+             (run_id, stage_key, node_key, action, revision_hash, approver, created_at)
+             SELECT ?1,'approve','approve',?2,?3,?4,?5
+             FROM workflow_stages JOIN run_artifacts USING(run_id)
+             JOIN run_artifact_epochs USING(run_id)
+             WHERE run_id=?1 AND stage_key='approve'
+               AND artifact_revision=?3 AND generation=?6",
+            params![
+                run_id,
+                action,
+                revision_hash,
+                approver,
+                now_unix(),
+                generation
+            ],
+        )?;
+        if written != 1 {
+            return Err(SqliteStoreError::Database {
+                operation: "record legacy workflow decision",
+                kind: "missing legacy stage or stale snapshot",
+            });
+        }
         Ok(conn.last_insert_rowid())
     }
 
@@ -204,13 +316,28 @@ impl Db {
         &self,
         run_id: &str,
     ) -> Result<Vec<WorkflowApprovalRecord>, SqliteStoreError> {
+        self.workflow_approvals(run_id, false)
+    }
+
+    pub(crate) fn workflow_approvals(
+        &self,
+        run_id: &str,
+        current_only: bool,
+    ) -> Result<Vec<WorkflowApprovalRecord>, SqliteStoreError> {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, run_id, stage_key, action, revision_hash, approver, created_at FROM workflow_approvals WHERE run_id=?1 ORDER BY id ASC",
+                "SELECT id, run_id, stage_key, action, revision_hash, approver, created_at FROM workflow_approvals
+                 WHERE run_id=?1
+                   AND id > CASE WHEN ?2 THEN
+                     (SELECT approval_floor FROM run_artifact_epochs WHERE run_id=?1)
+                     ELSE 0 END
+                   AND (NOT ?2 OR revision_hash=(
+                     SELECT artifact_revision FROM run_artifacts WHERE run_id=?1
+                   )) ORDER BY id ASC",
             )
             ?;
-        let rows = stmt.query_map(params![run_id], |r| {
+        let rows = stmt.query_map(params![run_id, current_only], |r| {
             Ok(WorkflowApprovalRecord {
                 id: r.get(0)?,
                 run_id: r.get(1)?,
@@ -305,11 +432,22 @@ impl Db {
         approval_id: i64,
     ) -> Result<i64, SqliteStoreError> {
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO workflow_external_actions (run_id, action, revision_hash, approval_id, external_effect, created_at) VALUES (?1,?2,?3,?4,0,?5)",
+        // A snapshot may have superseded the approval since the use-time check.
+        let written = conn.execute(
+            "INSERT INTO workflow_external_actions
+             (run_id, action, revision_hash, approval_id, external_effect, created_at)
+             SELECT ?1,?2,?3,?4,0,?5 FROM workflow_approvals AS a
+             JOIN run_artifacts USING(run_id) JOIN run_artifact_epochs USING(run_id)
+             WHERE run_id=?1 AND a.action=?2 AND a.revision_hash=?3
+               AND artifact_revision=?3 AND a.id=?4 AND a.id>approval_floor",
             params![run_id, action, revision_hash, approval_id, now_unix()],
-        )
-        ?;
+        )?;
+        if written != 1 {
+            return Err(SqliteStoreError::Database {
+                operation: "record legacy external action",
+                kind: "missing or stale approval",
+            });
+        }
         Ok(conn.last_insert_rowid())
     }
 

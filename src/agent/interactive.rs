@@ -187,6 +187,23 @@ pub(super) fn interactive_error(text: &str) -> Option<String> {
     Some(message.to_owned())
 }
 
+fn idle_system<'a>(
+    slot: &'a super::SystemSlot,
+    db: &crate::store::Db,
+    root: &str,
+) -> Result<std::sync::MutexGuard<'a, Option<super::EmberSystem>>, SessionError> {
+    let guard = match slot.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return Err("Session is busy. Try again.".into()),
+        Err(TryLockError::Poisoned(_)) => return Err("Session is unavailable.".into()),
+    };
+    let system = guard.as_ref().ok_or("Session is unavailable.")?;
+    if !system.is_idle() || !db.open_children_of_root(root)?.is_empty() {
+        return Err("Wait for this session's work to finish before switching.".into());
+    }
+    Ok(guard)
+}
+
 impl Session {
     pub fn tui_provider_notice(&self) -> Option<&'static str> {
         (self.current_selection().provider_id == OPENROUTER_PROVIDER_ID
@@ -233,6 +250,21 @@ impl Session {
         ))
     }
 
+    pub fn profile_id(&self) -> String {
+        self.profile_id.borrow().clone()
+    }
+
+    /// Infinity drops idle drivers and resolves their configuration on the
+    /// next input. Publish the new selection only between turns, while no
+    /// child can still be using the previous prompt.
+    pub async fn switch_profile(&mut self, id: &str) -> Result<(), SessionError> {
+        let _guard = idle_system(&self.system_slot, &self.db, &self.thread_id())?;
+        self.db.agent_profile(id)?;
+        self.db.select_agent_profile(id)?;
+        self.profile_id.replace(id.to_owned());
+        Ok(())
+    }
+
     /// Only the idle host may activate a different visible root. The budget
     /// supervisor must not abandon live child work during a root change.
     #[allow(clippy::await_holding_lock)]
@@ -243,15 +275,8 @@ impl Session {
         if saved.is_some_and(|id| id == self.handle.thread_id().as_str()) {
             return Ok(self.tui_history()?);
         }
-        let guard = match self.system_slot.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => return Err("Session is busy. Try again.".into()),
-            Err(TryLockError::Poisoned(_)) => return Err("Session is unavailable.".into()),
-        };
+        let guard = idle_system(&self.system_slot, &self.db, &self.thread_id())?;
         let system = guard.as_ref().ok_or("Session is unavailable.")?;
-        if !system.is_idle() || !self.db.open_children_of_root(&self.thread_id())?.is_empty() {
-            return Err("Wait for this session's work to finish before switching.".into());
-        }
         let handle = match saved {
             Some(id) if self.db.is_selectable_root(id)? => system
                 .thread_handle(&ThreadId::from(id.to_owned()))

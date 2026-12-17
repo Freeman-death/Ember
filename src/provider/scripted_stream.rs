@@ -357,6 +357,35 @@ fn generic_chunks(ctx: &RouteContext) -> ChunkVec {
     if let Some(result_text) = &ctx.last_result {
         return continuation_chunks(result_text);
     }
+    if ctx.call_no == 1 && ctx.last_user.contains("Finish with complete_node.") {
+        if let Some(path) = ctx
+            .last_user
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("write file "))
+        {
+            return write_file_chunks(ctx, path);
+        }
+        if ctx.last_user.contains("T05_REVIEW_FAIL") {
+            return ctx.tool_call_chunks(
+                "complete_node",
+                serde_json::json!({"port":"fail","summary":"Review found defects","outputs":{}}),
+            );
+        }
+        let outputs = if ctx.last_user.contains("T05_COMPLETE") {
+            Some(serde_json::json!({"tasks":["one","two"]}))
+        } else if ctx.last_user.contains("T05_INVALID") {
+            Some(serde_json::json!({}))
+        } else {
+            None
+        };
+        if let Some(outputs) = outputs {
+            return ctx.tool_call_chunks(
+                "complete_node",
+                serde_json::json!({"port":"ok","summary":"done","outputs":outputs}),
+            );
+        }
+    }
     let user = ctx.last_user.to_ascii_lowercase();
     if let Some(path) = path_after_in_user(&ctx.last_user, &user, "edit file ") {
         return edit_file_chunks(ctx, path);

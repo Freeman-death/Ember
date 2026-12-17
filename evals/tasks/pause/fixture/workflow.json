@@ -1,0 +1,28 @@
+{
+  "def_id": "pause",
+  "name": "Pause at a step boundary",
+  "version": 1,
+  "settings": {},
+  "nodes": [
+    {
+      "node_key": "start",
+      "kind": "start",
+      "config": {}
+    },
+    {
+      "node_key": "finish",
+      "kind": "end",
+      "config": {
+        "outcome": "succeeded"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "edge_id": "start-ok",
+      "from_node": "start",
+      "from_port": "ok",
+      "to_node": "finish"
+    }
+  ]
+}

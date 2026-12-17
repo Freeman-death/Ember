@@ -73,3 +73,46 @@ pub(super) fn render_sessions(
         )),
     );
 }
+
+pub(super) fn render_profiles(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: Palette,
+    ids: &[String],
+    active: &str,
+    selected: usize,
+) {
+    if area.height == 0 {
+        return;
+    }
+    let title = if ids.is_empty() {
+        "/profile   loading…"
+    } else {
+        "/profile   ↑↓ select · enter switch · esc cancel"
+    };
+    put_line(
+        buf,
+        area.x,
+        area.y,
+        area.width,
+        &Line::styled(title, pal.white_bold()),
+    );
+    let height = area.height.saturating_sub(1) as usize;
+    let start = (selected + 1).saturating_sub(height);
+    for (row, id) in ids.iter().enumerate().skip(start).take(height) {
+        let status = if id == active { " (active)" } else { "" };
+        let (prefix, style) = if row == selected {
+            ("› ", pal.reversed())
+        } else {
+            ("  ", pal.white())
+        };
+        let text = format!("{prefix}{}{status}", id.escape_debug());
+        put_line(
+            buf,
+            area.x,
+            area.y + 1 + (row - start) as u16,
+            area.width,
+            &Line::styled(text, style),
+        );
+    }
+}

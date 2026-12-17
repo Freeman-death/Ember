@@ -22,19 +22,13 @@
 //!   on drop (matched by device + inode), so a restart that lost the
 //!   race can never delete a successor's socket.
 //!
-//! Pause is queue filtering (T01 D5), never an event status: a
-//! workflow changes `runs.status` and lets admitted work settle. Only
-//! legacy turns use daemon_state and ask the [`TurnRunner`] seam to
-//! interrupt the active turn softly (let the in-flight tool call finish,
-//! then `Session::request_interrupt`) or hard (`--now`: cancel now and
-//! persist the interruption). The `TurnRunner` is a seam because the
-//! turn executor arrives with T02/T03; the production implementation
-//! forwards to the D2 engine actor.
+//! Workflow pause filters new starts and lets admitted work settle.
+//! Only legacy turns use daemon_state and interrupt the engine.
 
 use super::transport::{self, write_required_response as write_frame, LineError};
 use crate::daemon::protocol::{
-    self, ErrorCode, EventView, Request, RequestEnvelope, ResponseEnvelope, RunsListResult,
-    StatusResult, MAX_CONNECTIONS, MAX_REQUEST_BYTES, PROTOCOL_VERSION,
+    self, ErrorCode, EventView, Request, RequestEnvelope, ResponseEnvelope, StatusResult,
+    MAX_CONNECTIONS, MAX_REQUEST_BYTES, PROTOCOL_VERSION,
 };
 use crate::daemon::session_conn::is_session_request;
 use crate::store::{now_unix, Db, SqliteStoreError};
@@ -489,10 +483,23 @@ where
             let result = status_result(state)?;
             write_frame(writer, &ResponseEnvelope::reply(&env.id, result)).await
         }
-        Request::RunsList => {
-            let result =
-                serde_json::to_value(RunsListResult::empty()).unwrap_or(serde_json::Value::Null);
-            write_frame(writer, &ResponseEnvelope::reply(&env.id, result)).await
+        Request::RunsList
+        | Request::RunStart { .. }
+        | Request::RunApprovals
+        | Request::RunDecide { .. }
+        | Request::RunStatus { .. }
+        | Request::RunGraph { .. }
+        | Request::RunLogs { .. }
+        | Request::RunCancel { .. }
+        | Request::RunContinue { .. }
+        | Request::RunRerun { .. }
+        | Request::RunSkip { .. }
+        | Request::RunMode { .. }
+        | Request::WorkflowPause { .. }
+        | Request::WorkflowResume { .. } => {
+            let frame =
+                super::workflow_runs::reply(state.db.clone(), env.cmd.clone(), &env.id).await;
+            write_frame(writer, &frame).await
         }
         Request::RunPause { run_id, now } => {
             let result = pause_run(state, run_id, *now).await?;
@@ -502,12 +509,8 @@ where
             let result = resume_run(state, run_id)?;
             write_frame(writer, &ResponseEnvelope::reply(&env.id, result)).await
         }
-        Request::GlobalPause => {
-            let result = set_global_pause(state, true)?;
-            write_frame(writer, &ResponseEnvelope::reply(&env.id, result)).await
-        }
-        Request::GlobalResume => {
-            let result = set_global_pause(state, false)?;
+        Request::GlobalPause | Request::GlobalResume => {
+            let result = set_global_pause(state, matches!(env.cmd, Request::GlobalPause))?;
             write_frame(writer, &ResponseEnvelope::reply(&env.id, result)).await
         }
         Request::EventsTail { run_id, follow } => {
@@ -532,15 +535,12 @@ where
         | Request::SessionInterrupt { .. }
         | Request::SessionEffect { .. }
         | Request::ApprovalDecide { .. } => {
-            write_frame(
-                writer,
-                &ResponseEnvelope::error(
-                    &env.id,
-                    ErrorCode::Internal,
-                    "session engine is not available",
-                ),
-            )
-            .await
+            let frame = ResponseEnvelope::error(
+                &env.id,
+                ErrorCode::Internal,
+                "session engine is not available",
+            );
+            write_frame(writer, &frame).await
         }
     }
 }

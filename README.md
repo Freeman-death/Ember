@@ -96,6 +96,48 @@ A completed chat turn can still exit successfully after a tool fails.
 The offline scripted provider preserves filename case and limits tool-result
 continuations to the triggering turn.
 
+### Agent prompt profiles
+
+In the TUI, enter `/profile`, move with ↑ or ↓ and press Enter to switch.
+Esc cancels. The current conversation stays open. The next turn uses the
+chosen prompt and the selection persists across restarts. The picker also
+works with a running daemon that supports this command. Finish the current
+turn and any worker activity before switching.
+
+The picker supports up to 1,024 IDs of 4 KiB each, totaling at most 1 MiB.
+
+Run `ember profile list` to see prompt profile IDs. The asterisk marks the
+profile selected for the next agent session. Run `ember profile use <id>` to
+select an existing profile in the same database Ember uses for conversations
+(`EMBER_DB` or the database in `EMBER_DATA_DIR`). Use `ember profile use default`
+to select the default profile again.
+
+A CLI selection applies when you next start Ember in-process or restart
+its daemon. An already running agent keeps its loaded profile across thread
+switches and uses it for new workers in that session. Profile selection
+changes the root prompt and worker preamble. Tool permissions and
+workflow role definitions follow their existing rules.
+
+Write your root prompt in `root.txt`, then create and select a profile.
+Use `edit` to update individual fields, such as the worker instructions in
+`worker.txt`.
+
+```sh
+ember profile create focused --prompt-file root.txt --name "Focused work"
+ember profile use focused
+ember profile edit focused --worker-preamble-file worker.txt
+ember profile edit focused --prompt-file revised-root.txt
+```
+
+Creation requires a unique ID and `--prompt-file`. The name defaults to the ID.
+Omit `--worker-preamble-file` to copy the current default profile's worker
+preamble. Both commands accept the same three flags. An edit requires at
+least one field and preserves all omitted fields. Neither command switches
+profiles. Supply nonblank UTF-8 text files up to 64 KiB each. Newlines are
+preserved. When you edit a profile in use, newly loaded workers can pick up
+the new text while running threads still use cached prompts. Restart Ember
+or its daemon to apply the edits consistently.
+
 ## How it works
 
 <p align="center">
@@ -458,3 +500,10 @@ non-zero on any missing/blank shot (T11), and `--verify` re-checks
 an existing capture set.
 
 License: Apache-2.0 (matching upstream Infinity).
+
+### Interactive startup
+
+The TUI plays a brief monochrome coal animation. Press any key to skip
+or set `EMBER_NO_SPLASH=1` to disable it. Fake sessions, `NO_COLOR`,
+`--once` and non-terminal output skip it. Brand glyphs use ASCII in
+non-UTF-8 locales.

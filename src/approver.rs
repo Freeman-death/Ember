@@ -787,3 +787,6 @@ mod tests {
         assert_eq!(allow.approve("write", &long), Decision::Allow);
     }
 }
+
+mod workflow;
+pub use workflow::WorkflowApprover;

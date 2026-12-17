@@ -173,6 +173,22 @@ fn default_from_port() -> String {
     "ok".to_owned()
 }
 
+impl WorkflowEdge {
+    /// Resolve shorthand before pinning the draft. Runtime routing always
+    /// uses the persisted traversal guard, even after an environment change.
+    pub(crate) fn traversal_limit(&self) -> Option<i64> {
+        self.max_traversals.or_else(|| {
+            if self.on_exhausted.is_none()
+                || !matches!(self.from_port.as_str(), "fail" | "rejected")
+            {
+                return None;
+            }
+            let limit = crate::config::WorkflowConfig::from_env().max_rework_attempts;
+            i64::try_from(limit).ok().filter(|n| *n > 0)
+        })
+    }
+}
+
 impl From<WorkflowEdgeRecord> for WorkflowEdge {
     fn from(record: WorkflowEdgeRecord) -> Self {
         Self {
@@ -233,7 +249,81 @@ pub enum NodeConfig {
     End(EndConfig),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateRequirement {
+    TestPass,
+    ReviewPass,
+}
+
+fn independent_default() -> bool {
+    true
+}
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotConfig {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SnapshotKind>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotKind {
+    Dir,
+    Git,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateAction {
+    StagingDeploy,
+    PrivatePreview,
+    Send,
+    Publish,
+    Dns,
+    Deploy,
+}
+
+impl GateAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StagingDeploy => "staging_deploy",
+            Self::PrivatePreview => "private_preview",
+            Self::Send => "send",
+            Self::Publish => "publish",
+            Self::Dns => "dns",
+            Self::Deploy => "deploy",
+        }
+    }
+}
+
+impl GateConfig {
+    pub(crate) fn approval_action(&self) -> &'static str {
+        self.action.map_or("gate", GateAction::as_str)
+    }
+}
+
 impl NodeConfig {
+    pub fn snapshot(&self) -> Option<&SnapshotConfig> {
+        match self {
+            Self::Start(cfg) => cfg.snapshot.as_ref(),
+            Self::Agent(cfg) => cfg.snapshot.as_ref(),
+            Self::Command(cfg) => cfg.snapshot.as_ref(),
+            Self::Gate(cfg) => cfg.snapshot.as_ref(),
+            Self::Condition(cfg) => cfg.snapshot.as_ref(),
+            Self::Split(cfg) => cfg.snapshot.as_ref(),
+            Self::Foreach(cfg) => cfg.snapshot.as_ref(),
+            Self::Join(cfg) => cfg.snapshot.as_ref(),
+            Self::Notify(cfg) => cfg.snapshot.as_ref(),
+            Self::End(cfg) => cfg.snapshot.as_ref(),
+        }
+    }
+
     pub const fn kind(&self) -> NodeKind {
         match self {
             Self::Start(_) => NodeKind::Start,
@@ -267,6 +357,15 @@ impl NodeConfig {
         }
 
         let parsed = json::parse(config_json).map_err(|_| bad_config("invalid JSON object"))?;
+        if parsed.get("action").is_some_and(Value::is_null) {
+            return Err(bad_config("action must be a supported action name"));
+        }
+        if parsed
+            .get("snapshot")
+            .is_some_and(|value| !value.is_object())
+        {
+            return Err(bad_config("snapshot must be an object"));
+        }
         let config = match kind {
             NodeKind::Start => serde_json::from_value(parsed).map(Self::Start),
             NodeKind::Agent => serde_json::from_value(parsed).map(Self::Agent),
@@ -281,6 +380,12 @@ impl NodeConfig {
         }
         .map_err(|_| bad_config("invalid fields for this kind"))?;
 
+        if config
+            .snapshot()
+            .is_some_and(|s| s.source.trim().is_empty())
+        {
+            return Err(bad_config("snapshot source must be nonblank"));
+        }
         let required_text = match &config {
             Self::Agent(config) => Some(("role must be nonblank", &config.role)),
             Self::Command(config) => Some(("command must be nonblank", &config.command)),
@@ -324,11 +429,16 @@ where
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct EmptyConfig {}
+pub struct EmptyConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brief_template: Option<String>,
@@ -343,18 +453,40 @@ pub struct AgentConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
     pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<std::num::NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CommandEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandEvidence {
+    Test,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
     pub prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<GateAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<GateRequirement>,
+    #[serde(default = "independent_default", skip_serializing_if = "is_true")]
+    pub independent: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConditionConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
     #[serde(deserialize_with = "deserialize_object")]
     pub expression: ConditionExpression,
 }
@@ -375,12 +507,16 @@ pub enum ConditionExpression {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForeachConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
     pub items: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JoinConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
     #[serde(deserialize_with = "deserialize_object")]
     pub wait_for: JoinPolicy,
 }
@@ -396,12 +532,16 @@ pub enum JoinPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotifyConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
     pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotConfig>,
     pub outcome: EndOutcome,
 }
 

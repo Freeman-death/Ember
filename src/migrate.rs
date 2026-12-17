@@ -27,20 +27,19 @@
 //! * `0009` adds version-pinned workflow runs, node attempts, and edge counters.
 //! * `0010` tracks each fan-out attempt and its durable branch tokens.
 //! * `0011` records applied workflow commands, rerun lineage and holds.
+//! * `0012` adds versioned roles and optional thread and attempt pins.
+//! * `0013` persists the selected agent profile.
+//! * `0014`–`0016` track workflow jobs, approvals and dispatch indexes.
+//! * `0017` projects legacy runs and binds evidence to graph attempts.
+//! * `0018` tracks snapshot generations without rewriting decision history.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
 //! `src/migrations/README.md`. A guardrail rejects any other
 //! migration containing `ADD COLUMN`: in debug builds [`run`]
 //! fails at startup before touching the database, and unit tests
-//! exercise the same check directly. In release builds the
-//! guardrail deliberately does not refuse startup — a
-//! slipped-through migration falls back to plain `execute_batch`
-//! (succeeding only where the column is genuinely absent, else
-//! the usual SQLite duplicate-column error inside the migration
-//! transaction) — so a release binary never bricks upgrades over
-//! a development aid. Its job is catching new migrations while
-//! they are being written.
+//! exercise the same check directly. Release builds use ordinary SQL
+//! execution so the development guard does not block startup.
 
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
@@ -117,6 +116,41 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 11,
         name: "workflow_controls",
         sql: include_str!("migrations/0011_workflow_controls.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "agent_roles",
+        sql: include_str!("migrations/0012_agent_roles.sql"),
+    },
+    Migration {
+        version: 13,
+        name: "agent_profile_selection",
+        sql: include_str!("migrations/0013_agent_profile_selection.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "workflow_agent_jobs",
+        sql: include_str!("migrations/0014_workflow_agent_jobs.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "workflow_approvals",
+        sql: include_str!("migrations/0015_workflow_approvals.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "agent_dispatch_indexes",
+        sql: include_str!("migrations/0016_agent_dispatch_indexes.sql"),
+    },
+    Migration {
+        version: 17,
+        name: "graph_evidence",
+        sql: include_str!("migrations/0017_graph_evidence.sql"),
+    },
+    Migration {
+        version: 18,
+        name: "artifact_epochs",
+        sql: include_str!("migrations/0018_artifact_epochs.sql"),
     },
 ];
 
@@ -231,12 +265,7 @@ fn run_with_migrations(
             continue;
         }
         let tx = conn.transaction()?;
-        if CONDITIONAL_ADD_COLUMN_VERSIONS.contains(&m.version) {
-            apply_conditional_columns(&tx, m.sql)?;
-        } else {
-            tx.execute_batch(m.sql)
-                .map_err(|err| migration_error(m.version, err))?;
-        }
+        apply_pending(&tx, m)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (?1, ?2, ?3)",
             params![m.version, now_unix(), checksum(m.sql)],
@@ -246,7 +275,99 @@ fn run_with_migrations(
     Ok(())
 }
 
+fn apply_pending(tx: &rusqlite::Transaction<'_>, m: &Migration) -> Result<(), MigrateError> {
+    if m.version == 17 {
+        for kind in ["app", "service"] {
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE kind=?1)",
+                [kind],
+                |r| r.get::<_, bool>(0),
+            )? {
+                ensure_legacy_seed(tx, kind)?;
+            }
+        }
+    }
+    if CONDITIONAL_ADD_COLUMN_VERSIONS.contains(&m.version) {
+        apply_conditional_columns(tx, m.sql)?;
+    } else if m.version == 12 && role_tables_already_rebuilt(tx)? {
+        tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_roles_active
+            ON agent_roles(role) WHERE status = 'active';
+            CREATE INDEX IF NOT EXISTS idx_branch_tokens_refill ON branch_tokens(group_id,status,ordinal);
+            CREATE INDEX IF NOT EXISTS idx_thread_scopes_root_thread_id ON thread_scopes(root_thread_id);")?;
+    } else if m.version == 6 && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='edge_traversals')",
+        [], |row| row.get::<_, bool>(0))? {
+        // Replaying 0006 on an unstamped modern DB replaces the referenced
+        // parent table. Hold its children in the same migration transaction
+        // and recheck every foreign key when restoring them.
+        tx.execute_batch("CREATE TEMP TABLE preserved_traversals AS SELECT * FROM edge_traversals;
+            DELETE FROM edge_traversals;")?;
+        tx.execute_batch(m.sql).map_err(|e| migration_error(m.version, e))?;
+        tx.execute_batch("INSERT INTO edge_traversals SELECT * FROM temp.preserved_traversals;
+            DROP TABLE temp.preserved_traversals;")?;
+    } else {
+        tx.execute_batch(m.sql).map_err(|err| migration_error(m.version, err))?;
+    }
+    Ok(())
+}
+
+/// An unstamped legacy repair can encounter a database already containing
+/// the 0012 schema. Renaming those parents again would retarget later foreign
+/// keys and views to the temporary tables that 0012 subsequently drops.
+fn role_tables_already_rebuilt(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workflow_agent_jobs')
+         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_roles')
+         AND (SELECT count(*) FROM pragma_table_info('node_runs')
+              WHERE name IN ('role','model_override'))=2
+         AND (SELECT count(*) FROM pragma_table_info('thread_scopes')
+              WHERE name IN ('agent_role','agent_role_version','run_id','node_key','branch_id','attempt'))=6
+         AND EXISTS(SELECT 1 FROM pragma_foreign_key_list('node_runs') WHERE [table]='agent_roles')
+         AND EXISTS(SELECT 1 FROM pragma_foreign_key_list('thread_scopes') WHERE [table]='node_runs')",
+        [], |row| row.get(0))
+}
+
+/// Migration 0008 deliberately leaves user-owned names alone. Create an
+/// alternative only when a P2 run needs one. Reuse the exact seed graph with
+/// a different ID and its canonical checksum. No user input enters the SQL.
+pub(crate) fn ensure_legacy_seed(conn: &Connection, kind: &str) -> rusqlite::Result<()> {
+    let (name, fallback, digest, alternate) = match kind {
+        "app" => (
+            "legacy-app",
+            "ember-p2-app",
+            "4501b2f0496ae470fab926d0a513706cf968f0733f13bac7058715fab447801f",
+            "6abeeca425775d5f6e0c14f40d456e839c4d10bda2bc0280f16181b4a7f7bab2",
+        ),
+        "service" => (
+            "legacy-service",
+            "ember-p2-service",
+            "02e454be2312a642d8609415df80d4bf6872b544a8d8f0ebe1d164f08d598ae5",
+            "e433643ef04119adcdc1664f6a1b5368d60477b54449d924e9ad457a3f0733c3",
+        ),
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let available: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_def_versions
+        WHERE version=1 AND status IN ('published','archived')
+        AND ((def_id=?1 AND checksum=?2) OR (def_id=?3 AND checksum=?4)))",
+        [name, digest, fallback, alternate],
+        |row| row.get(0),
+    )?;
+    if !available {
+        let sql = include_str!("migrations/0008_legacy_workflow_seeds.sql")
+            .replace(name, fallback)
+            .replace(digest, alternate);
+        conn.execute_batch(&sql)?;
+    }
+    Ok(())
+}
+
 fn migration_error(version: i64, err: rusqlite::Error) -> MigrateError {
+    if version == 17 && err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+        return MigrateError::Db(
+            "back up the database and check legacy workflow seeds, run ID collisions, stage and evidence references before retrying migration 17",
+        );
+    }
     if version == 6 {
         match err.sqlite_error().map(|e| e.extended_code) {
             Some(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK) => return MigrateError::Db(
@@ -360,435 +481,7 @@ fn column_exists(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rusqlite::OptionalExtension;
-
-    fn mem() -> Connection {
-        Connection::open_in_memory().expect("memory db")
-    }
-
-    fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
-        let mut stmt = conn
-            .prepare(&format!("PRAGMA table_info({table})"))
-            .expect("pragma");
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .expect("columns");
-        rows.filter_map(|r| r.ok()).collect()
-    }
-
-    #[test]
-    fn fresh_db_gets_final_shape_and_is_idempotent() {
-        let mut conn = mem();
-        run(&mut conn).expect("migrate fresh");
-        let threads = table_columns(&conn, "threads");
-        assert!(threads.iter().any(|c| c == "deleted_at"), "{threads:?}");
-        assert!(
-            threads.iter().any(|c| c == "spawn_memory_seq"),
-            "{threads:?}"
-        );
-        let acts = table_columns(&conn, "skill_activations");
-        assert!(acts.iter().any(|c| c == "path"), "{acts:?}");
-        assert!(acts.iter().any(|c| c == "body_hash"), "{acts:?}");
-        let mem_sql: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("memory sql");
-        assert!(!mem_sql.contains("UNIQUE"), "{mem_sql}");
-        let applied: i64 = conn
-            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
-            .expect("count");
-        assert_eq!(applied, 11);
-        // Data + rerun: rows survive a second run (idempotence).
-        conn.execute(
-            "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
-            [],
-        )
-        .expect("insert thread");
-        run(&mut conn).expect("rerun migrations");
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM threads", [], |r| r.get(0))
-            .expect("count threads");
-        assert_eq!(n, 1);
-    }
-
-    /// Pre-P1-era fixture: threads without the slice-5 columns,
-    /// memory with UNIQUE(scope,key), skill_activations without
-    /// snapshot columns. Mirrors the legacy shape `Db::open`
-    /// used to repair ad hoc.
-    fn legacy_db() -> Connection {
-        let conn = mem();
-        conn.execute_batch(
-            "CREATE TABLE threads (
-                 thread_id TEXT PRIMARY KEY,
-                 parent_thread_id TEXT,
-                 root_thread_id TEXT NOT NULL,
-                 closed INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE TABLE memory (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 root_thread_id TEXT NOT NULL,
-                 scope_thread_id TEXT NOT NULL,
-                 key TEXT NOT NULL,
-                 value TEXT NOT NULL,
-                 created_at INTEGER NOT NULL,
-                 deleted_at INTEGER,
-                 UNIQUE (scope_thread_id, key)
-             );
-             CREATE TABLE skills (
-                 name TEXT PRIMARY KEY, path TEXT NOT NULL,
-                 description TEXT NOT NULL DEFAULT '', body_hash TEXT NOT NULL
-             );
-             CREATE TABLE skill_activations (
-                 thread_id TEXT NOT NULL, skill_name TEXT NOT NULL,
-                 activated_at INTEGER NOT NULL,
-                 PRIMARY KEY (thread_id, skill_name)
-             );
-             INSERT INTO threads (thread_id, root_thread_id) VALUES ('root','root');
-             INSERT INTO memory (root_thread_id, scope_thread_id, key, value, created_at)
-               VALUES ('root','root','k','v',7);
-             INSERT INTO skills (name, path, body_hash) VALUES ('alpha','/skills/alpha/SKILL.md','h1');
-             INSERT INTO skill_activations (thread_id, skill_name, activated_at)
-               VALUES ('root','alpha',9);",
-        )
-        .expect("legacy fixture");
-        conn
-    }
-
-    #[test]
-    fn legacy_db_is_migrated_in_place() {
-        let mut conn = legacy_db();
-        run(&mut conn).expect("migrate legacy");
-        let threads = table_columns(&conn, "threads");
-        assert!(threads.iter().any(|c| c == "deleted_at"), "{threads:?}");
-        assert!(
-            threads.iter().any(|c| c == "spawn_memory_seq"),
-            "{threads:?}"
-        );
-        // Memory row preserved; UNIQUE gone (append-only now).
-        let v: String = conn
-            .query_row("SELECT value FROM memory WHERE key='k'", [], |r| r.get(0))
-            .expect("memory row kept");
-        assert_eq!(v, "v");
-        conn.execute(
-            "INSERT INTO memory (root_thread_id, scope_thread_id, key, value, created_at) VALUES ('root','root','k','v2',8)",
-            [],
-        )
-        .expect("append-only insert same scope/key");
-        // Activation backfilled from the registry row.
-        let (path, hash): (String, String) = conn
-            .query_row(
-                "SELECT path, body_hash FROM skill_activations WHERE skill_name='alpha'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .expect("activation backfilled");
-        assert_eq!(path, "/skills/alpha/SKILL.md");
-        assert_eq!(hash, "h1");
-        // Rerun is a no-op success.
-        run(&mut conn).expect("legacy rerun");
-    }
-
-    #[test]
-    fn tampered_checksum_refuses_to_start() {
-        let mut conn = mem();
-        run(&mut conn).expect("migrate");
-        conn.execute(
-            "UPDATE schema_migrations SET checksum='deadbeef' WHERE version=1",
-            [],
-        )
-        .expect("tamper");
-        let err = run(&mut conn).expect_err("must refuse");
-        assert!(
-            matches!(err, MigrateError::ChecksumMismatch { version: 1, .. }),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn future_version_refuses_to_start() {
-        let mut conn = mem();
-        run(&mut conn).expect("migrate");
-        conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (99, 1, 'x')",
-            [],
-        )
-        .expect("future row");
-        let err = run(&mut conn).expect_err("must refuse future");
-        assert!(
-            matches!(err, MigrateError::FutureVersion { found: 99, .. }),
-            "{err}"
-        );
-        // And a missing-file lookup sanity: 0002 really is the rebuild.
-        let _ = conn.query_row("SELECT 1", [], |_| Ok(())).optional();
-    }
-
-    #[test]
-    fn bundled_migrations_pass_guardrail_and_only_version_3_is_allowlisted() {
-        assert_eq!(CONDITIONAL_ADD_COLUMN_VERSIONS, &[3]);
-        // Sanity: detection is not vacuous — 0003 really does use
-        // ADD COLUMN, and 0001/0002 really do not.
-        assert!(contains_add_column(MIGRATIONS[2].sql));
-        assert!(!contains_add_column(MIGRATIONS[0].sql));
-        assert!(!contains_add_column(MIGRATIONS[1].sql));
-        // 0004 (T01 slice 2) is plain CREATE TABLE/INDEX, no ADD COLUMN.
-        assert!(!contains_add_column(MIGRATIONS[3].sql));
-        for m in MIGRATIONS {
-            validate_add_column_guardrail(m).expect("bundled migration passes guardrail");
-        }
-        enforce_add_column_guardrail(MIGRATIONS).expect("bundled set passes guardrail");
-    }
-
-    #[test]
-    fn guardrail_rejects_add_column_outside_version_3() {
-        for (version, sql) in [
-            (4, "ALTER TABLE threads ADD COLUMN bogus TEXT;"),
-            (1, "ALTER TABLE threads ADD COLUMN bogus TEXT;"),
-            (2, "ALTER TABLE threads ADD COLUMN bogus TEXT;"),
-            // Detection is case-insensitive, like SQL itself.
-            (5, "alter table threads add column bogus text;"),
-            (
-                99,
-                "CREATE TABLE t (id INTEGER);\nALTER TABLE t ADD COLUMN x TEXT;",
-            ),
-        ] {
-            let bad = Migration {
-                version,
-                name: "synthetic_new_column",
-                sql,
-            };
-            let err = validate_add_column_guardrail(&bad)
-                .expect_err("non-allowlisted ADD COLUMN must be rejected");
-            assert!(
-                matches!(
-                    err,
-                    MigrateError::AddColumnNotAllowed {
-                        version: v,
-                        ..
-                    } if v == version
-                ),
-                "{err}"
-            );
-            let message = err.to_string();
-            assert!(
-                message.contains("write idempotent SQL instead"),
-                "guardrail message must tell the author to write idempotent SQL instead: {message}"
-            );
-            assert!(message.contains("synthetic_new_column"), "{message}");
-        }
-        // The same rejection through the whole-set entry point.
-        let bad = Migration {
-            version: 4,
-            name: "synthetic_new_column",
-            sql: "ALTER TABLE threads ADD COLUMN bogus TEXT;",
-        };
-        let err = enforce_add_column_guardrail(&[bad])
-            .expect_err("whole-set guardrail must reject synthetic v4");
-        assert!(
-            matches!(err, MigrateError::AddColumnNotAllowed { version: 4, .. }),
-            "{err}"
-        );
-        // A synthetic version-3 migration is the allowlisted shape.
-        let legacy = Migration {
-            version: 3,
-            name: "synthetic_legacy_columns",
-            sql: "ALTER TABLE threads ADD COLUMN bogus TEXT;",
-        };
-        validate_add_column_guardrail(&legacy).expect("version 3 is allowlisted");
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn run_rejects_synthetic_future_add_column_migration() {
-        let bad = Migration {
-            version: 4,
-            name: "synthetic_new_column",
-            sql: "CREATE TABLE t (id INTEGER);\nALTER TABLE t ADD COLUMN x TEXT;",
-        };
-        let mut conn = mem();
-        let err = run_with_migrations(&mut conn, &[bad])
-            .expect_err("debug startup must refuse non-allowlisted ADD COLUMN");
-        assert!(
-            matches!(err, MigrateError::AddColumnNotAllowed { version: 4, .. }),
-            "{err}"
-        );
-        assert!(
-            err.to_string().contains("write idempotent SQL instead"),
-            "{err}"
-        );
-        // Refusal happens before any database writes.
-        let objects: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
-            .expect("sqlite_master readable");
-        assert_eq!(objects, 0);
-    }
-
-    /// T01 slice 2: the 0004 `events` + `daemon_state` shape on a
-    /// fresh database, column-for-column, plus its indexes.
-    #[test]
-    fn daemon_event_queue_schema_on_fresh_db() {
-        let mut conn = mem();
-        run(&mut conn).expect("migrate fresh");
-        assert_eq!(
-            table_columns(&conn, "events"),
-            [
-                "id",
-                "run_id",
-                "kind",
-                "payload_json",
-                "dedup_key",
-                "status",
-                "attempts",
-                "max_attempts",
-                "available_at",
-                "claimed_at",
-                "lease_until",
-                "last_error",
-                "created_at",
-                "done_at",
-            ]
-        );
-        assert_eq!(table_columns(&conn, "daemon_state"), ["key", "value"]);
-        for index in ["idx_events_ready", "idx_events_run"] {
-            let n: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
-                    [index],
-                    |r| r.get(0),
-                )
-                .expect("index lookup");
-            assert_eq!(n, 1, "index {index} must exist");
-        }
-        // Schema defaults: attempts 0, max_attempts 5.
-        conn.execute(
-            "INSERT INTO events (kind, payload_json, dedup_key, status, available_at, created_at) \
-             VALUES ('node.completed', '{}', 'd1', 'pending', 10, 10)",
-            [],
-        )
-        .expect("insert event with defaults");
-        let (attempts, max_attempts): (i64, i64) = conn
-            .query_row(
-                "SELECT attempts, max_attempts FROM events WHERE dedup_key='d1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .expect("defaults row");
-        assert_eq!((attempts, max_attempts), (0, 5));
-        // dedup_key is UNIQUE at the schema level too.
-        assert!(conn
-            .execute(
-                "INSERT INTO events (kind, payload_json, dedup_key, status, available_at, created_at) \
-                 VALUES ('node.completed', '{}', 'd1', 'pending', 10, 10)",
-                [],
-            )
-            .is_err());
-    }
-
-    /// T01 slice 2: a database at the pre-0004 shape (migrations
-    /// 0001–0003 only, with live rows) migrates in place: rows
-    /// survive, `events`/`daemon_state` appear empty, and a rerun
-    /// is a no-op.
-    #[test]
-    fn pre_0004_db_migrates_in_place_with_data_intact() {
-        let mut conn = mem();
-        run_with_migrations(&mut conn, &MIGRATIONS[..3]).expect("migrate to pre-0004");
-        assert!(table_columns(&conn, "events").is_empty());
-        conn.execute(
-            "INSERT INTO threads (thread_id, root_thread_id) VALUES ('root','root')",
-            [],
-        )
-        .expect("insert pre-0004 thread");
-        conn.execute(
-            "INSERT INTO memory (root_thread_id, scope_thread_id, key, value, created_at) \
-             VALUES ('root','root','k','v',7)",
-            [],
-        )
-        .expect("insert pre-0004 memory");
-        run(&mut conn).expect("migrate pre-0004 db to current schema");
-        let thread: String = conn
-            .query_row(
-                "SELECT thread_id FROM threads WHERE thread_id='root'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("thread row intact");
-        assert_eq!(thread, "root");
-        let value: String = conn
-            .query_row("SELECT value FROM memory WHERE key='k'", [], |r| r.get(0))
-            .expect("memory row intact");
-        assert_eq!(value, "v");
-        assert!(!table_columns(&conn, "events").is_empty());
-        assert_eq!(table_columns(&conn, "daemon_state"), ["key", "value"]);
-        let events_n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
-            .expect("events readable");
-        assert_eq!(events_n, 0);
-        let applied: i64 = conn
-            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
-            .expect("count");
-        assert_eq!(applied, 11);
-        // Re-running open is idempotent.
-        run(&mut conn).expect("rerun migrations");
-        let applied2: i64 = conn
-            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
-            .expect("count after rerun");
-        assert_eq!(applied2, 11);
-    }
-
-    #[test]
-    fn pre_0005_workflow_run_survives_upgrade() {
-        let mut conn = mem();
-        run_with_migrations(&mut conn, &MIGRATIONS[..4]).expect("pre-0005 fixture");
-        assert!(table_columns(&conn, "workflow_defs").is_empty());
-        conn.execute_batch(
-            "INSERT INTO workflow_runs
-             (run_id, kind, status, current_stage, created_at, updated_at)
-             VALUES ('pilot', 'app', 'running', 'review', 7, 9);",
-        )
-        .expect("existing run");
-        run(&mut conn).expect("upgrade");
-        let state: (String, i64) = conn
-            .query_row(
-                "SELECT current_stage, updated_at FROM workflow_runs WHERE run_id='pilot'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .expect("existing run survives");
-        assert_eq!(state, ("review".into(), 9));
-        let defs: i64 = conn
-            .query_row("SELECT count(*) FROM workflow_defs", [], |r| r.get(0))
-            .expect("new definitions table");
-        assert_eq!(defs, 2);
-    }
-
-    #[test]
-    fn version_3_conditional_columns_skip_existing_and_add_missing() {
-        // Legacy shape plus one of 0003's columns already present
-        // (as on a DB already opened by pre-migration code): the
-        // existing column is skipped, the rest are still added.
-        let mut conn = legacy_db();
-        conn.execute("ALTER TABLE threads ADD COLUMN deleted_at INTEGER", [])
-            .expect("pre-add one 0003 column");
-        run(&mut conn).expect("migrate partially-upgraded legacy");
-        let threads = table_columns(&conn, "threads");
-        assert_eq!(
-            threads.iter().filter(|c| *c == "deleted_at").count(),
-            1,
-            "{threads:?}"
-        );
-        assert!(
-            threads.iter().any(|c| c == "spawn_memory_seq"),
-            "{threads:?}"
-        );
-        let acts = table_columns(&conn, "skill_activations");
-        assert!(acts.iter().any(|c| c == "path"), "{acts:?}");
-        assert!(acts.iter().any(|c| c == "body_hash"), "{acts:?}");
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod workflow_upgrade_tests;

@@ -642,3 +642,22 @@ fn direct_join_after_branch_rerun_waits_even_when_siblings_finish_later() {
     command(&db, 110, &json!({"command":"continue","node_key":"join"}));
     assert_eq!(attempt(&db, "join", 1).port.as_deref(), Some("fail"));
 }
+
+#[test]
+fn rerun_commits_exactly_one_executor_wakeup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_run(&dir.path().join("db"), &draft("original"), RunMode::Step);
+    command(&db, 30, &json!({"command":"continue"}));
+    apply(&db, completion(&db, "original", 1, "ok"), 40);
+    let id = command(&db, 50, &json!({"command":"rerun","node_key":"original"}));
+    replay(&db, id);
+    assert_eq!(
+        events(&db)
+            .iter()
+            .filter(|e| e.kind == "node.ready"
+                && serde_json::from_str::<Value>(&e.payload_json).unwrap()
+                    == json!({"node_key":"original","branch_id":"main","attempt":2}))
+            .count(),
+        1
+    );
+}

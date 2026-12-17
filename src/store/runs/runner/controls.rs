@@ -21,6 +21,7 @@ pub(super) enum Command {
         branch_id: Option<String>,
         prompt_override: Option<String>,
         role_version: Option<i64>,
+        model_override: Option<String>,
     },
     Mode {
         mode: Mode,
@@ -102,12 +103,14 @@ pub(super) fn apply(
             branch_id,
             prompt_override,
             role_version,
+            model_override,
         } if active => {
             ctx.rerun(
                 node_key,
                 branch_id.as_deref(),
                 prompt_override.as_deref(),
                 *role_version,
+                model_override.as_deref(),
             )?;
         }
         _ => return Err(InvalidTransition),
@@ -128,6 +131,11 @@ pub(super) fn sync_status(conn: &Connection, run_id: &str) -> ControlResult<()> 
     conn.execute(
         "UPDATE runs SET status=CASE WHEN EXISTS (
            SELECT 1 FROM node_runs WHERE run_id=?1 AND status='awaiting_continue')
+           OR EXISTS (SELECT 1 FROM events e JOIN node_runs n ON n.run_id=e.run_id
+             AND n.node_key=json_extract(e.payload_json,'$.node_key')
+             AND n.branch_id=json_extract(e.payload_json,'$.branch_id')
+             AND n.attempt=json_extract(e.payload_json,'$.attempt')
+             WHERE e.kind='node.gate_requested' AND e.run_id=?1 AND n.status='running')
            THEN 'waiting_input' ELSE 'running' END
          WHERE run_id=?1 AND status IN ('running','waiting_input')",
         [run_id],
@@ -241,7 +249,11 @@ impl Control<'_> {
             params![self.run.def_id, self.run.def_version, a.node_key],
             |row| row.get(0),
         )?;
-        if !allowed {
+        if !allowed
+            || branches::config(&pinned_graph(self.conn, self.run)?, &a.node_key)?
+                .snapshot()
+                .is_some()
+        {
             return Err(InvalidTransition);
         }
         self.activate(a)?;
@@ -326,16 +338,12 @@ impl Control<'_> {
 }
 
 impl Control<'_> {
-    fn rerun(
+    fn rerun_target(
         &self,
         node: &str,
         branch: Option<&str>,
-        prompt: Option<&str>,
-        role: Option<i64>,
-    ) -> ControlResult<()> {
-        if role.is_some_and(|v| v <= 0) {
-            return Err(InvalidEvent);
-        }
+        model: Option<&str>,
+    ) -> ControlResult<NodeAttempt> {
         // Resolve the branch from live work only. A settled sibling cannot
         // re-enter a join, and an in-flight executor keeps its ownership.
         let mut stmt = self.conn.prepare(
@@ -359,13 +367,33 @@ impl Control<'_> {
              JOIN workflow_nodes d ON d.def_id=n.def_id AND d.version=n.def_version AND d.node_key=n.node_key
              WHERE n.run_id=?1 AND n.node_key=?2 AND n.branch_id=?3
              AND n.status IN ('succeeded','failed','skipped')
-             AND d.kind NOT IN ('split','foreach','join','end')
+             AND (?4 IS NULL OR d.kind='agent') AND d.kind NOT IN ('split','foreach','join','end')
              ORDER BY n.attempt DESC LIMIT 1",
-            params![self.run.run_id, node, branch],
+            params![self.run.run_id, node, branch, model],
             identity,
         )
         .optional()?
         .ok_or(InvalidTransition)?;
+        Ok(previous)
+    }
+
+    fn rerun(
+        &self,
+        node: &str,
+        branch: Option<&str>,
+        prompt: Option<&str>,
+        role: Option<i64>,
+        model: Option<&str>,
+    ) -> ControlResult<()> {
+        if role.is_some_and(|v| v <= 0)
+            || model.is_some_and(|id| {
+                id.is_empty() || id.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+        {
+            return Err(InvalidEvent);
+        }
+        let previous = self.rerun_target(node, branch, model)?;
+        let branch = previous.branch_id.as_str();
         let next = next_attempt(self.conn, self.run, branch, node)?;
         expect_changed(self.conn.execute(
             "UPDATE node_runs SET status='cancelled',finished_at=?3 WHERE run_id=?1 AND branch_id=?2
@@ -374,9 +402,9 @@ impl Control<'_> {
         )?)?;
         expect_changed(self.conn.execute(
             "INSERT INTO node_runs(run_id,def_id,def_version,node_key,branch_id,attempt,status,
-             input_json,prompt_override,role_version,started_at)
+             input_json,prompt_override,role_version,started_at,model_override)
              SELECT run_id,def_id,def_version,node_key,branch_id,?5,'running',input_json,
-             COALESCE(?6,prompt_override),COALESCE(?7,role_version),?8 FROM node_runs
+             COALESCE(?6,prompt_override),?7,?8,?9 FROM node_runs
              WHERE run_id=?1 AND node_key=?2 AND branch_id=?3 AND attempt=?4",
             params![
                 self.run.run_id,
@@ -386,7 +414,8 @@ impl Control<'_> {
                 next.attempt,
                 prompt,
                 role,
-                self.now
+                self.now,
+                model
             ],
         )?)?;
         expect_changed(self.conn.execute(
@@ -400,6 +429,7 @@ impl Control<'_> {
                 previous.attempt
             ],
         )?)?;
+        self.notify(NODE_READY, &next)?;
         touch_run(self.conn, &self.run.run_id, self.now)
     }
 }
