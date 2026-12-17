@@ -2,6 +2,11 @@
 //! revision-change invalidation, staging hash read-back, service brief
 //! private preview with separate external actions, bounded rework.
 
+#[path = "p2_workflows/commands.rs"]
+mod commands;
+#[path = "p2_workflows/graph.rs"]
+mod graph;
+
 use ember::config::WorkflowConfig;
 use ember::store::Db;
 use ember::workflow;

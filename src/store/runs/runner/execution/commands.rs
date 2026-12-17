@@ -134,19 +134,27 @@ pub(super) fn run(
     let result = env
         .filter(|_| claimed && (config.evidence.is_none() || artifact.is_some()))
         .and_then(|env| execute(db, work, config, &env, artifact.as_ref()));
-    db.publish_result(
+    let published = db.publish_result(
         a,
         work,
         key,
         |tx, payload| {
-            let Some(result) = result else {
+            let Some(result) = &result else {
                 return Ok(Err(ExecutionError::CommandFailed));
             };
             payload["log_hash"] = Value::String(result.log_hash.clone());
-            settle(tx, &work.attempt, config, artifact.as_ref(), &result)
+            settle(tx, &work.attempt, config, artifact.as_ref(), result)
         },
         now,
-    )
+    );
+    // The command intent is already durable. Never replay a shell when
+    // the evidence or completion insert rolls back.
+    if let (Err(_), Some(output), Some(roots)) = (&published, result, &db.command_workspace) {
+        output
+            .discard(&roots.1)
+            .map_err(|_| WorkflowRunError::InvalidTransition)?;
+    }
+    published
 }
 
 fn execute(

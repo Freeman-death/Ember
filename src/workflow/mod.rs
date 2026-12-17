@@ -52,32 +52,6 @@ pub use manifest::{compute_manifest, revision_hash, sha256_hex, ManifestEntry};
 pub const TEMPLATE_VERSION: i64 = 1;
 pub const ENV_STAGING: &str = "staging";
 
-/// Versioned v1 stage templates. `template_version` is persisted on the
-/// run and stage rows so later templates can coexist with v1 runs.
-pub fn stage_template(kind: &str) -> Result<Vec<&'static str>, WorkflowError> {
-    match kind {
-        "app" => Ok(vec![
-            "design",
-            "build",
-            "test",
-            "review",
-            "approve",
-            "staging_deploy",
-        ]),
-        "service" => Ok(vec![
-            "brief",
-            "build",
-            "test",
-            "review",
-            "approve",
-            "private_preview",
-        ]),
-        other => Err(WorkflowError::UnknownKind {
-            kind: other.to_string(),
-        }),
-    }
-}
-
 // ---- runs ----
 
 pub fn create_run(
@@ -97,10 +71,13 @@ pub fn create_run_with_id(
     title: &str,
     created_by: &str,
 ) -> Result<String, WorkflowError> {
-    let template = stage_template(kind)?;
+    if !matches!(kind, "app" | "service") {
+        return Err(WorkflowError::UnknownKind {
+            kind: kind.to_owned(),
+        });
+    }
     let run_id = id.to_string();
     let now = now_unix();
-    let first = template.first().copied().unwrap_or("design").to_string();
     let run = WorkflowRunRecord {
         run_id: run_id.clone(),
         kind: kind.to_string(),
@@ -108,7 +85,7 @@ pub fn create_run_with_id(
         created_by: created_by.to_string(),
         template_version: TEMPLATE_VERSION,
         status: "running".to_string(),
-        current_stage: first,
+        current_stage: String::new(), // resolved by the seed projection in the insert transaction
         artifact_revision: None,
         artifact_manifest_json: None,
         artifact_source: None,
@@ -117,12 +94,7 @@ pub fn create_run_with_id(
         created_at: now,
         updated_at: now,
     };
-    let staged: Vec<(i64, &str)> = template
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (i as i64, *k))
-        .collect();
-    db.insert_workflow_run(&run, &staged)?;
+    db.insert_workflow_run(&run)?;
     Ok(run_id)
 }
 

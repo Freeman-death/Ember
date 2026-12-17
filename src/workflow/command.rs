@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 pub(crate) struct CommandResult {
+    file: File,
     pub exit_code: i64,
     pub log_path: String,
     pub log_hash: String,
@@ -126,6 +127,10 @@ fn reserve(data: &Dir, nr: &NodeRunRecord) -> io::Result<(File, String)> {
 // must not be able to replace a parent or the log with a symlink and
 // leave evidence pointing at a different file than the one we hashed.
 fn verify_path(data: &Dir, path: &str, file: &File) -> io::Result<()> {
+    verified_parent(data, path, file).map(|_| ())
+}
+
+fn verified_parent(data: &Dir, path: &str, file: &File) -> io::Result<Dir> {
     let (parent, name) = path.rsplit_once('/').ok_or_else(denied)?;
     let mut dir = data.try_clone()?;
     for component in parent.split('/') {
@@ -140,7 +145,14 @@ fn verify_path(data: &Dir, path: &str, file: &File) -> io::Result<()> {
     {
         return Err(denied());
     }
-    Ok(())
+    Ok(dir)
+}
+
+impl CommandResult {
+    // Only unlink a rejected attempt's own file through its verified parent.
+    pub(crate) fn discard(&self, data: &Dir) -> io::Result<()> {
+        discard(data, &self.log_path, &self.file)
+    }
 }
 
 fn wait(mut child: Child, cancelled: impl Fn() -> bool) -> io::Result<i64> {
@@ -222,7 +234,35 @@ pub(crate) fn execute(
     let mut cmd = shell(workspace, &config.command, env_allow)?;
     let (reader, writer) = io::pipe()?;
     cmd.stdout(writer.try_clone()?).stderr(writer);
-    let (mut log, log_path) = reserve(data_dir, attempt)?;
+    let (mut file, log_path) = reserve(data_dir, attempt)?;
+    let (status, hash) = match capture(&file, reader, cmd, cancelled, timeout) {
+        Ok(result) => result,
+        Err(error) => {
+            discard(data_dir, &log_path, &file)?;
+            return Err(error);
+        }
+    };
+    // Keep suspect content for diagnosis if verification detects tampering.
+    let digest = hash.finalize();
+    let tail = verified_tail(&mut file, &digest)?;
+    verify_path(data_dir, &log_path, &file)?;
+    Ok(CommandResult {
+        file,
+        exit_code: status.unwrap_or(-1),
+        log_path,
+        log_hash: format!("{digest:x}"),
+        tail,
+    })
+}
+
+fn capture(
+    file: &File,
+    reader: io::PipeReader,
+    mut cmd: Command,
+    cancelled: impl Fn() -> bool + Send + 'static,
+    timeout: Duration,
+) -> io::Result<(Option<i64>, Sha256)> {
+    let mut log = file.try_clone()?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     // Child gets only pipe writers. A late writer cannot mutate a published log.
     std::thread::Builder::new().spawn(move || {
@@ -249,13 +289,12 @@ pub(crate) fn execute(
         hash.update(footer.as_bytes());
         file.write_all(footer.as_bytes())?;
     }
-    let digest = hash.finalize();
-    let tail = verified_tail(&mut file, &digest)?;
-    verify_path(data_dir, &log_path, &file)?;
-    Ok(CommandResult {
-        exit_code: status.unwrap_or(-1),
-        log_path,
-        log_hash: format!("{digest:x}"),
-        tail,
-    })
+    Ok((status, hash))
+}
+
+fn discard(data: &Dir, path: &str, file: &File) -> io::Result<()> {
+    let parent = verified_parent(data, path, file)?;
+    let (_, name) = path.rsplit_once('/').ok_or_else(denied)?;
+    parent.remove_file(name)?;
+    parent.open(".")?.sync_all()
 }
