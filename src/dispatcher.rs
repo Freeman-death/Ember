@@ -181,6 +181,8 @@ enum Applied {
 }
 
 pub struct Dispatcher {
+    /// Best-effort claim preparation result for the daemon startup log.
+    pub(crate) claim_prewarmed: bool,
     db: Db,
     registry: HandlerRegistry,
     config: DispatcherConfig,
@@ -195,6 +197,7 @@ impl Dispatcher {
         config.claim_limit = config.claim_limit.max(1);
         config.lease_secs = config.lease_secs.max(1);
         Dispatcher {
+            claim_prewarmed: crate::store::events::prewarm_claim(&db),
             db,
             registry,
             config,

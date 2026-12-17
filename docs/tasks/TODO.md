@@ -15,7 +15,11 @@ a status entry.
 
 ## Current focus
 
-- T00e WP-1 claimed on `codex/t00e-wp1` — measure statement caching.
+- T00e WP-1 claimed on `codex/t00e-wp1` — [PR #90](https://github.com/Freeman-death/Ember/pull/90) measures statement caching.
+  Dispatcher startup prepares the normal batch claim without executing it.
+  If the connection is busy or preparation fails, the daemon logs
+  `dispatcher.claim_prewarm.skipped` and the first claim prepares as usual.
+  SQLite synchronous stays FULL. WP-2 awaits review.
 
 - **Next: [#28](https://github.com/Freeman-death/Ember/issues/28) T03 step 8** — expose run controls and inspection through the CLI and socket. Keep orchestration in the daemon. Steps 1–7 are merged.
 - T02 is complete ([#27](https://github.com/Freeman-death/Ember/issues/27)). Finish T03 before [#30](https://github.com/Freeman-death/Ember/issues/30) T05, then [#29](https://github.com/Freeman-death/Ember/issues/29) T04.

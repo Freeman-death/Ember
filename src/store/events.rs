@@ -200,6 +200,26 @@ const EVENT_COLUMNS: &str = "id, run_id, kind, payload_json, dedup_key, status, 
      attempts, max_attempts, available_at, claimed_at, lease_until, last_error, \
      created_at, done_at";
 
+static CLAIM_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2 \
+         WHERE id IN (\
+             SELECT id FROM events \
+             WHERE status='pending' AND available_at<=?1 \
+             ORDER BY available_at ASC, id ASC LIMIT ?3\
+         ) \
+         RETURNING {EVENT_COLUMNS}"
+    )
+});
+
+/// Prepare without stepping. A busy connection or preparation error leaves
+/// the first claim to prepare normally and report any persistent error.
+pub(crate) fn prewarm_claim(db: &Db) -> bool {
+    db.conn
+        .try_lock()
+        .is_ok_and(|conn| conn.prepare_cached(&CLAIM_SQL).is_ok())
+}
+
 fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
     Ok(EventRecord {
         id: row.get(0)?,
@@ -340,18 +360,7 @@ impl Db {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            format!(
-                "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2 \
-             WHERE id IN (\
-                 SELECT id FROM events \
-                 WHERE status='pending' AND available_at<=?1 \
-                 ORDER BY available_at ASC, id ASC LIMIT ?3\
-             ) \
-             RETURNING {EVENT_COLUMNS}"
-            )
-        });
-        let mut stmt = tx.prepare_cached(&SQL)?;
+        let mut stmt = tx.prepare_cached(&CLAIM_SQL)?;
         let rows = stmt.query_map(
             params![now, now.saturating_add(lease_secs), limit as i64],
             event_from_row,

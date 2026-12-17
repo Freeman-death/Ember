@@ -1269,3 +1269,57 @@ fn open_sets_cache_and_temp_storage_without_changing_sync() {
     assert_eq!(pragma("cache_size"), -16000);
     assert_eq!(pragma("temp_store"), 2);
 }
+
+#[test]
+fn dispatcher_prepares_without_claiming() {
+    use crate::dispatcher::{Dispatcher, DispatcherConfig, HandlerRegistry};
+    use rusqlite::StatementStatus;
+
+    let (_dir, db) = open_test_db();
+    let id = enqueue_inserted(&db, &NewEvent::new(None, "test", "{}", "warm", 1));
+    // A one-slot cache evicts this executed probe when another statement is cached.
+    let probe_runs = || {
+        let conn = db.lock().unwrap();
+        let stmt = conn.prepare_cached("SELECT 1").unwrap();
+        stmt.get_status(StatementStatus::Run)
+    };
+    {
+        let conn = db.lock().unwrap();
+        conn.set_prepared_statement_cache_capacity(1);
+        conn.prepare_cached("SELECT 1")
+            .unwrap()
+            .query_row([], |_| Ok(()))
+            .unwrap();
+    }
+    assert_eq!(probe_runs(), 1);
+    let before = db.get_event(id).unwrap();
+    assert_eq!(probe_runs(), 1);
+    let dispatcher = Dispatcher::new(
+        db.clone(),
+        HandlerRegistry::new(),
+        DispatcherConfig::default(),
+    );
+    assert!(dispatcher.claim_prewarmed);
+    assert_eq!(probe_runs(), 0);
+    assert_eq!(db.get_event(id).unwrap(), before);
+    assert_eq!(db.claim_batch(8, 1, 60).unwrap()[0].id, id);
+}
+
+#[test]
+fn dispatcher_skips_busy_connection_and_defers_claim_errors() {
+    use crate::dispatcher::{Dispatcher, DispatcherConfig, HandlerRegistry};
+    let (_dir, db) = open_test_db();
+    let build = || {
+        Dispatcher::new(
+            db.clone(),
+            HandlerRegistry::new(),
+            DispatcherConfig::default(),
+        )
+    };
+    let conn = db.lock().unwrap();
+    assert!(!build().claim_prewarmed);
+    conn.execute_batch("DROP TABLE events").unwrap();
+    drop(conn);
+    assert!(!build().claim_prewarmed);
+    assert!(db.claim_batch(8, 1, 60).is_err());
+}
