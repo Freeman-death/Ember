@@ -454,18 +454,7 @@ impl super::App {
                 }
                 PickerKeyOutcome::Continue => {}
             },
-            Some(Overlay::Profiles { ids, selected, .. }) => {
-                match sessions_overlay_key(selected, ids.len(), key, ctrl) {
-                    ListKeyOutcome::Closed => self.overlay = None,
-                    ListKeyOutcome::Enter => {
-                        if let Some(id) = ids.get(*selected).cloned() {
-                            self.overlay = None;
-                            return vec![Effect::SwitchProfile(id)];
-                        }
-                    }
-                    ListKeyOutcome::Continue => {}
-                }
-            }
+            Some(Overlay::Profiles { .. }) => return self.profile_key(key, ctrl),
             Some(Overlay::Sessions { selected }) => {
                 match sessions_overlay_key(selected, self.sessions.len(), key, ctrl) {
                     ListKeyOutcome::Closed => self.overlay = None,
@@ -492,5 +481,53 @@ impl super::App {
             None => {}
         }
         Vec::new()
+    }
+}
+
+impl super::App {
+    fn profile_key(&mut self, key: KeyEvent, ctrl: bool) -> Vec<Effect> {
+        let Some(Overlay::Profiles {
+            ids,
+            selected,
+            editor,
+            ..
+        }) = &mut self.overlay
+        else {
+            return vec![];
+        };
+
+        if editor.is_some() {
+            return super::profile::editor_key(editor, key);
+        }
+        if !ctrl && !ids.is_empty() {
+            if key.code == KeyCode::Char('n') {
+                *editor = Some(Box::default());
+                return vec![];
+            }
+            if key.code == KeyCode::Char('e') {
+                if let Some(id) = ids.get(*selected) {
+                    *editor = Some(Box::new(super::profile::Editor {
+                        editing: true,
+                        pending: true,
+                        ..Default::default()
+                    }));
+                    return vec![Effect::ProfileAction(
+                        crate::tui::profile_action::ProfileAction::Load(id.clone()),
+                    )];
+                }
+            }
+        }
+        match sessions_overlay_key(selected, ids.len(), key, ctrl) {
+            ListKeyOutcome::Closed => self.overlay = None,
+            ListKeyOutcome::Enter => {
+                if let Some(id) = ids.get(*selected).cloned() {
+                    self.overlay = None;
+                    return vec![Effect::SwitchProfile(id)];
+                }
+            }
+            ListKeyOutcome::Continue => {}
+        }
+
+        vec![]
     }
 }

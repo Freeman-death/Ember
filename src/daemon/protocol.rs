@@ -452,6 +452,9 @@ pub enum EffectWire {
     ApprovalDecision {
         allow: bool,
     },
+    ProfileAction {
+        action: crate::tui::profile_action::ProfileAction,
+    },
     ListProfiles,
     SwitchProfile {
         id: String,
@@ -490,6 +493,9 @@ impl From<&Effect> for EffectWire {
             Effect::Quit => EffectWire::Quit,
             Effect::Interrupt => EffectWire::Interrupt,
             Effect::ApprovalDecision(allow) => EffectWire::ApprovalDecision { allow: *allow },
+            Effect::ProfileAction(action) => Self::ProfileAction {
+                action: action.clone(),
+            },
             Effect::ListProfiles => Self::ListProfiles,
             Effect::SwitchProfile(id) => Self::SwitchProfile { id: id.clone() },
             Effect::ResumeSession(id) => EffectWire::ResumeSession { id: id.clone() },
@@ -518,6 +524,7 @@ impl From<EffectWire> for Effect {
             EffectWire::Quit => Effect::Quit,
             EffectWire::Interrupt => Effect::Interrupt,
             EffectWire::ApprovalDecision { allow } => Effect::ApprovalDecision(allow),
+            EffectWire::ProfileAction { action } => Self::ProfileAction(action),
             EffectWire::ListProfiles => Self::ListProfiles,
             EffectWire::SwitchProfile { id } => Self::SwitchProfile(id),
             EffectWire::ResumeSession { id } => Effect::ResumeSession(id),

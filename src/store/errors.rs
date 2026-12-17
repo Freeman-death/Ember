@@ -54,6 +54,8 @@ pub enum SqliteStoreError {
     UnknownSkill { skill_name: String },
     #[error("sqlite store: agent profile is unavailable")]
     AgentProfileUnavailable,
+    #[error("Profile changed elsewhere. Esc to cancel, then reopen before editing.")]
+    ProfileConflict,
     #[error("profile ID already exists or the default worker preamble is unavailable")]
     ProfileCreationFailed,
     #[error("response exceeds the maximum size")]

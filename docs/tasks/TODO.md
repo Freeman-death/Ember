@@ -6,6 +6,8 @@ Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
 Verified against `development` at `4192a26` on 2026-12-16.
 
+- [ ] Add create and edit forms to the live `/profile` picker ([PR #116](https://github.com/Freeman-death/Ember/pull/116)).
+
 - [ ] Add `ember profile create` and `ember profile edit` for local prompt profiles ([PR #114](https://github.com/Freeman-death/Ember/pull/114)).
 
 - [ ] Agent prompt profile switcher ([PR #113](https://github.com/Freeman-death/Ember/pull/113)). Add a persisted selection

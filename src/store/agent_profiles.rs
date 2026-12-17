@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 pub const DEFAULT_AGENT_PROFILE_ID: &str = "default";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentProfile {
     pub profile_id: String,
     pub name: String,
@@ -13,7 +13,74 @@ pub struct AgentProfile {
     pub worker_preamble: String,
 }
 
+impl AgentProfile {
+    /// Length prefixes distinguish fields even when their contents overlap.
+    pub fn revision(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for value in [
+            &self.profile_id,
+            &self.name,
+            &self.system_prompt,
+            &self.worker_preamble,
+        ] {
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        hash.finalize().into()
+    }
+}
+
 impl Db {
+    /// Bound the response before loading a legacy row into the editor.
+    pub(crate) fn editor_profile(&self, id: &str) -> Result<AgentProfile, SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let profile = Self::read_editor_profile(&tx, id)?;
+        tx.commit()?;
+        Ok(profile)
+    }
+
+    fn read_editor_profile(tx: &Connection, id: &str) -> Result<AgentProfile, SqliteStoreError> {
+        let bytes: i64 = tx
+            .query_row(
+                "SELECT length(CAST(name AS BLOB)) + length(CAST(system_prompt AS BLOB))
+                  + length(CAST(worker_preamble AS BLOB))
+             FROM agent_profiles WHERE profile_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(SqliteStoreError::AgentProfileUnavailable)?;
+        if bytes > 256 * 1024 {
+            return Err(SqliteStoreError::ResponseTooLarge);
+        }
+        agent_profile_on_connection(tx, id)
+    }
+
+    pub(crate) fn save_editor_profile(
+        &self,
+        p: &AgentProfile,
+        revision: &[u8; 32],
+    ) -> Result<(), SqliteStoreError> {
+        let mut conn = self.lock()?;
+        // Reserve the writer before comparing so another process cannot
+        // change the row between the revision check and the update.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::read_editor_profile(&tx, &p.profile_id)?.revision() != *revision {
+            return Err(SqliteStoreError::ProfileConflict);
+        }
+        Self::update_profile(
+            &tx,
+            &p.profile_id,
+            Some(&p.name),
+            Some(&p.system_prompt),
+            Some(&p.worker_preamble),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn create_agent_profile(
         &self,
         id: &str,
@@ -21,7 +88,34 @@ impl Db {
         prompt: &str,
         worker: Option<&str>,
     ) -> Result<(), SqliteStoreError> {
-        let changed = self.lock()?.execute(
+        let conn = self.lock()?;
+        Self::insert_profile(&conn, id, name, prompt, worker)
+    }
+
+    pub(crate) fn create_picker_profile(
+        &self,
+        id: &str,
+        name: &str,
+        prompt: &str,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        Self::insert_profile(&tx, id, name, prompt, worker)?;
+        // Roll back if the new profile would make the picker inaccessible.
+        Self::picker_ids(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_profile(
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        prompt: &str,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let changed = conn.execute(
             "INSERT INTO agent_profiles (profile_id, name, system_prompt, worker_preamble)
              SELECT ?1, ?2, ?3, coalesce(?4, (SELECT worker_preamble FROM agent_profiles WHERE profile_id=?5))
              WHERE ?4 IS NOT NULL OR EXISTS (SELECT 1 FROM agent_profiles WHERE profile_id=?5)
@@ -41,7 +135,18 @@ impl Db {
         prompt: Option<&str>,
         worker: Option<&str>,
     ) -> Result<(), SqliteStoreError> {
-        let changed = self.lock()?.execute(
+        let conn = self.lock()?;
+        Self::update_profile(&conn, id, name, prompt, worker)
+    }
+
+    fn update_profile(
+        conn: &Connection,
+        id: &str,
+        name: Option<&str>,
+        prompt: Option<&str>,
+        worker: Option<&str>,
+    ) -> Result<(), SqliteStoreError> {
+        let changed = conn.execute(
             "UPDATE agent_profiles SET name=coalesce(?2, name),
              system_prompt=coalesce(?3, system_prompt),
              worker_preamble=coalesce(?4, worker_preamble) WHERE profile_id=?1",
@@ -69,6 +174,10 @@ impl Db {
     /// Bound picker rows before materializing IDs or sending them over the socket.
     pub fn profile_picker_ids(&self) -> Result<Vec<String>, SqliteStoreError> {
         let conn = self.lock()?;
+        Self::picker_ids(&conn)
+    }
+
+    fn picker_ids(conn: &Connection) -> Result<Vec<String>, SqliteStoreError> {
         let mut stmt = conn.prepare(
             "SELECT CASE WHEN length(CAST(profile_id AS BLOB)) <= 4096 THEN profile_id END
              FROM agent_profiles ORDER BY profile_id LIMIT 1025",
@@ -150,6 +259,29 @@ pub(crate) fn agent_profile_on_connection(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn picker_creation_rolls_back_when_the_list_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("profiles.db")).unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<1023)
+             INSERT INTO agent_profiles (profile_id,name,system_prompt,worker_preamble)
+             SELECT printf('p%d',n),'Name','Root','Worker' FROM ids;",
+            )
+            .unwrap();
+        assert!(matches!(
+            db.create_picker_profile("overflow", "Overflow", "Root", None),
+            Err(SqliteStoreError::ResponseTooLarge)
+        ));
+        assert_eq!(db.profile_picker_ids().unwrap().len(), 1024);
+        assert!(matches!(
+            db.agent_profile("overflow"),
+            Err(SqliteStoreError::AgentProfileUnavailable)
+        ));
+    }
 
     #[test]
     fn migration_seeds_the_existing_root_and_worker_prompts_byte_for_byte() {

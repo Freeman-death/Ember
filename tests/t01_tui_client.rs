@@ -183,6 +183,7 @@ fn describe(ev: &UiEvent) -> String {
         UiEvent::Profiles { ids, active } => format!("Profiles({ids:?}, {active})"),
         UiEvent::SessionHistory(messages) => format!("SessionHistory({messages:?})"),
         UiEvent::TurnFailed(message) => format!("TurnFailed({message})"),
+        UiEvent::ProfileResult(_) => "ProfileResult".into(),
         UiEvent::TurnCancelled => "TurnCancelled".into(),
     }
 }
@@ -1492,4 +1493,63 @@ fn live_profile_switch_keeps_daemon_conversation_and_refreshes_context() {
     stop_daemon(daemon);
     result.unwrap();
     assert_eq!(db.selected_agent_profile_id().unwrap(), "focused");
+}
+
+#[test]
+fn daemon_profile_form_creates_loads_and_edits_without_switching() {
+    use ember::tui::{
+        profile_action::{ProfileAction, ProfileResult},
+        Effect,
+    };
+    let dir = short_data_dir("editprofile");
+    let daemon = spawn_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    let result = rt().block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (mut client, _) = SessionClient::connect_attach(&path, "profile-edit")
+                .await
+                .unwrap();
+            let profile = ember::store::AgentProfile {
+                profile_id: "demo".into(),
+                name: "Demo".into(),
+                system_prompt: "First\nSecond".into(),
+                worker_preamble: "Worker".into(),
+            };
+            let mut edited = profile.clone();
+            edited.name = "Updated".into();
+            for (action, expected) in [
+                (
+                    ProfileAction::Create(profile.clone()),
+                    ProfileResult::Saved("demo".into()),
+                ),
+                (
+                    ProfileAction::Load("demo".into()),
+                    ProfileResult::Loaded(profile.clone()),
+                ),
+                (
+                    ProfileAction::Edit(edited.clone(), profile.revision()),
+                    ProfileResult::Saved("demo".into()),
+                ),
+                (
+                    ProfileAction::Load("demo".into()),
+                    ProfileResult::Loaded(edited),
+                ),
+            ] {
+                client.effect(&Effect::ProfileAction(action)).unwrap();
+                loop {
+                    if let SessionEvent::Ui(UiEvent::ProfileResult(result)) =
+                        client.events.recv().await.unwrap()
+                    {
+                        assert_eq!(result, expected);
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+    });
+    stop_daemon(daemon);
+    result.unwrap();
+    let db = ember::store::Db::open(&dir.path().join("ember.db")).unwrap();
+    assert_eq!(db.selected_agent_profile_id().unwrap(), "default");
 }

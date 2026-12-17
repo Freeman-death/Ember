@@ -13,7 +13,8 @@ pub(super) async fn handle_effect(
         hub.send_ui(UiEventWire::Notice { text });
     };
     match eff {
-        Effect::ListProfiles
+        Effect::ProfileAction(_)
+        | Effect::ListProfiles
         | Effect::SwitchProfile(_)
         | Effect::ResumeSession(_)
         | Effect::NewThread => {

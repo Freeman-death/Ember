@@ -107,6 +107,7 @@ pub enum UiEvent {
     /// The turn ended (final round with no pending tool call). The
     /// legacy CLI rendered this as a single stdout newline.
     TurnFinished,
+    ProfileResult(crate::tui::profile_action::ProfileResult),
     ProfilesUnavailable,
     Profiles {
         ids: Vec<String>,
