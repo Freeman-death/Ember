@@ -114,6 +114,7 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let event = Self::insert_pinned_run(&tx, run, now)?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(event)
     }
 
@@ -147,6 +148,7 @@ impl Db {
         )?;
         let run = get_run_on(&tx, &id)?.ok_or(WorkflowRunError::RunMissing)?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(run)
     }
 
@@ -232,6 +234,7 @@ impl Db {
         )?)?;
         let result = get_run_on(&tx, id)?.ok_or(WorkflowRunError::RunMissing)?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(result)
     }
 

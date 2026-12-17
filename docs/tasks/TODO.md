@@ -30,11 +30,15 @@ a status entry.
 
 ## Current focus
 
-- T00e WP-1 claimed on `codex/t00e-wp1` — [PR #90](https://github.com/Freeman-death/Ember/pull/90) measures statement caching.
+- T00e WP-1 merged in `15c454f` — [PR #90](https://github.com/Freeman-death/Ember/pull/90) measures statement caching.
   Dispatcher startup prepares the normal batch claim without executing it.
   If the connection is busy or preparation fails, the daemon logs
   `dispatcher.claim_prewarm.skipped` and the first claim prepares as usual.
-  SQLite synchronous stays FULL. WP-2 awaits review.
+  SQLite synchronous stays FULL.
+- T00e WP-2 claimed on `codex/t00e-wp2`. First test idle and burst delivery,
+  then signal committed local work in the store and use the same wait in
+  the dispatcher and daemon. Retain polling for independent connections,
+  delayed work and lease recovery. Verify shutdown and measure the chain.
 
 - [T04 step 6](T04-port-p2-gates-evidence.md) is under review in [#123](https://github.com/Freeman-death/Ember/pull/123).
 - T19 live evaluation and reports remain tracked by [#106](https://github.com/Freeman-death/Ember/issues/106).
