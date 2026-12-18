@@ -1356,3 +1356,33 @@ fn tools_wraps_policy_without_losing_the_last_row() {
     app.update_key(key(KeyCode::PageDown));
     assert_eq!(rows(&render(&app, 36, 9))[7], "six");
 }
+
+#[test]
+fn standard_terminal_shows_command_descriptions_and_shortcuts_together() {
+    let (mut app, _) = fixture_app(false);
+    app.set_viewport(80, 24);
+    app.update_key(key(KeyCode::Char('?')));
+    let help = rows(&render(&app, 80, 24));
+    assert!(help[2].contains("commands") && help[2].contains("shortcuts"));
+    assert!(help[4].contains("pick model") && help[4].contains("enter send"));
+    assert!(help
+        .iter()
+        .any(|row| row.contains("alt+m/c/u/s/r overlays")));
+    assert!(help.iter().any(|row| row.contains("/skill <name>")));
+    assert!(!help[23].contains("scroll"));
+    app.update_key(key(KeyCode::Esc));
+    type_str(&mut app, "/");
+    let menu = rows(&render(&app, 80, 24));
+    let model = menu.iter().find(|row| row.contains("pick model")).unwrap();
+    let context = menu
+        .iter()
+        .find(|row| row.contains("context analysis"))
+        .unwrap();
+    let column = |line: &str, text: &str| line.split(text).next().unwrap().chars().count();
+    assert_eq!(
+        column(model, "pick model"),
+        column(context, "context analysis")
+    );
+    assert_eq!(column(model, "alt+m"), column(context, "alt+c"));
+    assert!(model.contains("alt+m"));
+}

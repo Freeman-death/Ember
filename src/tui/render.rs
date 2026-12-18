@@ -156,26 +156,37 @@ fn render_transcript_pane(
     }
 }
 
-fn command_menu_line(cmd: &str, is_selected: bool, pal: Palette) -> Line<'static> {
+fn command_menu_line(cmd: &str, is_selected: bool, pal: Palette, width: u16) -> Line<'static> {
     let (desc, shortcut) = super::app::COMMANDS
         .iter()
         .find(|(n, _, _)| *n == cmd)
         .map(|(_, d, s)| (*d, *s))
         .unwrap_or(("", ""));
-    let tail = if shortcut.is_empty() {
-        format!("  {desc}")
+    let marker = if is_selected { "› " } else { "  " };
+    let label = if width >= 44 {
+        format!("{marker}{cmd:<15}")
     } else {
-        format!("  {desc}   {shortcut}")
+        format!("{marker}{cmd}  ")
+    };
+    let room = usize::from(width).saturating_sub(wrap::width_of(&label));
+    let detail = if room >= 35 {
+        format!("{desc:<26}{shortcut}")
+    } else if desc.len() <= room {
+        desc.to_string()
+    } else if !shortcut.is_empty() && shortcut.len() <= room {
+        shortcut.to_string()
+    } else {
+        String::new()
     };
     if is_selected {
-        Line::from(vec![
-            Span::styled(format!("› {cmd}"), pal.reversed()),
-            Span::styled(tail, pal.muted()),
-        ])
+        // Keep the pointer in NO_COLOR, where inversion is disabled.
+        let text = format!("{label}{detail}");
+        let pad = usize::from(width.min(54)).saturating_sub(wrap::width_of(&text));
+        Line::styled(format!("{text}{}", " ".repeat(pad)), pal.reversed())
     } else {
         Line::from(vec![
-            Span::styled(format!("  {cmd}"), pal.white()),
-            Span::styled(tail, pal.muted()),
+            Span::styled(label, pal.white()),
+            Span::styled(detail, pal.muted()),
         ])
     }
 }
@@ -204,7 +215,7 @@ fn render_command_menu(buf: &mut Buffer, app: &App, area: Rect, pal: Palette, me
         .take(usize::from(area.height))
         .enumerate()
     {
-        let line = command_menu_line(cmd, start + row == app.menu_selected, pal);
+        let line = command_menu_line(cmd, start + row == app.menu_selected, pal, area.width);
         put_line(buf, area.x, area.y + row as u16, area.width, &line);
     }
 }
@@ -312,20 +323,23 @@ pub fn render_with_waiting_label(app: &App, area: Rect, waiting: Option<&str>) -
         render_command_menu(&mut buf, app, menu_area, pal, &menu_rows);
     }
     if hint {
-        let text = if area.width >= 38 {
-            "Type a message · / commands · ? help"
-        } else if area.width >= 27 {
-            "Type a message · / · ? help"
+        let hint = if area.width >= 38 {
+            Line::from(vec![
+                Span::styled("Type a message ·", pal.muted()),
+                Span::styled(" /", pal.white_bold()),
+                Span::styled(" commands ·", pal.muted()),
+                Span::styled(" ?", pal.white_bold()),
+                Span::styled(" help", pal.muted()),
+            ])
         } else {
-            "/ · ? help"
+            let text = if area.width >= 27 {
+                "Type a message · / · ? help"
+            } else {
+                "/ · ? help"
+            };
+            Line::styled(text, pal.muted())
         };
-        put_line(
-            &mut buf,
-            area.x,
-            area.y + transcript_h,
-            area.width,
-            &Line::from(Span::styled(text, pal.muted())),
-        );
+        put_line(&mut buf, area.x, area.y + transcript_h, area.width, &hint);
     }
     if app.approval.is_some() {
         if transcript_h == 0 {
