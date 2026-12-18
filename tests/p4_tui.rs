@@ -1336,3 +1336,23 @@ fn overlay_paging_stops_at_last_page_and_reverses_immediately() {
         }
     }
 }
+
+#[test]
+fn tools_wraps_policy_without_losing_the_last_row() {
+    let (mut app, _) = fixture_app(false);
+    app.set_viewport(36, 9);
+    app.set_tools_lines(vec![
+        "run_delayed_job  ·  approval unless allow".into(),
+        "two".into(),
+        "three".into(),
+        "four".into(),
+        "five".into(),
+        "six".into(),
+    ]);
+    submit(&mut app, "/tools");
+    let first = rows(&render(&app, 36, 9));
+    assert_eq!(first[3], "allow");
+    assert!(first[8].contains("scroll"));
+    app.update_key(key(KeyCode::PageDown));
+    assert_eq!(rows(&render(&app, 36, 9))[7], "six");
+}

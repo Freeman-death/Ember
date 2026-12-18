@@ -339,7 +339,8 @@ Recorded as implemented and exercised during the P0 build (re-run
 - On small terminals the TUI uses a one-line EMBER wordmark when the
   full logo does not fit. Press `?` at an empty prompt for help. In help,
   context, usage, tools and skills, arrows and PgUp/PgDn scroll up to
-  the last page. Esc returns to the prompt.
+  the last page. Tool and skill descriptions wrap to fit the terminal.
+  Esc returns to the prompt.
 - `/model` overlay inside the TUI is the interactive picker; the
   numbered-list fallback remains only for non-TTY/pipe use.
 

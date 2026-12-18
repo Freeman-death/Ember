@@ -68,7 +68,7 @@ pub(crate) fn overlay_scroll_bounds(app: &App) -> (u16, u16) {
     };
     let (rows, reserved) = match &app.overlay {
         Some(Overlay::Help { .. }) => (help::help_row_count(width), 1),
-        Some(Overlay::Lines { lines, .. }) => (lines.len(), 3),
+        Some(Overlay::Lines { lines, .. }) => (lines::line_rows(lines, width).len(), 3),
         Some(Overlay::Usage { .. }) => (usage::usage_rows(app, width, pal).len(), 1),
         Some(Overlay::Context { .. }) => {
             let Some(snapshot) = &app.context_snapshot else {

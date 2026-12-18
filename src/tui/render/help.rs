@@ -59,14 +59,7 @@ pub(super) fn render_help(buf: &mut Buffer, area: Rect, pal: Palette, scroll: u1
             content.push(Line::from(Span::styled((*s).to_string(), pal.muted())));
         }
     }
-    let full = "esc close · ↑/↓ or PgUp/PgDn scroll";
-    let foot = if usize::from(area.width) >= width_of(full) {
-        full
-    } else if area.width >= 22 {
-        "esc close · ↑/↓ scroll"
-    } else {
-        "esc · ↑/↓"
-    };
+    let foot = scroll_hint(area.width);
     let body_h = (area.height.saturating_sub(1)) as usize;
     let start = (scroll as usize).min(content.len().saturating_sub(body_h));
     for (i, line) in content.into_iter().skip(start).take(body_h).enumerate() {
@@ -80,5 +73,16 @@ pub(super) fn render_help(buf: &mut Buffer, area: Rect, pal: Palette, scroll: u1
             area.width,
             &Line::from(Span::styled(foot.to_string(), pal.muted())),
         );
+    }
+}
+
+pub(super) fn scroll_hint(width: u16) -> &'static str {
+    let full = "esc close · ↑/↓ or PgUp/PgDn scroll";
+    if usize::from(width) >= width_of(full) {
+        full
+    } else if width >= 22 {
+        "esc close · ↑/↓ scroll"
+    } else {
+        "esc · ↑/↓"
     }
 }
