@@ -1286,3 +1286,53 @@ fn profile_picker_highlights_current_and_confirms_or_cancels() {
         }
     }
 }
+
+#[test]
+fn compact_start_and_help_fit_short_or_narrow_terminals() {
+    let (mut app, _) = fixture_app(false);
+    for (w, h) in [(28, 9), (80, 9), (28, 24)] {
+        let screen = rows(&render(&app, w, h));
+        assert_eq!(screen[0], "EMBER");
+        assert!(screen.iter().any(|row| row.contains("? help")));
+    }
+    app.set_viewport(28, 9);
+    app.update_key(key(KeyCode::Char('?')));
+    let screen = rows(&render(&app, 28, 9));
+    assert!(screen[8].contains("esc close"));
+    assert!(screen[8].contains("scroll"));
+}
+
+#[test]
+fn overlay_paging_stops_at_last_page_and_reverses_immediately() {
+    for command in ["/tools", "/context", "/usage", "/help"] {
+        let (mut app, _) = fixture_app(false);
+        app.set_context_snapshot(golden_context_snapshot());
+        let lines: Vec<_> = (0..19).map(|i| format!("item {i}")).collect();
+        app.set_tools_lines(lines.clone());
+        app.set_usage_lines(lines);
+        app.set_viewport(36, 9);
+        submit(&mut app, command);
+        if command == "/tools" {
+            app.update_key(key(KeyCode::PageDown));
+            assert_eq!(rows(&render(&app, 36, 9))[2], "item 6");
+            app.update_key(key(KeyCode::PageUp));
+            assert_eq!(rows(&render(&app, 36, 9))[2], "item 0");
+        }
+        for _ in 0..10 {
+            app.update_key(key(KeyCode::PageDown));
+        }
+        let last = rows(&render(&app, 36, 9));
+        assert!(!last[7].is_empty(), "{command} {last:?}");
+        if matches!(command, "/tools" | "/usage") {
+            assert_eq!(last[7], "item 18");
+        }
+        app.update_key(key(KeyCode::Up));
+        assert_ne!(rows(&render(&app, 36, 9)), last, "{command}");
+        app.set_viewport(120, 40);
+        let resized = rows(&render(&app, 120, 40));
+        assert!(resized[0].contains(command), "{command} {resized:?}");
+        if command == "/tools" {
+            assert_eq!(resized[2], "item 0");
+        }
+    }
+}

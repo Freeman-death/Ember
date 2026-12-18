@@ -23,8 +23,8 @@ pub(super) fn render_lines_overlay(
         area.width,
         &Line::from(Span::styled(title.to_string(), pal.white_bold())),
     );
-    let body_h = (area.height.saturating_sub(2)) as usize;
-    let start = (scroll as usize).min(lines.len());
+    let body_h = (area.height.saturating_sub(3)) as usize;
+    let start = (scroll as usize).min(lines.len().saturating_sub(body_h));
     for (i, l) in lines.iter().skip(start).take(body_h).enumerate() {
         put_line(
             buf,

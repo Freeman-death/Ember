@@ -32,7 +32,7 @@ pub use wrap::wrap_plain;
 
 use approval::render_approval;
 use context::render_context;
-pub(crate) use help::help_scroll_limit;
+
 use help::render_help;
 use lines::render_lines_overlay;
 use memory::render_memory;
@@ -58,6 +58,31 @@ fn put_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: &Line<'static>) 
         return;
     }
     buf.set_line(x, y, line, width);
+}
+
+/// Use the same wrapped rows as the renderer, including after a resize.
+pub(crate) fn overlay_scroll_bounds(app: &App) -> (u16, u16) {
+    let (width, height) = app.viewport;
+    let pal = Palette {
+        no_color: app.no_color,
+    };
+    let (rows, reserved) = match &app.overlay {
+        Some(Overlay::Help { .. }) => (help::help_row_count(width), 1),
+        Some(Overlay::Lines { lines, .. }) => (lines.len(), 3),
+        Some(Overlay::Usage { .. }) => (usage::usage_rows(app, width, pal).len(), 1),
+        Some(Overlay::Context { .. }) => {
+            let Some(snapshot) = &app.context_snapshot else {
+                return (0, 0);
+            };
+            (context::context_rows(app, snapshot, width, pal).len(), 1)
+        }
+        _ => return (0, 0),
+    };
+    let visible = height.saturating_sub(reserved);
+    let limit = rows
+        .saturating_sub(usize::from(visible))
+        .min(usize::from(u16::MAX)) as u16;
+    (limit, visible.min(10))
 }
 
 fn render_active_overlay(buf: &mut Buffer, app: &App, area: Rect, pal: Palette) -> bool {
@@ -104,7 +129,12 @@ fn render_transcript_pane(
         .any(|l| !l.spans.iter().all(|s| s.content.trim().is_empty()));
     if !visible_nonblank {
         // Empty state: ASCII logo only, top-left, nothing under it.
-        for (i, row) in LOGO_ROWS.iter().enumerate() {
+        let fits = usize::from(transcript_h) >= LOGO_ROWS.len()
+            && LOGO_ROWS
+                .iter()
+                .all(|row| row.len() <= usize::from(area.width));
+        let logo: &[&str] = if fits { &LOGO_ROWS } else { &["EMBER"] };
+        for (i, row) in logo.iter().enumerate() {
             if (i as u16) < transcript_h {
                 put_line(
                     buf,
@@ -284,8 +314,10 @@ pub fn render_with_waiting_label(app: &App, area: Rect, waiting: Option<&str>) -
     if hint {
         let text = if area.width >= 38 {
             "Type a message · / commands · ? help"
-        } else {
+        } else if area.width >= 27 {
             "Type a message · / · ? help"
+        } else {
+            "/ · ? help"
         };
         put_line(
             &mut buf,
