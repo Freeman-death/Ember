@@ -16,8 +16,8 @@ branch. The [progress ledger](TODO.md) records claims and links to merged work.
 | [T01](T01-daemon-event-queue.md) | Daemon, schema migrations and durable event queue | **Done** — slices 1–7 all landed on `development`: 1 migrations framework (T00 Q4), 2 event store (PR #18), 3 dispatcher loop (PR #19), 4 daemon process (PR #34), 5 control socket + CLI (PR #35), 6 TUI client mode (PR #36), 7 ingress merge (PR #37) |
 | [T02](T02-workflow-definitions-tables.md) | Workflow definitions as database tables | **Done** — [#27](https://github.com/Freeman-death/Ember/issues/27) |
 | [T03](T03-workflow-runner.md) | Workflow runner (auto + step mode) | **Done** — [#28](https://github.com/Freeman-death/Ember/issues/28) |
-| [T04](T04-port-p2-gates-evidence.md) | Port P2 gates, evidence and rework into workflow nodes | Not started — carries the per-node `env_allow` requirement from T00b A3 |
-| [T05](T05-agent-roles-workflow-agents.md) | Agent roles table and workflow agents | Not started |
+| [T04](T04-port-p2-gates-evidence.md) | Port P2 gates, evidence and rework into workflow nodes | Done in #130, including workflow `env_allow` |
+| [T05](T05-agent-roles-workflow-agents.md) | Agent roles table and workflow agents | Done in #117 |
 | [T06](T06-in-thread-subagents.md) | In-thread subagents: cheap model + scoped writes | Not started |
 | [T07](T07-git-worktree-isolation.md) | Git worktree isolation per workflow agent | Not started |
 | [T08](T08-native-devops-tools.md) | Native DevOps tools (SSH, logs, Docker) | Not started |
@@ -33,9 +33,9 @@ branch. The [progress ledger](TODO.md) records claims and links to merged work.
 
 | Card | Scope | Depends on | Status |
 |---|---|---|---|
-| [T18](T18-knowledge-layer.md) | Knowledge layer: curated, searchable, expiring project/domain knowledge | T09, T05 | Not started |
-| [T19](T19-evaluation-harness.md) | Evaluation harness: repeatable success/cost/time benchmarks and regression gate | T03 (T05, T04, T07 for live tasks) | Not started |
-| [T20](T20-agent-safety.md) | Agent safety: taint tracking, credential broker, egress, tripwires, halt | T05, T04 | Not started |
+| [T18](T18-knowledge-layer.md) | Knowledge layer: curated, searchable, expiring project/domain knowledge | T09, T05 | Deferred to v0.4.0 |
+| [T19](T19-evaluation-harness.md) | Evaluation harness: repeatable success/cost/time benchmarks and regression gate | T03 (T05, T04, T07 for live tasks) | Offline tier merged in #118. Live tier deferred. |
+| [T20](T20-agent-safety.md) | Agent safety: taint tracking, credential broker, egress, tripwires, halt | T05, T04 | Slices 1–2 merged in #129. Remaining controls deferred. |
 
 ## Implementation order
 
