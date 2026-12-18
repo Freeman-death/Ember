@@ -163,6 +163,21 @@ preview and logs why. Clear the file (`: > ...`) to revoke approval.
 
 ## Verification / evidence
 
+Before approving a release SHA, run both checks on that exact checkout.
+
+```sh
+EMBER_NO_SPLASH=1 EMBER_CI_MODE=native ./scripts/ci.sh --full &&
+  ./scripts/check-coverage.sh
+```
+
+Require both commands to succeed and record the coverage summary. The second
+command exits 127 if the Cargo coverage tool is unavailable and propagates
+a failed `cargo llvm-cov --locked --summary-only` exit code. A successful run
+records a measurement without imposing a percentage threshold. Keep
+`scripts/quality.sh` for informational reporting only. Its exit status cannot
+certify coverage. Run `./scripts/test-check-coverage.sh` to exercise all three
+outcomes offline.
+
 * `scripts/ci.sh` (native mode) runs `cargo fmt --all --check`,
   `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
 * `build.sh` writes `build-manifest.json` next to the archives with the SHA,
