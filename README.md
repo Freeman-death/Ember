@@ -25,8 +25,10 @@ Hermes-style `/model` picker.
 Start `ember daemon --foreground` in one terminal. In another, use
 `ember status` and `ember events --follow` with the same data directory.
 The interactive TUI attaches to the daemon or runs locally without a socket.
-Use `ember pause --all` to let in-flight work finish, add `--now` to
-interrupt immediately, and use `ember resume --all` to continue.
+Use `ember pause --all` to block new claims and
+`ember resume --all` to resume. For a legacy turn, `ember pause ID`
+lets the current tool finish. Use `ember pause ID --now` to interrupt it
+immediately.
 
 Inspect workflows with `ember workflow defs list`, `ember run list` and
 `ember run graph ID`. Step mode pauses for inspection. Reruns preserve
