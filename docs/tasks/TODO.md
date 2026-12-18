@@ -36,7 +36,7 @@ a status entry.
   `dispatcher.claim_prewarm.skipped` and the first claim prepares as usual.
   SQLite synchronous stays FULL. WP-2 awaits review.
 
-- [T04 step 8](T04-port-p2-gates-evidence.md) is underway on `codex/p2-graph-port`.
+- [Release acceptance evidence](../releases/v0.3.0-evidence.md) merged in #131. Candidate verification is underway.
 - T19 live evaluation and reports remain tracked by [#106](https://github.com/Freeman-death/Ember/issues/106).
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the merged [ASCII brand and splash](https://github.com/Freeman-death/Ember/pull/125).
 - CLI and TUI changes merged in [PR #79](https://github.com/Freeman-death/Ember/pull/79). [#40](https://github.com/Freeman-death/Ember/issues/40) remains open. Paste passed through a private macOS pasteboard and tmux at 60×18 and 80×24. GUI Cmd+V remains unverified.
@@ -174,17 +174,17 @@ Independent review passed. T05 now supplies the role and version for reviewer ev
   `failed_branch_cannot_be_masked_by_another_test_pass`. All 20 P2 tests passed.
 - [x] T05 reviewer evidence, guarded rework and safe promotion merged in [#123](https://github.com/Freeman-death/Ember/pull/123) (`6b2dc6c`). [CI](https://github.com/Freeman-death/Ember/actions/runs/50066280302) passed with 66 graph tests and all 20 P2 tests.
 - [x] Legacy `user.command` wrappers and workflow environment filtering merged in [#127](https://github.com/Freeman-death/Ember/pull/127) (`0630209`).
-- [ ] Port all 20 P2 tests without weakening, then remove `stage_template()`
+- [x] All 20 P2 cases preserved with graph coverage and stage template removed in [#130](https://github.com/Freeman-death/Ember/pull/130).
 
 ## Phase 2 — v0.3.0 release candidate and publication
 
-- [ ] Confirm every Phase 1 issue is closed with its merge PR linked on #31
+- [x] Confirm every Phase 1 issue is closed with its merge PR linked on #31
 - [ ] `EMBER_CI_MODE=native ./scripts/ci.sh --full` exit 0 on the release candidate
 - [ ] Test count ≥ v0.2.0; `p1_subagents` 50/50 under load; `p0_restart` 20/20
-- [ ] T01 acceptance evidence: replay/restart/pause/lock/drain/client/ingress
-- [ ] T03 acceptance evidence: step/rerun/rework-cap/foreach-join/restart-resume
-- [ ] T05 acceptance evidence: role usage/tool denial/completion/version pinning
-- [ ] T04 acceptance evidence: 10 card behaviours + all 20 existing P2 tests
+- [x] T01 acceptance evidence: replay/restart/pause/lock/drain/client/ingress
+- [x] T03 acceptance evidence: step/rerun/rework-cap/foreach-join/restart-resume
+- [x] T05 acceptance evidence: role usage/tool denial/completion/version pinning
+- [x] T04 acceptance evidence: 10 card behaviours + all 20 existing P2 tests
 - [ ] v0.2.0 DB migration fixtures and `ember update`/rollback verified
 - [ ] README/ARCHITECTURE/INDEX updated; `Cargo.toml` + `Cargo.lock` = `0.3.0`
 - [ ] Open `release: v0.3.0` PR to `main` with full evidence; owner approves exact SHA

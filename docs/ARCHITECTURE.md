@@ -1,17 +1,30 @@
 # Ember architecture
 
-Module map after the T00 hardening pass (Q5 splits done for
-`store/`, `workflow/manifest`, and the trailing test modules;
-remaining large files are listed in [QUALITY.md](QUALITY.md)).
-One diagram, one turn's data flow, and where state lives.
+## Daemon and workflow execution
+
+The daemon owns the directory lock and serves `ember status`, `events`,
+`pause` and `resume` through a private socket. Both TUI drivers support
+a skippable splash with ASCII fallback. Fake, once, non-TTY, `NO_COLOR`
+and `EMBER_NO_SPLASH=1` paths skip it.
+
+T03 persists node attempts, branch tokens, traversal counts and follow-up
+events across restarts. T05 pins role versions at admission. T04 binds
+test and reviewer evidence to the snapshot generation and rechecks
+action-specific grants at use. Workflow commands expand published
+`settings.env_allow` and global grants into a cleared environment and
+filter credential-like names. Promotion verifies approved content.
+
+T20 stores thread and artifact trust in migration 0019. Sensitive actions
+in tainted contexts require fresh interactive approval of the exact call.
+Unattended calls are denied. T19 offline evaluations run in CI.
 
 ## Module map (`src/`)
 
 | Module | Responsibility |
 |---|---|
-| `main.rs` | CLI entry: parse args, dispatch modes (`--once`, REPL, TUI host, `--doctor`, `--models`, `workflow`, `update`, `__job-worker`), owns the process runtime. (Q5 split into `cli/` modules still pending.) |
+| `main.rs` | CLI entry: parse args, dispatch modes (`--once`, REPL, TUI host, `--doctor`, `--models`, `workflow`, `update`, `__job-worker`), owns the process runtime. |
 | `lib.rs` | Library root + T00 Q2 lint baseline (no `unwrap`/`expect`/`panic` outside tests). |
-| `agent.rs` | Infinity wiring: `Session` (system slot, thread attach-or-launch/resume), per-thread config source (root vs read-only worker toolsets + prompts), turn driving, budget supervisor, child stop path. |
+| `agent/` | Infinity wiring: `Session` (system slot, thread attach-or-launch/resume), per-thread config source (root vs read-only worker toolsets + prompts), turn driving, budget supervisor, child stop path. |
 | `store/` | SQLite persistence, split by area (T00 Q5): `mod` (types + `Db::open`), `errors`, `jobs` (job ledger), `scopes`/`threads` (scope accounting + thread lifecycle), `usage`, `memory`, `skills`, `workflow` (workflow tables), `messages` (Infinity conversation/state stores), `tests`. Schema itself is owned by `migrate.rs`. |
 | `migrate.rs` + `migrations/*.sql` | Numbered migrations (0001 initial schema verbatim, 0002 memory append-only rebuild, 0003 legacy columns), `schema_migrations` ledger with checksums, transactional apply, refuse-on-mismatch/future. |
 | `config.rs` | Env/file configuration, credential resolution (key never logged), data-dir/db-path resolution, budgets. |

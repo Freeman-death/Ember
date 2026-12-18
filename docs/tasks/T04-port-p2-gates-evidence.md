@@ -2,7 +2,7 @@
 
 - **Milestone:** M1 Core · **Depends on:** T02, T03 · **Blocks:** —
 - **Size:** M
-- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 merged in #121. Step 5 merged in #122. Step 6 merged in #123. Step 7 merged in #127. Step 8 is in progress.
+- **Status** — Step 1 merged in #108. Step 2 merged in #119. Step 3 merged in #120. Step 4 merged in #121. Step 5 merged in #122. Step 6 merged in #123. Step 7 merged in #127. Step 8 merged in #130.
 
 ## Step 8 graph parity
 

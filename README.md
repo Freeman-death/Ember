@@ -20,11 +20,29 @@ Hermes-style `/model` picker.
 > [SECURITY.md](SECURITY.md). The P5–P7 security mode is **FROZEN**
 > behind the `security` cargo feature (default off).
 >
-> **Next:** the orchestration roadmap (T01–T17), which turns Ember into an
-> always-on, event-driven workflow engine; see [Roadmap](#roadmap) and
-> [docs/tasks/00-INDEX.md](docs/tasks/00-INDEX.md). All work branches from
-> and targets `development`; `main` only moves forward from `development`
-> after CI passes.
+## Daemon and workflows in v0.3.0
+
+Start `ember daemon --foreground` in one terminal. In another, use
+`ember status` and `ember events --follow` with the same data directory.
+The interactive TUI attaches to the daemon or runs locally without a socket.
+Use `ember pause --all` to block new claims and
+`ember resume --all` to resume. For a legacy turn, `ember pause ID`
+lets the current tool finish. Use `ember pause ID --now` to interrupt it
+immediately.
+
+Inspect workflows with `ember workflow defs list`, `ember run list` and
+`ember run graph ID`. Step mode pauses for inspection. Reruns preserve
+earlier attempts. Workflow agents pin their role version and permissions.
+Gates recheck the reviewed revision before local promotion.
+
+Published settings such as `{"env_allow":["CARGO_HOME","BUILD_*"]}`
+extend the operator allowlist for trusted command nodes. Workflow commands
+strip credential-like names even when explicitly granted. Keep secrets
+out of build variables. Tainted contexts require fresh human approval
+for sensitive calls and cannot authorize them unattended.
+
+See [daemon controls](docs/DAEMON.md), [workflow agents](docs/WORKFLOW-AGENTS.md)
+and [acceptance evidence](docs/releases/v0.3.0-evidence.md).
 
 ## Install / update
 
@@ -345,10 +363,8 @@ Recorded as implemented and exercised during the P0 build (re-run
   real staging/VPS targets are P3. External send/publish/dns actions are
   authorization records only — P2 performs no such effect.
 
-- No orchestration yet: the P2 workflow engine is passive (each stage is
-  advanced by a CLI call or tool call), templates are hardcoded in Rust,
-  subagents are read-only generic workers, and Ember only runs while a
-  terminal session is open. These are exactly what T01–T05 address.
+- Legacy workflow commands remain available for one release. The native
+  runner uses published definitions. Per-agent worktrees remain deferred.
 - No outbound channels: Telegram updates are recorded by `ember-ingress`
   but never read by the agent, and nothing is sent back (T12–T13).
 
