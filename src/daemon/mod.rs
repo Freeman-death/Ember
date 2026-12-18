@@ -434,7 +434,7 @@ impl Daemon {
         let hub = hub.unwrap_or_else(|| Arc::new(session::SessionHub::new()));
         let engine =
             runtime::spawn_supervised(app, approver, hub.clone(), Some(lock.clone()), |phase| {
-                runtime::warn_overrun(&mut logger, phase)
+                runtime::warn_overrun(&mut logger, phase);
             })?;
         let runner = runner.unwrap_or_else(|| {
             Arc::new(EngineTurnRunner::new_with_flag(

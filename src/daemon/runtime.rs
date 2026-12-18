@@ -430,12 +430,12 @@ pub(super) fn spawn_supervised(
             engine_main(config, approver, cmd_rx, ready_tx, hub)
         })
         .map_err(|_| EngineError::Spawn)?;
-    await_ready(cmd_tx, ready_rx, join, ENGINE_READY_TIMEOUT, warn)
+    await_ready(cmd_tx, &ready_rx, join, ENGINE_READY_TIMEOUT, warn)
 }
 
 fn await_ready(
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
-    ready_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    ready_rx: &std::sync::mpsc::Receiver<Result<String, String>>,
     join: std::thread::JoinHandle<Result<(), String>>,
     timeout: Duration,
     warn: impl FnOnce(&'static str),

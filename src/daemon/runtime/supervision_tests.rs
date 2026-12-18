@@ -66,7 +66,7 @@ fn stalled_readiness_warns_before_waiting_for_exit() {
         Ok(())
     });
     let mut phases = Vec::new();
-    let res = await_ready(tx, ready_rx, join, Duration::from_millis(20), |p| {
+    let res = await_ready(tx, &ready_rx, join, Duration::from_millis(20), |p| {
         phases.push(p);
     });
     assert!(matches!(res, Err(EngineError::Startup(_))));
