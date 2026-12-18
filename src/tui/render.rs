@@ -45,12 +45,12 @@ use usage::render_usage;
 
 /// r3 golden wordmark (exact rows, top-left col 0, nothing under it).
 pub const LOGO_ROWS: [&str; 6] = [
-    " ______  __  __  ____   _____  ____",
-    "|  ____||  \\/  |/ __ \\ |  __ \\|  _ \\",
-    "| |__   | \\  / | |  | || |__) | |_) |",
-    "|  __|  | |\\/| | |  | ||  _  /|  _ <",
-    "| |____ | |  | | |__| || | \\ \\| |_) |",
-    "|______||_|  |_|\\____/ |_|  \\_\\____/",
+    r" ______ __  __  ____   ______ _____               _____ ______ _   _ _______",
+    r"|  ____|  \/  ||  _ \ |  ____|  __ \        /\   / ____|  ____| \ | |__   __|",
+    r"| |__  | \  / || |_) || |__  | |__) |      /  \ | |  __| |__  |  \| |  | |",
+    r"|  __| | |\/| ||  _ < |  __| |  _  /      / /\ \| | |_ |  __| | . ` |  | |",
+    r"| |____| |  | || |_) || |____| | \ \     / ____ \ |__| | |____| |\  |  | |",
+    r"|______|_|  |_||____/ |______|_|  \_\   /_/    \_\_____|______|_| \_|  |_|",
 ];
 
 fn put_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: &Line<'static>) {
@@ -133,7 +133,13 @@ fn render_transcript_pane(
             && LOGO_ROWS
                 .iter()
                 .all(|row| row.len() <= usize::from(area.width));
-        let logo: &[&str] = if fits { &LOGO_ROWS } else { &["EMBER"] };
+        let logo: &[&str] = if fits {
+            &LOGO_ROWS
+        } else if area.width >= 11 {
+            &["EMBER AGENT"]
+        } else {
+            &["EMBER"]
+        };
         for (i, row) in logo.iter().enumerate() {
             if (i as u16) < transcript_h {
                 put_line(

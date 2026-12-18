@@ -128,21 +128,18 @@ CSS, `.txt`, or builder token. Proof (grep counts) is in the kanban handoff.
 - **Thinking hidden = absent** (S2): no line, no spinner. Buffer only.
 - **Keyboard only.** Focus = `› ` prompt + terminal cursor.
 
-## Logo — ASCII-art EMBER (r3 golden, exact)
+## Logo — ASCII-art EMBER AGENT
 
-White on black, top-left at col 0, 6 rows, nothing under it. Rows are
-rtrimmed in `.txt` goldens; internal spaces significant:
+White on black, top-left at column 0. Use plain `EMBER AGENT` when the six-row drawing cannot fit.
 
 ```
- ______  __  __  ____   _____  ____
-|  ____||  \/  |/ __ \ |  __ \|  _ \
-| |__   | \  / | |  | || |__) | |_) |
-|  __|  | |\/| | |  | ||  _  /|  _ <
-| |____ | |  | | |__| || | \ \| |_) |
-|______||_|  |_|\____/ |_|  \_\____/
+ ______ __  __  ____   ______ _____               _____ ______ _   _ _______
+|  ____|  \/  ||  _ \ |  ____|  __ \        /\   / ____|  ____| \ | |__   __|
+| |__  | \  / || |_) || |__  | |__) |      /  \ | |  __| |__  |  \| |  | |
+|  __| | |\/| ||  _ < |  __| |  _  /      / /\ \| | |_ |  __| | . ` |  | |
+| |____| |  | || |_) || |____| | \ \     / ____ \ |__| | |____| |\  |  | |
+|______|_|  |_||____/ |______|_|  \_\   /_/    \_\_____|______|_| \_|  |_|
 ```
-
-Row widths ≤ 38 cells; fits 80 cols with room to spare.
 
 ## Per-scenario engineer-match values
 

@@ -128,7 +128,10 @@ fn t1_empty_state_matches_goldens() {
     }
     // 200×50: same logo, hairlines full width, bottom model+ctx only.
     let got = rows(&render(&app, 200, 50));
-    assert_eq!(got[0], " ______  __  __  ____   _____  ____");
+    assert_eq!(
+        got[0],
+        " ______ __  __  ____   ______ _____               _____ ______ _   _ _______"
+    );
     assert_eq!(got[46], "─".repeat(200));
     assert_eq!(got[47], "›");
     assert_eq!(got[48], "─".repeat(200));
@@ -1292,7 +1295,7 @@ fn compact_start_and_help_fit_short_or_narrow_terminals() {
     let (mut app, _) = fixture_app(false);
     for (w, h) in [(28, 9), (80, 9), (28, 24)] {
         let screen = rows(&render(&app, w, h));
-        assert_eq!(screen[0], "EMBER");
+        assert_eq!(screen[0], "EMBER AGENT");
         assert!(screen.iter().any(|row| row.contains("? help")));
     }
     app.set_viewport(28, 9);
