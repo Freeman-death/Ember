@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 pub const ENGINE_THREAD_NAME: &str = "ember-daemon-engine";
 /// How long [`spawn_engine`] waits for `Session::start` to finish.
 pub const ENGINE_READY_TIMEOUT: Duration = Duration::from_secs(60);
-/// Default bound for a clean engine stop.
+/// Time allowed for a shutdown reply, before joining the engine thread.
 pub const DEFAULT_ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the engine reports about the session it owns.
@@ -246,6 +246,33 @@ pub struct EngineHandle {
     status: EngineStatus,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShutdownAck {
+    Delivered,
+    ReplyDropped,
+    SendFailed,
+    TimedOut,
+}
+
+impl ShutdownAck {
+    pub(super) fn acknowledged(self) -> bool {
+        self == Self::Delivered
+    }
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::ReplyDropped => "reply_dropped",
+            Self::SendFailed => "send_failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+pub(super) struct ShutdownReport {
+    pub(super) ack: ShutdownAck,
+}
+
 impl EngineHandle {
     /// Root thread the engine's session owns (known since startup).
     pub fn status(&self) -> &EngineStatus {
@@ -265,20 +292,28 @@ impl EngineHandle {
     /// Send the shutdown command, wait at most `timeout` for the engine
     /// to wind the session down, then join the thread. Returns whether
     /// the engine acknowledged in time.
-    pub async fn shutdown(mut self, timeout: Duration) -> bool {
+    pub async fn shutdown(self, timeout: Duration) -> bool {
+        self.shutdown_report(timeout).await.ack.acknowledged()
+    }
+
+    pub(super) async fn shutdown_report(mut self, timeout: Duration) -> ShutdownReport {
         let (reply, rx) = oneshot::channel();
-        let acknowledged = if self
+        let ack = if self
             .control
             .tx
             .send(EngineCommand::Shutdown { reply })
             .is_err()
         {
-            false
+            ShutdownAck::SendFailed
         } else {
-            tokio::time::timeout(timeout, rx).await.is_ok()
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(())) => ShutdownAck::Delivered,
+                Ok(Err(_)) => ShutdownAck::ReplyDropped,
+                Err(_) => ShutdownAck::TimedOut,
+            }
         };
         self.join_thread().await;
-        acknowledged
+        ShutdownReport { ack }
     }
 
     async fn join_thread(&mut self) {
@@ -520,3 +555,7 @@ mod tests {
         assert_eq!(approver.approve("write", "summary"), Decision::Deny);
     }
 }
+
+#[cfg(test)]
+#[path = "shutdown_tests.rs"]
+mod shutdown_tests;
