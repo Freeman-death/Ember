@@ -217,7 +217,13 @@ Design points that matter:
 - **Tools are typed and gated.** Read-only tools run automatically.
   Write/edit/shell/background-job require approval, bound to the exact
   tool + arguments, prompted on `/dev/tty`, fail-closed without a terminal,
-  and audit-logged to `<data-dir>/approvals.log`. All paths are confined to
+  and audit-logged to `<data-dir>/approvals.log`. CLI, TUI and daemon approvals
+  require a successful append and data sync before execution. If recording
+  fails, the tool is denied and a warning omitting the arguments and file
+  path is written to stderr. The log must be a readable, appendable regular
+  file. Lock contention has a 250 ms budget. An incomplete last line blocks
+  further grants until the operator preserves and repairs the log. A log entry records a decision, not completion
+  of the action. All paths are confined to
   the workspace root (symlink-aware), and shell children inherit only an
   allowlisted environment (`PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*,
   TERM, TMPDIR, TZ, PWD`, plus anything named in `EMBER_SHELL_ENV_ALLOW`).

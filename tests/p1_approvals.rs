@@ -237,3 +237,140 @@ fn ask_mode_without_tty_denies() {
         lines[0]
     );
 }
+
+#[test]
+fn unavailable_audit_denies_both_approval_apis() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    let auto = policy("allow", path.clone());
+    let fixed = fixed_approver(Decision::Allow, Some(path.clone()));
+    let deny = policy("deny", path);
+    for a in [&auto as &dyn Approver, &fixed, &deny] {
+        assert_eq!(a.approve("write", "private"), Decision::Deny);
+        assert_eq!(
+            a.approve_bound("write", "private", "t", "c"),
+            Decision::Deny
+        );
+        assert!(a
+            .approve_bound_result("write", "private", "t", "c")
+            .is_err());
+    }
+}
+
+#[test]
+fn unavailable_audit_prevents_cli_write_without_disclosing_path() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("private-data");
+    std::fs::create_dir_all(data.join("approvals.log")).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ember"))
+        .env_clear()
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("EMBER_WORKSPACE", root.path())
+        .env("EMBER_DATA_DIR", &data)
+        .env("EMBER_DB", data.join("ember.db"))
+        .args([
+            "--fake",
+            "--permission-mode",
+            "allow",
+            "--once",
+            "write file marker",
+        ])
+        .output()
+        .unwrap();
+    assert!(!root.path().join("marker").exists());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("approval audit failed"), "{stderr}");
+    assert!(!stderr.contains("private-data"));
+}
+
+#[test]
+fn unavailable_audit_denies_tui_and_daemon_auto_allow() {
+    use ember::daemon::session::{DaemonApprover, SessionHub};
+    use ember::tui::{ApprovalSlot, TuiApprover};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "not a directory").unwrap();
+    let path = file.join("approvals.log");
+    let tui = TuiApprover {
+        mode: "allow".into(),
+        audit_path: Some(path.clone()),
+        slot: Arc::new(ApprovalSlot::new()),
+    };
+    let daemon = DaemonApprover {
+        mode: "allow".into(),
+        audit_path: Some(path),
+        hub: Arc::new(SessionHub::new()),
+    };
+    for a in [&tui as &dyn Approver, &daemon] {
+        assert_eq!(a.approve("write", "x"), Decision::Deny);
+        assert_eq!(a.approve_bound("write", "x", "t", "c"), Decision::Deny);
+    }
+}
+
+#[test]
+fn concurrent_audit_records_are_complete_and_ordered_per_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.log");
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            let a = policy("allow", path.clone());
+            let start = &barrier;
+            scope.spawn(move || {
+                start.wait();
+                let summary = format!("caller-{i}");
+                assert_eq!(a.approve("write", &summary), Decision::Allow);
+                assert_eq!(
+                    a.approve_bound("write", &summary, "t", "c"),
+                    Decision::Allow
+                );
+            });
+        }
+    });
+    let lines = audit_lines(&path);
+    assert_eq!(lines.len(), 8);
+    for i in 0..4 {
+        let summary = format!("caller-{i}");
+        let records: Vec<_> = lines
+            .iter()
+            .filter(|s| s.ends_with(&format!("args={summary}")))
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].contains(&format!(
+            "tool=write decision=allow hash={}",
+            args_hash("write", &summary)
+        )));
+        assert!(records[1].contains(&format!(
+            "thread=t call=c decision=allow hash={}",
+            bound_args_hash("write", &summary, "t", "c")
+        )));
+    }
+}
+
+#[test]
+fn torn_audit_tail_blocks_new_grants_and_preserves_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.log");
+    std::fs::write(&path, "incomplete").unwrap();
+    let a = policy("allow", path.clone());
+    assert_eq!(a.approve("write", "x"), Decision::Deny);
+    assert_eq!(a.approve_bound("write", "x", "t", "c"), Decision::Deny);
+    assert_eq!(std::fs::read(&path).unwrap(), b"incomplete");
+}
+
+#[test]
+fn audit_lock_contention_denies_without_appending() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("approvals.log");
+    let file = std::fs::File::create(&path).unwrap();
+    file.lock().unwrap();
+    let a = policy("allow", path.clone());
+    assert_eq!(a.approve("write", "x"), Decision::Deny);
+    assert_eq!(file.metadata().unwrap().len(), 0);
+    drop(file);
+    assert_eq!(a.approve("write", "x"), Decision::Allow);
+    assert_eq!(audit_lines(&path).len(), 1);
+}
