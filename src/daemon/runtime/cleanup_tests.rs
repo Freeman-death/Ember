@@ -7,13 +7,13 @@ async fn acknowledgement_does_not_hide_engine_failure() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let join = std::thread::spawn(move || {
             let Some(EngineCommand::Shutdown { reply }) = rx.blocking_recv() else {
-                panic!("expected shutdown");
+                unreachable!("expected shutdown");
             };
             reply.send(()).unwrap();
             match outcome {
                 "clean" => Ok(()),
                 "failed" => Err("private fixture".to_string()),
-                _ => panic!("private panic fixture"),
+                _ => std::panic::resume_unwind(Box::new("private panic fixture")),
             }
         });
         let dir = tempfile::tempdir().unwrap();
