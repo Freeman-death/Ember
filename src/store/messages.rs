@@ -10,6 +10,55 @@ use infinity_agent_core::ThreadId;
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
+// Infinity reports a failed history sync as Info and keeps its channel open.
+// Keep the typed cause separate from untrusted event text. A failed root
+// commit invalidates this session's in-memory history until restart.
+pub(super) struct RootHistory {
+    thread_id: String,
+    failure: std::sync::OnceLock<SqliteStoreError>,
+    changed: tokio::sync::Notify,
+}
+
+impl Db {
+    pub(crate) fn observe_root_history(&self, thread_id: &str) {
+        self.root_history.get_or_init(|| RootHistory {
+            thread_id: thread_id.to_owned(),
+            failure: Default::default(),
+            changed: Default::default(),
+        });
+    }
+
+    fn observed_history(&self, thread_id: &str) -> Option<&RootHistory> {
+        self.root_history
+            .get()
+            .filter(|root| root.thread_id == thread_id)
+    }
+
+    pub(crate) fn check_root_history(&self, thread_id: &str) -> Result<(), SqliteStoreError> {
+        if let Some(error) = self
+            .observed_history(thread_id)
+            .and_then(|root| root.failure.get())
+        {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn history_failure(&self, thread_id: &str) -> SqliteStoreError {
+        let Some(root) = self.observed_history(thread_id) else {
+            return std::future::pending().await;
+        };
+        // Only the session driver waits. notify_one retains a permit if the
+        // append failed before this future began waiting.
+        loop {
+            if let Some(error) = root.failure.get() {
+                return error.clone();
+            }
+            root.changed.notified().await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SqliteConversationStore {
     pub db: Db,
@@ -138,6 +187,12 @@ impl ConversationStore for SqliteConversationStore {
         messages: Vec<(InfinityMessage, String)>,
     ) -> Result<(), Self::Error> {
         self.persist_messages(session_id, &messages)
+            .inspect_err(|error| {
+                if let Some(root) = self.db.observed_history(session_id.as_str()) {
+                    root.failure.get_or_init(|| error.clone());
+                    root.changed.notify_one();
+                }
+            })
     }
 
     async fn spawn_thread(
