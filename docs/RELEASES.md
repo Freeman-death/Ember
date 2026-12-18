@@ -196,3 +196,18 @@ preview and logs why. Clear the file (`: > ...`) to revoke approval.
 | `deploy/releases/Dockerfile` | builder/publisher image (osxcross open SDK) |
 | `deploy/releases/docker-compose.yml` | Dokploy services wiring |
 | `deploy/releases/.env.example` | Dokploy env template |
+
+### Concurrent native verification (#171)
+
+Native CI builds under `$CARGO_TARGET_DIR/ci/{default,security,http-ingress}`
+(the parent defaults to the checkout's `target`). Keep ordinary stress jobs
+outside these directories. Use separate checkouts for concurrent full gates
+because the screenshot manifests also share paths. Leave `EMBER_BIN` unset
+so both screenshot modes use the default gate build. Run
+`bash scripts/test-ci-target.sh` to check screenshot selection.
+
+Record the commit, feature set and CLI SHA-256 before and after each test
+phase. The native gate rejects a digest change. Matching endpoints cannot
+exclude a temporary replacement, so each concurrent job still needs its own
+output directory. For example, use `CARGO_TARGET_DIR=target/stress-default
+cargo test --locked` alongside native CI. Retain failed runs separately.
