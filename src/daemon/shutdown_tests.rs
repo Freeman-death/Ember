@@ -17,7 +17,7 @@ async fn dropped_reply_does_not_acknowledge() {
     let (mut engine, mut rx) = fixture();
     engine.join = Some(std::thread::spawn(move || {
         let Some(EngineCommand::Shutdown { reply }) = rx.blocking_recv() else {
-            panic!("missing shutdown");
+            unreachable!("missing shutdown");
         };
         drop(reply);
         Ok(())
@@ -31,7 +31,7 @@ async fn delivered_reply_acknowledges_and_joins() {
     let (finished, done) = std::sync::mpsc::channel();
     engine.join = Some(std::thread::spawn(move || {
         let Some(EngineCommand::Shutdown { reply }) = rx.blocking_recv() else {
-            panic!("missing shutdown");
+            unreachable!("missing shutdown");
         };
         reply.send(()).unwrap();
         finished.send(()).unwrap();
@@ -66,7 +66,7 @@ async fn dropped_reply_reports_distinct_reason() {
     let (engine, mut rx) = fixture();
     let (report, ()) = tokio::join!(engine.shutdown_report(Duration::from_secs(5)), async {
         let Some(EngineCommand::Shutdown { reply }) = rx.recv().await else {
-            panic!("missing shutdown");
+            unreachable!("missing shutdown");
         };
         drop(reply);
     });
