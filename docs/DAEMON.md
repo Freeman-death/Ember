@@ -67,6 +67,27 @@ claim to `pending` **before** the first claim (`startup.reclaim` in the log),
 so at-least-once delivery plus idempotent handlers means one effect
 (`tests/t01_daemon.rs::sigkill_claim_is_reclaimed_and_effect_runs_once`).
 
+### Engine supervision
+
+The daemon gives engine startup 60 seconds to become ready. On a readiness
+timeout it records `daemon.engine.overrun` with phase `readiness`, requests
+shutdown and waits for the engine to exit before returning a startup error.
+
+After dispatch drain and control-server shutdown, the engine gets 5 seconds
+to reply. A reply timeout logs phase `reply`. Joining the thread then has
+a separate 5-second warning budget. If cleanup is still running, the daemon
+logs phase `cleanup` once and keeps waiting for the same thread. Thus an
+unresponsive engine raises a warning within 10 seconds of the engine stop
+request, subject to runtime scheduling. Neither timer is a forced exit.
+The drain budget and time spent stopping other services are separate.
+
+On an overrun, alert the service supervisor and inspect the stalled process.
+Do not remove the instance lock or start another writer. Keep waiting for
+a delayed commit where possible. If supervised process termination is
+unavoidable, confirm the old process has exited before restart and reconcile
+interrupted work before retrying external effects. A stop deadline imposed by
+a service manager can interrupt cleanup. Allow for all shutdown phases.
+
 ## Logs
 
 JSON lines in `<data-dir>/logs/daemon.log`, one object per line:
