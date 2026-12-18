@@ -139,22 +139,37 @@ fn rt() -> tokio::runtime::Runtime {
 }
 
 /// Collect `UiEvent`s from an attached client until `TurnFinished`.
-/// Approvals/snapshots observed en route are returned alongside so
-/// approval tests can act on them mid-turn via `on_approval`.
+/// Ignore snapshot and approval frames, but reject a failed turn immediately.
 async fn collect_until_turn_finished(
     client: &mut SessionClient,
     timeout_secs: u64,
 ) -> Vec<UiEvent> {
+    collect_success(&mut client.events, timeout_secs)
+        .await
+        .unwrap()
+}
+
+async fn collect_success(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<SessionEvent>,
+    timeout_secs: u64,
+) -> Result<Vec<UiEvent>, &'static str> {
     let mut out = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, client.events.recv()).await {
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Some(SessionEvent::Ui(UiEvent::TurnCancelled))) => return Err("turn cancelled"),
+            Ok(Some(SessionEvent::Ui(UiEvent::TurnFailed(_)))) => return Err("turn failed"),
+            // Approval tests deliberately reject a mismatched decision mid-turn.
+            Ok(Some(SessionEvent::Error {
+                command: ember::daemon::client::SessionCommandKind::Prompt,
+                ..
+            })) => return Err("daemon rejected prompt"),
             Ok(Some(SessionEvent::Ui(ev))) => {
                 let done = matches!(ev, UiEvent::TurnFinished);
                 out.push(ev);
                 if done {
-                    return out;
+                    return Ok(out);
                 }
             }
             Ok(Some(_)) => {}
@@ -1448,9 +1463,68 @@ fn oversized_persisted_memory_fails_attach_before_snapshot_materialization() {
     stop_daemon(daemon);
 }
 
+async fn assert_profile_turn(client: &mut SessionClient, prompt: &str) {
+    let started = Instant::now();
+    client.prompt(prompt).unwrap();
+    let events = collect_until_turn_finished(client, 20).await;
+    assert_eq!(
+        events.iter().map(describe).collect::<Vec<_>>(),
+        [
+            format!("TextDelta(Scripted reply to: {prompt})"),
+            "RoundFinished".into(),
+            "TurnFinished".into()
+        ],
+        "profile turn {prompt} at {:?}",
+        started.elapsed()
+    );
+}
+
+async fn idle_snapshot(
+    client: &mut SessionClient,
+    root: &str,
+) -> ember::daemon::protocol::SessionSnapshot {
+    let Some(SessionEvent::Snapshot(snapshot)) = client.events.recv().await else {
+        panic!("expected one terminal event followed by an idle snapshot");
+    };
+    assert_eq!(snapshot.root_thread_id, root);
+    assert!(!snapshot.turn_active);
+    snapshot
+}
+
+async fn exercise_profile_switch(path: PathBuf, prompt: &str) {
+    use ember::tui::Effect;
+    let (mut client, initial) = SessionClient::connect_attach(&path, "profile-live")
+        .await
+        .unwrap();
+    let root = &initial.root_thread_id;
+    assert_profile_turn(&mut client, "before").await;
+    // Keep ListProfiles concurrent with actor teardown. Verify the previous
+    // turn's idle snapshot arrives before accepting the profile list.
+    client.effect(&Effect::ListProfiles).unwrap();
+    idle_snapshot(&mut client, root).await;
+    let Some(SessionEvent::Ui(UiEvent::Profiles { ids, active })) = client.events.recv().await
+    else {
+        panic!("expected the profile list after the first idle snapshot");
+    };
+    assert_eq!(ids, ["default", "focused"]);
+    assert_eq!(active, "default");
+    client
+        .effect(&Effect::SwitchProfile("focused".into()))
+        .unwrap();
+    assert!(matches!(
+        client.events.recv().await,
+        Some(SessionEvent::Ui(UiEvent::Notice(text))) if text == "Active profile: focused"
+    ));
+    let snapshot = idle_snapshot(&mut client, root).await;
+    assert!(snapshot
+        .context_segments
+        .contains(&("System prompt".into(), prompt.len())));
+    assert_profile_turn(&mut client, "after").await;
+    idle_snapshot(&mut client, root).await;
+}
+
 #[test]
 fn live_profile_switch_keeps_daemon_conversation_and_refreshes_context() {
-    use ember::tui::Effect;
     let dir = short_data_dir("switch-live");
     let db = ember::store::Db::open(&dir.path().join("ember.db")).unwrap();
     let prompt = "Live profile é";
@@ -1459,40 +1533,50 @@ fn live_profile_switch_keeps_daemon_conversation_and_refreshes_context() {
     let daemon = spawn_daemon(dir.path(), &[]);
     let path = wait_for_socket(dir.path());
     let result = rt().block_on(async {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let (mut client, initial) = SessionClient::connect_attach(&path, "profile-live")
-                .await
-                .unwrap();
-            client.prompt("before").unwrap();
-            collect_until_turn_finished(&mut client, 20).await;
-            client.effect(&Effect::ListProfiles).unwrap();
-            loop {
-                if let SessionEvent::Ui(UiEvent::Profiles { ids, active }) =
-                    client.events.recv().await.unwrap()
-                {
-                    assert_eq!(ids, ["default", "focused"]);
-                    assert_eq!(active, "default");
-                    break;
-                }
-            }
-            client
-                .effect(&Effect::SwitchProfile("focused".into()))
-                .unwrap();
-            loop {
-                if let SessionEvent::Snapshot(snapshot) = client.events.recv().await.unwrap() {
-                    assert_eq!(snapshot.root_thread_id, initial.root_thread_id);
-                    assert!(snapshot
-                        .context_segments
-                        .contains(&("System prompt".into(), prompt.len())));
-                    break;
-                }
-            }
-            client.prompt("after").unwrap();
-            collect_until_turn_finished(&mut client, 20).await;
+        tokio::spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                exercise_profile_switch(path, prompt),
+            )
+            .await
         })
         .await
     });
     stop_daemon(daemon);
-    result.unwrap();
+    result.unwrap().unwrap();
     assert_eq!(db.selected_agent_profile_id().unwrap(), "focused");
+}
+
+#[test]
+fn turn_collector_does_not_credit_a_later_success_to_a_failed_prompt() {
+    use ember::daemon::client::SessionCommandKind;
+    let errors = [
+        (SessionEvent::Ui(UiEvent::TurnCancelled), "turn cancelled"),
+        (
+            SessionEvent::Ui(UiEvent::TurnFailed("fixture".into())),
+            "turn failed",
+        ),
+        (
+            SessionEvent::Error {
+                command: SessionCommandKind::Prompt,
+                code: ErrorCode::NotAttached,
+                message: "fixture".into(),
+            },
+            "daemon rejected prompt",
+        ),
+    ];
+    rt().block_on(async {
+        for (error, expected) in errors {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(SessionEvent::Ui(UiEvent::TextDelta("after".into())))
+                .unwrap();
+            tx.send(error).unwrap();
+            tx.send(SessionEvent::Ui(UiEvent::TurnFinished)).unwrap();
+            assert_eq!(collect_success(&mut rx, 20).await.unwrap_err(), expected);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(SessionEvent::Ui(UiEvent::TurnFinished))
+            ));
+        }
+    });
 }
