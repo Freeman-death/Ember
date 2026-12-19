@@ -25,7 +25,7 @@
 //! claim is recovered by the next tick's reclaim (at-least-once,
 //! handlers are idempotent per T01 D3). The daemon process, its
 //! signal handling, and the control socket are slice 4+; [`run`]
-//! here is only the polling loop those will drive.
+//! here uses the same wakeups and fallback timer as the daemon.
 
 use crate::store::{
     configured_event_lease_secs, event_retry_available_at, Db, EventRecord, SqliteStoreError,
@@ -131,7 +131,7 @@ pub struct DispatcherConfig {
     pub lease_secs: i64,
     /// Max events claimed per tick.
     pub claim_limit: usize,
-    /// Sleep between ticks in [`Dispatcher::run`].
+    /// Maximum idle wait between ticks in [`Dispatcher::run`].
     pub poll_interval: Duration,
 }
 
@@ -257,7 +257,25 @@ impl Dispatcher {
         Ok(report)
     }
 
-    /// Poll ticks until `shutdown` flips true (or its sender drops).
+    /// A full batch can leave more due rows. Completed handlers can also
+    /// commit workflow successors inside their own transactions. Recheck
+    /// before sleeping, excluding paused candidates from the batch size.
+    pub(crate) async fn wait_for_work(&self, report: Option<&DispatchReport>) {
+        if report.is_some_and(|report| {
+            report.completed > 0
+                || report.claimed.saturating_sub(report.skipped_paused) >= self.config.claim_limit
+        }) || self.config.poll_interval.is_zero()
+        {
+            tokio::task::yield_now().await;
+            return;
+        }
+        tokio::select! {
+            _ = self.db.event_ready.notified() => {}
+            _ = tokio::time::sleep(self.config.poll_interval) => {}
+        }
+    }
+
+    /// Run ticks until `shutdown` flips true (or its sender drops).
     /// Store errors are swallowed and retried next poll — a
     /// transient failure must not kill the loop; the slice-4 daemon
     /// owns logging/shutdown policy around this.
@@ -266,12 +284,9 @@ impl Dispatcher {
             if *shutdown.borrow() {
                 break;
             }
-            let _ = self.tick(crate::store::now_unix()).await;
-            if self.config.poll_interval.is_zero() {
-                continue;
-            }
+            let report = self.tick(crate::store::now_unix()).await;
             tokio::select! {
-                _ = tokio::time::sleep(self.config.poll_interval) => {}
+                _ = self.wait_for_work(report.as_ref().ok()) => {}
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
@@ -854,6 +869,82 @@ mod tests {
         assert_eq!(dispatcher.config().concurrency, 1);
         assert_eq!(dispatcher.config().claim_limit, 1);
         assert_eq!(dispatcher.config().lease_secs, 1);
+    }
+
+    #[tokio::test]
+    async fn independent_writer_is_discovered_by_fallback_poll() {
+        let (dir, db) = test_db();
+        let writer = Db::open(&dir.path().join("t.db")).unwrap();
+        let dispatcher = dispatcher_with(
+            db.clone(),
+            vec![],
+            DispatcherConfig {
+                poll_interval: Duration::from_millis(10),
+                ..DispatcherConfig::default()
+            },
+        );
+        let report = dispatcher.tick(crate::store::now_unix()).await.unwrap();
+        assert_eq!(report.claimed, 0);
+        let id = enqueue(
+            &writer,
+            None,
+            "unknown",
+            "external",
+            crate::store::now_unix(),
+        );
+        let hint = db.event_ready.notified();
+        tokio::pin!(hint);
+        assert!(futures_util::poll!(&mut hint).is_pending());
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            dispatcher.wait_for_work(Some(&report)),
+        )
+        .await
+        .expect("fallback timer");
+        dispatcher.tick(crate::store::now_unix()).await.unwrap();
+        assert_eq!(
+            db.get_event(id).unwrap().unwrap().status,
+            EVENT_STATUS_FAILED
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_dispatcher_wakes_and_drains_coalesced_inserts() {
+        let (_dir, db) = test_db();
+        let handler = Arc::new(RecordingHandler::new(&["wake"], HandlerOutcome::Done));
+        let calls = handler.calls.clone();
+        let dispatcher = dispatcher_with(
+            db.clone(),
+            vec![handler],
+            DispatcherConfig {
+                poll_interval: Duration::from_secs(60),
+                claim_limit: 1,
+                ..DispatcherConfig::default()
+            },
+        );
+        let (stop, rx) = watch::channel(false);
+        let run = dispatcher.run(rx);
+        tokio::pin!(run);
+        // Poll through the initial empty tick before producing any work.
+        assert!(futures_util::poll!(&mut run).is_pending());
+        let ids = ["first", "second", "third"]
+            .map(|key| enqueue(&db, None, "wake", key, crate::store::now_unix()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = &mut run => panic!("unexpected shutdown"),
+                () = async {
+                    while calls.lock().unwrap().len() < ids.len() {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            stop.send(true).unwrap();
+            run.await;
+        })
+        .await
+        .expect("must finish before the fallback poll");
+        assert_eq!(*calls.lock().unwrap(), ids);
     }
 
     #[tokio::test]

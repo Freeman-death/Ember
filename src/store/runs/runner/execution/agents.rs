@@ -226,6 +226,7 @@ impl Db {
             now,
         )?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(())
     }
 
@@ -248,6 +249,7 @@ impl Db {
             )?;
         }
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(())
     }
 
@@ -329,6 +331,7 @@ impl Db {
             )?;
         }
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(())
     }
 }

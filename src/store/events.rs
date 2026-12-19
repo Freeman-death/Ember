@@ -247,7 +247,12 @@ impl Db {
     /// safe, handlers stay idempotent (T01 D3).
     pub fn enqueue_event(&self, ev: &NewEvent) -> Result<EnqueueResult, SqliteStoreError> {
         let conn = self.lock()?;
-        enqueue_event_on(&conn, ev)
+        let result = enqueue_event_on(&conn, ev)?;
+        drop(conn);
+        if matches!(result, EnqueueResult::Inserted(_)) {
+            self.event_ready.notify_one();
+        }
+        Ok(result)
     }
 
     /// Tenant-aware webhook enqueue (T01 slice 7): `ev.dedup_key` is
@@ -295,7 +300,10 @@ impl Db {
                 ev.created_at,
             ],
         )?;
-        Ok(WebhookEnqueueResult::Inserted(conn.last_insert_rowid()))
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        self.event_ready.notify_one();
+        Ok(WebhookEnqueueResult::Inserted(id))
     }
 
     /// Number of webhook events (`webhook.callback` +
@@ -557,7 +565,11 @@ impl Db {
     }
 
     pub fn set_global_paused(&self, paused: bool) -> Result<(), SqliteStoreError> {
-        self.set_daemon_state("global_paused", if paused { "1" } else { "0" })
+        self.set_daemon_state("global_paused", if paused { "1" } else { "0" })?;
+        if !paused {
+            self.event_ready.notify_one();
+        }
+        Ok(())
     }
 
     /// An existing workflow always takes precedence over a stale legacy key.

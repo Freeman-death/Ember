@@ -643,7 +643,7 @@ async fn claim_loop(
             TickOutcome::Processed(report) => {
                 log_report(logger, &report);
                 if let Some(exit) =
-                    wait_poll_or_signal(config, logger, sigterm, sigint, control).await
+                    wait_poll_or_signal(dispatcher, &report, logger, sigterm, sigint, control).await
                 {
                     return Ok(exit);
                 }
@@ -725,20 +725,18 @@ async fn tick_with_signals(
     }
 }
 
-/// Between ticks: sleep out the poll interval, but stop immediately on
+/// Between ticks: wait for work, but stop immediately on
 /// a signal (nothing is in flight, so this is a clean drain).
 async fn wait_poll_or_signal(
-    config: &DaemonConfig,
+    dispatcher: &Dispatcher,
+    report: &DispatchReport,
     logger: &mut JsonLogger,
     sigterm: &mut Signal,
     sigint: &mut Signal,
     control: Option<&ControlState>,
 ) -> Option<DaemonExit> {
-    if config.dispatcher.poll_interval.is_zero() {
-        return None;
-    }
     tokio::select! {
-        _ = tokio::time::sleep(config.dispatcher.poll_interval) => None,
+        _ = dispatcher.wait_for_work(Some(report)) => None,
         _ = sigterm.recv() => {
             log_signal(logger, "SIGTERM");
             Some(DaemonExit::Drained)

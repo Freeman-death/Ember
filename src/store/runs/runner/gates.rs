@@ -205,6 +205,7 @@ impl Db {
         }
         let result = complete(&tx, id, &a, approved, Some(approver), now)?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(result)
     }
 }
