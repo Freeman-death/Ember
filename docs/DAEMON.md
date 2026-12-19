@@ -69,6 +69,10 @@ claim to `pending` **before** the first claim (`startup.reclaim` in the log),
 so at-least-once delivery plus idempotent handlers means one effect
 (`tests/t01_daemon.rs::sigkill_claim_is_reclaimed_and_effect_runs_once`).
 
+If the engine command channel closes during a turn, the session actor stops
+reading commands, waits for that turn to finish and rejects queued prompts.
+Closing the channel does not acknowledge shutdown or release the writer lock.
+
 ## Logs
 
 JSON lines in `<data-dir>/logs/daemon.log`, one object per line:
