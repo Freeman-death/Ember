@@ -374,3 +374,58 @@ fn audit_lock_contention_denies_without_appending() {
     assert_eq!(a.approve("write", "x"), Decision::Allow);
     assert_eq!(audit_lines(&path).len(), 1);
 }
+
+#[test]
+fn cli_restart_preserves_torn_decision_and_requires_a_fresh_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("private-data");
+    let log = data.join("approvals.log");
+    let run = |mode: &str, name: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ember"))
+            .env_clear()
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("EMBER_WORKSPACE", root.path())
+            .env("EMBER_DATA_DIR", &data)
+            .env("EMBER_DB", data.join("ember.db"))
+            .args(["--fake", "--permission-mode", mode, "--once"])
+            .arg(format!("write file {name}"))
+            .output()
+            .unwrap()
+    };
+    assert!(run("allow", "first").status.success());
+    let first = root.path().join("first");
+    let previous = std::fs::read(&first).unwrap();
+    assert!(!previous.is_empty());
+    let lines = audit_lines(&log);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("decision=allow"));
+    let mut torn = std::fs::read(&log).unwrap();
+    torn.extend_from_slice(b"interrupted decision=allow");
+    std::fs::write(&log, &torn).unwrap();
+
+    let next = root.path().join("next-marker");
+    for _ in 0..2 {
+        let output = run("allow", "next-marker");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("approval audit failed"));
+        assert!(!stderr.contains("private-data"));
+        assert!(!stderr.contains("next-marker"));
+        assert!(!next.exists());
+        assert_eq!(std::fs::read(&first).unwrap(), previous);
+        assert_eq!(std::fs::read(&log).unwrap(), torn);
+    }
+
+    // The operator archives the interrupted log before resuming.
+    let archive = data.join("archived.log");
+    std::fs::rename(&log, &archive).unwrap();
+    run("deny", "next-marker");
+    assert!(!next.exists());
+    assert!(run("allow", "next-marker").status.success());
+    assert_eq!(std::fs::read(next).unwrap(), previous);
+    assert_eq!(std::fs::read(archive).unwrap(), torn);
+    let lines = audit_lines(&log);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("decision=deny"));
+    assert!(lines[1].contains("decision=allow"));
+}
