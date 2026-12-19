@@ -27,18 +27,19 @@ impl Drop for Live {
 // concurrent redelivery, but only the publishing worker acknowledges it.
 pub(super) fn dispatch(
     db: &Db,
-    event_id: i64,
+    claim: EventClaim,
     now: i64,
     id: String,
     a: NodeAttempt,
     slots: &std::sync::Arc<tokio::sync::Semaphore>,
 ) -> ResultOf<HandlerOutcome> {
+    let event_id = claim.id;
     let Ok(permit) = slots.clone().try_acquire_owned() else {
         // Do not count waiting for capacity as a failed delivery.
         db.lock()?.execute(
             "UPDATE events SET status='pending',claimed_at=NULL,lease_until=NULL,available_at=?2
-             WHERE id=?1 AND status='claimed'",
-            params![event_id, now.saturating_add(1)],
+             WHERE id=?1 AND status='claimed' AND EXISTS(SELECT 1 FROM event_claim_generations WHERE event_id=?1 AND generation=?3)",
+            params![event_id, now.saturating_add(1),claim.generation],
         )?;
         return Ok(HandlerOutcome::Deferred);
     };
@@ -46,24 +47,17 @@ pub(super) fn dispatch(
     let key = execution_key(&id, &a)?;
     tokio::spawn(async move {
         let _permit = permit;
-        let result = db
-            .execute_workflow_node(&id, &a.node_key, &a.branch_id, a.attempt, now)
-            .await;
+        let result = db.execute_attempt(&id, a, now, Some(claim)).await;
         match result {
             Ok(WorkflowEventApplication::Applied) => {
-                let _ = db.complete_event(event_id, crate::store::now_unix());
+                let _ = db.complete_event(claim, crate::store::now_unix());
             }
             Ok(WorkflowEventApplication::Unchanged) => {
                 // Only acknowledge replay after publication, not live overlap.
-                if let Ok(conn) = db.lock() {
-                    let _ = conn.execute(
-                        "UPDATE events SET status='done',done_at=?2,claimed_at=NULL,lease_until=NULL
-                         WHERE id=?1 AND status='claimed' AND EXISTS(SELECT 1 FROM events WHERE dedup_key=?3)",
-                        params![event_id,crate::store::now_unix(),key]);
-                }
+                let _ = acknowledge_publication(&db, claim, &key);
             }
             Err(WorkflowRunError::InvalidTransition) => {
-                let _ = db.release_claimed_event(event_id);
+                let _ = db.release_claimed_event(claim);
             }
             Err(WorkflowRunError::Store(_)) => {
                 if let Ok(Some(event)) = db.get_event(event_id) {
@@ -71,15 +65,24 @@ pub(super) fn dispatch(
                         crate::store::now_unix(),
                         event.attempts.saturating_add(1),
                     );
-                    let _ = db.retry_event(event_id, "workflow store unavailable", due);
+                    let _ = db.retry_event(claim, "workflow store unavailable", due);
                 }
             }
             Err(error) => {
-                let _ = db.fail_event(event_id, &error.to_string());
+                let _ = db.fail_event(claim, &error.to_string());
             }
         }
     });
     Ok(HandlerOutcome::Deferred)
+}
+
+fn acknowledge_publication(db: &Db, claim: EventClaim, key: &str) -> ResultOf<bool> {
+    Ok(db.lock()?.execute(
+        "UPDATE events SET status='done',done_at=?2,claimed_at=NULL,lease_until=NULL
+         WHERE id=?1 AND status='claimed' AND EXISTS(SELECT 1 FROM events WHERE dedup_key=?3)
+         AND EXISTS(SELECT 1 FROM event_claim_generations WHERE event_id=?1 AND generation=?4)",
+        params![claim.id, crate::store::now_unix(), key, claim.generation],
+    )? == 1)
 }
 
 pub(super) fn run(
@@ -88,6 +91,7 @@ pub(super) fn run(
     work: &Work,
     key: String,
     now: i64,
+    claim: Option<EventClaim>,
 ) -> ResultOf<WorkflowEventApplication> {
     let NodeConfig::Command(config) = &work.config else {
         return Err(WorkflowRunError::InvalidPinnedGraph);
@@ -105,6 +109,7 @@ pub(super) fn run(
     let (artifact, env, claimed) = {
         let mut conn = db.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_current(&tx, claim)?;
         let Some((run, _)) = eligible(&tx, id, a)? else {
             return Ok(WorkflowEventApplication::Unchanged);
         };
@@ -139,6 +144,7 @@ pub(super) fn run(
         work,
         key,
         |tx, payload| {
+            require_current(tx, claim)?;
             let Some(result) = &result else {
                 return Ok(Err(ExecutionError::CommandFailed));
             };
@@ -155,6 +161,15 @@ pub(super) fn run(
             .map_err(|_| WorkflowRunError::InvalidTransition)?;
     }
     published
+}
+
+fn require_current(conn: &Connection, claim: Option<EventClaim>) -> ResultOf<()> {
+    if let Some(receipt) = claim {
+        if !receipt.current(conn)? {
+            return Err(WorkflowRunError::InvalidTransition);
+        }
+    }
+    Ok(())
 }
 
 fn execute(
@@ -231,4 +246,45 @@ fn settle(
         port: if result.exit_code == 0 { "ok" } else { "fail" }.into(),
         output: serde_json::json!({"exit_code":result.exit_code,"log_path":result.log_path,"tail":result.tail}),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_publication_and_capacity_require_current_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.db");
+        let a = Db::open(&path).unwrap();
+        let b = Db::open(&path).unwrap();
+        a.enqueue_event(&NewEvent::new(None, "node.ready", "{}", "ready", 100))
+            .unwrap();
+        let old = a.claim_batch(1, 100, 5).unwrap()[0].claim();
+        b.reclaim_expired_leases(105).unwrap();
+        let fresh = b.claim_batch(1, 105, 5).unwrap()[0].claim();
+        let attempt = NodeAttempt {
+            node_key: "run".into(),
+            branch_id: "main".into(),
+            attempt: 1,
+        };
+        let key = execution_key("workflow", &attempt).unwrap();
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        dispatch(&a, old, 106, "workflow".into(), attempt, &slots).unwrap();
+        assert!(require_current(&a.lock().unwrap(), Some(old)).is_err());
+        require_current(&b.lock().unwrap(), Some(fresh)).unwrap();
+        assert!(!acknowledge_publication(&b, fresh, &key).unwrap());
+        let publication = NewEvent::new(None, "node.completed", "{}", &key, 106);
+        assert!(matches!(
+            a.enqueue_event(&publication).unwrap(),
+            EnqueueResult::Inserted(_)
+        ));
+        assert_eq!(
+            b.enqueue_event(&publication).unwrap(),
+            EnqueueResult::Duplicate
+        );
+        assert!(!acknowledge_publication(&a, old, &key).unwrap());
+        assert!(acknowledge_publication(&b, fresh, &key).unwrap());
+        assert!(!acknowledge_publication(&b, fresh, &key).unwrap());
+    }
 }

@@ -5,6 +5,7 @@ mod commands;
 use super::*;
 use crate::dispatcher::HandlerOutcome;
 use crate::store::runs::{node_run_record, NodeRunRecord};
+use crate::store::EventClaim;
 use crate::workflow::def::NodeConfig;
 use crate::workflow::executors::{ExecutionError, NodeExecutor, RunCtx, StartOutcome};
 use crate::workflow::runner::branches::producer;
@@ -42,10 +43,25 @@ impl Db {
             branch_id: branch_id.into(),
             attempt,
         };
+        self.execute_attempt(run_id, a, now, None).await
+    }
+
+    async fn execute_attempt(
+        &self,
+        run_id: &str,
+        a: NodeAttempt,
+        now: i64,
+        claim: Option<EventClaim>,
+    ) -> Result<WorkflowEventApplication, WorkflowRunError> {
         let key = execution_key(run_id, &a)?;
         let work = {
             let mut conn = self.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(receipt) = claim {
+                if !receipt.current(&tx)? {
+                    return Err(WorkflowRunError::InvalidTransition);
+                }
+            }
             let Some((run, row)) = eligible(&tx, run_id, &a)? else {
                 return Ok(WorkflowEventApplication::Unchanged);
             };
@@ -72,9 +88,11 @@ impl Db {
         }
         if matches!(work.config, NodeConfig::Command(_)) && self.command_workspace.is_some() {
             let db = self.clone();
-            return tokio::task::spawn_blocking(move || commands::run(&db, &a, &work, key, now))
-                .await
-                .map_err(|_| WorkflowRunError::InvalidTransition)?;
+            return tokio::task::spawn_blocking(move || {
+                commands::run(&db, &a, &work, key, now, claim)
+            })
+            .await
+            .map_err(|_| WorkflowRunError::InvalidTransition)?;
         }
         if work.config.snapshot().is_some()
             && matches!(
@@ -263,15 +281,16 @@ impl Db {
     // may be a no-op while publication still needs to run.
     pub(crate) async fn dispatch_workflow_ready(
         &self,
-        event_id: i64,
+        claim: EventClaim,
         now: i64,
     ) -> Result<HandlerOutcome, WorkflowRunError> {
+        let event_id = claim.id;
         let event = read_workflow_event(&*self.lock()?, event_id)?;
         let RunnerInput::Attempt(a, AttemptEvent::Ready) = event.input else {
             return Err(WorkflowRunError::InvalidEvent);
         };
         let id = &event.run_id;
-        self.apply_event(event_id, now, true)?;
+        self.apply_claimed_workflow_event(claim, now)?;
         let (status, paused, active, command) = self
             .lock()?
             .query_row(
@@ -294,20 +313,17 @@ impl Db {
             .optional()?
             .ok_or(WorkflowRunError::NodeAttemptMissing)?;
         if (paused && status == NodeRunStatus::Running) || status == NodeRunStatus::Ready {
-            self.release_claimed_event(event_id)?;
+            self.release_claimed_event(claim)?;
             return Ok(HandlerOutcome::Done);
         }
         if status == NodeRunStatus::Running && active {
             if let (true, Some(slots)) = (command, &self.command_slots) {
-                return commands::dispatch(self, event_id, now, event.run_id, a, slots);
+                return commands::dispatch(self, claim, now, event.run_id, a, slots);
             }
-            match self
-                .execute_workflow_node(id, &a.node_key, &a.branch_id, a.attempt, now)
-                .await
-            {
+            match self.execute_attempt(id, a, now, Some(claim)).await {
                 // A pause or cancellation won the race with publication.
                 Err(WorkflowRunError::InvalidTransition) => {
-                    self.release_claimed_event(event_id)?;
+                    self.release_claimed_event(claim)?;
                 }
                 other => {
                     other?;

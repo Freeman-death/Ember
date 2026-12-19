@@ -1,30 +1,31 @@
-use super::{Db, SqliteStoreError};
+use super::{Db, EventClaim, SqliteStoreError};
 use rusqlite::params;
 
 impl Db {
     /// `claimed -> done`: stamps `done_at=now` and clears the lease.
-    /// Returns true iff the event was `claimed`.
-    pub fn complete_event(&self, event_id: i64, now: i64) -> Result<bool, SqliteStoreError> {
+    /// Returns true iff the event was `claimed` by this generation.
+    pub fn complete_event(&self, claim: EventClaim, now: i64) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
         let n = conn
             .prepare_cached(
                 "UPDATE events SET status='done', done_at=?2, claimed_at=NULL, lease_until=NULL \
-             WHERE id=?1 AND status='claimed'",
+             WHERE id=?1 AND status='claimed' AND EXISTS (
+                 SELECT 1 FROM event_claim_generations WHERE event_id=?1 AND generation=?3)",
             )?
-            .execute(params![event_id, now])?;
+            .execute(params![claim.id, now, claim.generation])?;
         Ok(n == 1)
     }
 
     /// `claimed -> pending` (or `-> dead` once the incremented
     /// attempts reach `max_attempts`): records `last_error`, sets
     /// `available_at` to the caller-supplied retry time (typically
-    /// [`event_retry_available_at`]), and clears the lease. On the
+    /// [`super::event_retry_available_at`]), and clears the lease. On the
     /// dead transition `available_at` is left unchanged — dead rows
     /// are never claimed again regardless. Returns true iff the
-    /// event was `claimed`.
+    /// event was `claimed` by this generation.
     pub fn retry_event(
         &self,
-        event_id: i64,
+        claim: EventClaim,
         error: &str,
         available_at: i64,
     ) -> Result<bool, SqliteStoreError> {
@@ -36,9 +37,10 @@ impl Db {
              attempts=attempts+1, last_error=?2, \
              available_at=CASE WHEN attempts+1>=max_attempts THEN available_at ELSE ?3 END, \
              claimed_at=NULL, lease_until=NULL \
-             WHERE id=?1 AND status='claimed'",
+             WHERE id=?1 AND status='claimed' AND EXISTS (
+                 SELECT 1 FROM event_claim_generations WHERE event_id=?1 AND generation=?4)",
             )?
-            .execute(params![event_id, error, available_at])?;
+            .execute(params![claim.id, error, available_at, claim.generation])?;
         Ok(n == 1)
     }
 
@@ -46,16 +48,17 @@ impl Db {
     /// failure. Records `last_error`, counts the attempt, and clears
     /// the lease. `failed` is terminal, like `dead`, but means "not
     /// retryable" rather than "retries exhausted". Returns true iff
-    /// the event was `claimed`.
-    pub fn fail_event(&self, event_id: i64, error: &str) -> Result<bool, SqliteStoreError> {
+    /// the event was `claimed` by this generation.
+    pub fn fail_event(&self, claim: EventClaim, error: &str) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
         let n = conn
             .prepare_cached(
                 "UPDATE events SET status='failed', attempts=attempts+1, last_error=?2, \
              claimed_at=NULL, lease_until=NULL \
-             WHERE id=?1 AND status='claimed'",
+             WHERE id=?1 AND status='claimed' AND EXISTS (
+                 SELECT 1 FROM event_claim_generations WHERE event_id=?1 AND generation=?3)",
             )?
-            .execute(params![event_id, error])?;
+            .execute(params![claim.id, error, claim.generation])?;
         Ok(n == 1)
     }
 
@@ -64,14 +67,15 @@ impl Db {
     /// (the dispatcher uses this for its pause skip, so a paused
     /// run's events stay `pending`). Returns true iff the event was
     /// `claimed`.
-    pub fn release_claimed_event(&self, event_id: i64) -> Result<bool, SqliteStoreError> {
+    pub fn release_claimed_event(&self, claim: EventClaim) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
         let n = conn
             .prepare_cached(
                 "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
-             WHERE id=?1 AND status='claimed'",
+             WHERE id=?1 AND status='claimed' AND EXISTS (
+                 SELECT 1 FROM event_claim_generations WHERE event_id=?1 AND generation=?2)",
             )?
-            .execute(params![event_id])?;
+            .execute(params![claim.id, claim.generation])?;
         Ok(n == 1)
     }
 }

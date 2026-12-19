@@ -48,6 +48,8 @@ use super::{Db, SqliteStoreError};
 use rusqlite::{params, OptionalExtension};
 
 mod enqueue;
+mod generation;
+pub use generation::EventClaim;
 mod pause;
 mod settle;
 pub(super) use enqueue::enqueue_event_on;
@@ -69,6 +71,7 @@ pub const EVENT_BACKOFF_MAX_SECS: i64 = 600;
 /// One row of the `events` table (migration 0004).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventRecord {
+    receipt: EventClaim,
     pub id: i64,
     /// NULL for global/system events. No FK: `runs` is T03.
     pub run_id: Option<String>,
@@ -223,6 +226,10 @@ pub(crate) fn prewarm_claim(db: &Db) -> bool {
 
 fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
     Ok(EventRecord {
+        receipt: EventClaim {
+            id: row.get(0)?,
+            generation: 0,
+        },
         id: row.get(0)?,
         run_id: row.get(1)?,
         kind: row.get(2)?,
@@ -371,6 +378,7 @@ impl Db {
             out.push(row?);
         }
         drop(stmt);
+        generation::stamp(&tx, &mut out)?;
         tx.commit()?;
         out.sort_by_key(|ev| (ev.available_at, ev.id));
         Ok(out)
@@ -430,6 +438,7 @@ impl Db {
                 claimed.push(row?);
             }
         }
+        generation::stamp(&tx, &mut claimed)?;
         tx.commit()?;
         claimed.sort_by_key(|ev| (ev.available_at, ev.id));
         Ok((claimed, skipped))

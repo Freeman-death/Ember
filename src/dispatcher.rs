@@ -363,7 +363,7 @@ async fn handle_and_apply(
     let Some(handler) = handler else {
         return db
             .fail_event(
-                ev.id,
+                ev.claim(),
                 &format!("no handler registered for kind '{}'", ev.kind),
             )
             .map(|updated| {
@@ -376,7 +376,7 @@ async fn handle_and_apply(
     };
     match handler.handle(ev, ctx).await {
         Ok(HandlerOutcome::Deferred) => Ok(ApplyOutcome::Deferred),
-        Ok(HandlerOutcome::Done) => db.complete_event(ev.id, now).map(|updated| {
+        Ok(HandlerOutcome::Done) => db.complete_event(ev.claim(), now).map(|updated| {
             if updated {
                 ApplyOutcome::Applied(Applied::Done)
             } else {
@@ -391,7 +391,7 @@ async fn handle_and_apply(
             };
             apply_retry(db, ev, &reason, available_at)
         }
-        Ok(HandlerOutcome::Fail(reason)) => db.fail_event(ev.id, &reason).map(|updated| {
+        Ok(HandlerOutcome::Fail(reason)) => db.fail_event(ev.claim(), &reason).map(|updated| {
             if updated {
                 ApplyOutcome::Applied(Applied::Failed)
             } else {
@@ -416,7 +416,7 @@ fn apply_retry(
     reason: &str,
     available_at: i64,
 ) -> Result<ApplyOutcome, SqliteStoreError> {
-    if !db.retry_event(ev.id, reason, available_at)? {
+    if !db.retry_event(ev.claim(), reason, available_at)? {
         return Ok(ApplyOutcome::Superseded);
     }
     Ok(match db.get_event(ev.id) {

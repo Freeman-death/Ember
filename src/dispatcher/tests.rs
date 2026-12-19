@@ -611,7 +611,7 @@ impl EventHandler for FaultHandler {
                  BEGIN SELECT RAISE(ABORT,'private SQL fixture'); END;",
             )?,
             Fault::Busy => self.writer.lock()?.execute_batch("BEGIN IMMEDIATE")?,
-            Fault::Released => assert!(self.writer.release_claimed_event(ev.id)?),
+            Fault::Released => assert!(self.writer.release_claimed_event(ev.claim())?),
         }
         Ok(self.action.clone())
     }

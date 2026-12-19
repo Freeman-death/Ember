@@ -274,7 +274,7 @@ dead-lettered. The remaining cases are:
 * `retry_inspection_errors` counts successful retry writes whose resulting
   pending/dead state could not be verified. Do not assume another retry is due.
 * `superseded` means the guarded update matched no claimed row. This includes
-  intentional release on pause. It cannot detect a new claim on the same ID.
+  intentional release on pause. A generation mismatch also lands here after reclaim.
 * `deferred` leaves settlement to a worker or a later claim after capacity
   becomes available. A worker crash can leave a lease outstanding.
 
@@ -284,29 +284,36 @@ Standalone polling emits one warning per continuous series of faulty ticks.
 A write or inspection fault imposes a minimum one-second poll interval in
 both loops. Shutdown can interrupt that wait.
 
-### Open ownership decision (#143)
+### Claim generations (#143, owner-approved draft)
 
-The following is a proposed policy pending approval. Current updates check
-only event ID and claimed status. Even after expiry, an old claimant can
-settle a replacement claim. Clock jumps can accelerate or delay reclaim.
+Migration 0020 introduces a per-event generation table. The approved policy
+is local to Ember. There is no upstream Infinity lease policy to inherit.
+The generation advances in the transaction that grants each lease, including
+pause-filtered claims and legacy command reservations. An expired receipt
+remains valid until the queue actually releases or reclaims the event.
+A release followed by a claim in the same second grants a different receipt.
+Time changes may alter when recovery runs but cannot restore old authority.
 
-* Fence ordinary completion, retry, failure and release with a generation
-  incremented atomically on each claim in both claim paths and legacy command
-  admission. A handoff invalidates the old generation. Expiry alone makes
-  the row eligible for handoff. Renewal can reduce overlap but cannot fence it.
-* Apply that rule to acknowledge-only webhooks and workflow notifications
-  (awaiting continue, notification audit, escalation and budget pause),
-  workflow transitions (run start, completion, failure, cancellation and
-  user commands), unregistered kinds and synchronous node execution.
-  Preserve transactional handling of direct pending workflow commands.
-* For deferred command nodes, preserve intent before spawn and deduplicated
-  publication. A late worker may publish evidence for the pinned attempt.
-  Only the current generation should acknowledge after checking durable
-  publication. Carry the generation through capacity release, cancellation,
-  retry and terminal failure too. Legacy command settlement needs the same
-  guard. Never replay an ambiguous shell invocation on process death.
+Rust callers of completion, retry, failure and release must pass the opaque
+`EventClaim` from the claimed row's `claim()` method instead of the event ID.
+An ordinary read grants no authority. Event IDs and deduplication keys stay
+stable across claims. No CLI or event payload migration is necessary.
 
-The generation requires an approved numbered migration. SQLite can serialize
-claim changes and durable results. It cannot guarantee a remote or shell
-effect ran once. Require an external idempotency key or reconcile ambiguous
-effects before allowing replay.
+* Acknowledge-only webhook and notification handlers use the dispatcher
+  receipt, as do unknown handlers, failures and retries.
+* Workflow admission of run starts, node events, cancellations and user
+  commands checks the receipt in the write transaction. Direct pending
+  workflow commands retain their transactional acknowledgement. Legacy
+  commands reject settlement after handoff and never replay shell operands.
+* Deferred commands check the receipt during capacity requeue, durable
+  intent, publication and acknowledgement. Redelivery can acknowledge
+  existing publication by its stable execution key. If a handoff wins
+  during an external command, stale publication is refused. The original
+  intent prevents a second spawn. Recovery may record a command failure
+  without a result, even if the external effect occurred. Reconcile the
+  external state before any manual action. SQLite cannot guarantee exactly
+  one external effect.
+
+Stop older writers and back up the database before upgrading. In-flight
+0019 claims are recovered on lease reclaim. Rollback requires restoring the
+pre-upgrade backup before using the old binary.

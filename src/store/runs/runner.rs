@@ -245,18 +245,31 @@ impl Db {
         event_id: i64,
         now: i64,
     ) -> Result<WorkflowEventApplication, WorkflowRunError> {
-        self.apply_event(event_id, now, false)
+        self.apply_event(event_id, now, None)
+    }
+
+    pub(crate) fn apply_claimed_workflow_event(
+        &self,
+        claim: crate::store::EventClaim,
+        now: i64,
+    ) -> Result<WorkflowEventApplication, WorkflowRunError> {
+        self.apply_event(claim.id, now, Some(claim))
     }
 
     fn apply_event(
         &self,
         event_id: i64,
         now: i64,
-        dispatch_ready: bool,
+        claim: Option<crate::store::EventClaim>,
     ) -> Result<WorkflowEventApplication, WorkflowRunError> {
         let mut staged = snapshots::stage(self, event_id)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = claim {
+            if !receipt.current(&tx)? {
+                return Err(WorkflowRunError::InvalidTransition);
+            }
+        }
         let event = read_workflow_event(&tx, event_id)?;
         let run = get_run_on(&tx, &event.run_id)?.ok_or(WorkflowRunError::RunMissing)?;
         ensure_graph_control(&tx, &run)?;
@@ -264,7 +277,7 @@ impl Db {
         let ready = matches!(event.input, RunnerInput::Attempt(_, AttemptEvent::Ready));
         // Capture pause under the same lock as admission. A socket resume
         // before the dispatcher releases its claim cannot lose the wakeup.
-        if dispatch_ready && ready && run.status == RunStatus::Paused {
+        if claim.is_some() && ready && run.status == RunStatus::Paused {
             return Ok(WorkflowEventApplication::Unchanged);
         }
         if matches!(event.input, RunnerInput::Command(_))
