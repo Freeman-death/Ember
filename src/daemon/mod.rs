@@ -597,7 +597,8 @@ async fn run_loop(
     if let Some(task) = control_task {
         let _ = task.await;
     }
-    let acknowledged = engine.shutdown(DEFAULT_ENGINE_STOP_TIMEOUT).await;
+    let report = engine.shutdown_report(DEFAULT_ENGINE_STOP_TIMEOUT).await;
+    let acknowledged = report.ack.acknowledged();
     logger.log(
         if acknowledged {
             Level::Info
@@ -605,10 +606,10 @@ async fn run_loop(
             Level::Warn
         },
         "daemon.engine.stop",
-        &[(
-            "acknowledged",
-            FieldValue::Number(if acknowledged { 1 } else { 0 }),
-        )],
+        &[
+            ("acknowledged", FieldValue::Number(i64::from(acknowledged))),
+            ("ack_status", FieldValue::Text(report.ack.as_str())),
+        ],
     );
     Ok(exit)
 }

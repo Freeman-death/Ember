@@ -74,6 +74,14 @@ so at-least-once delivery plus idempotent handlers means one effect
 JSON lines in `<data-dir>/logs/daemon.log`, one object per line:
 `{"ts":…,"level":"info","event":"dispatch.tick","claimed":3,…}`.
 
+For `daemon.engine.stop`, `acknowledged` is 1 only when the engine replies
+within five seconds. The `ack_status` field is `delivered` in that case.
+A dropped reply (including shutdown during an active turn), a failed command
+send or a timeout produces a warning with `acknowledged` set to 0 and
+`ack_status` set to `reply_dropped`, `send_failed` or `timed_out` respectively.
+The daemon still joins the engine thread. This field describes receipt of
+the reply and does not establish that cleanup succeeded.
+
 Rotation is bounded: when a line would exceed `EMBER_DAEMON_LOG_MAX_BYTES`
 (default 4 MiB) the file becomes `daemon.log.1`, older files shift, and at
 most `EMBER_DAEMON_LOG_BACKUPS` (default 3) rotated files are kept.
