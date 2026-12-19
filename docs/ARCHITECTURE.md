@@ -14,6 +14,13 @@ action-specific grants at use. Workflow commands expand published
 `settings.env_allow` and global grants into a cleared environment and
 filter credential-like names. Promotion verifies approved content.
 
+Migration 0020 keeps an event generation across lease handoffs. A stable
+event key deduplicates logical work. Each claim carries a separate receipt
+for conditional writes. Reclaim invalidates the prior receipt, including
+when the new claim starts in the same second. Deferred commands verify
+ownership inside the intent and publication transactions. See the
+[daemon recovery guide](DAEMON.md#dispatcher-recovery-and-ownership).
+
 T20 stores thread and artifact trust in migration 0019. Sensitive actions
 in tainted contexts require fresh interactive approval of the exact call.
 Unattended calls are denied. T19 offline evaluations run in CI.
