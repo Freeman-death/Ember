@@ -223,7 +223,10 @@ Design points that matter:
   path is written to stderr. The log must be a readable, appendable regular
   file. Lock contention has a 250 ms budget. An incomplete last line blocks
   further grants until the operator preserves and repairs the log. A log entry records a decision, not completion
-  of the action. All paths are confined to
+  of the action. Plain CLI transcripts show `[redacted]` for tool arguments
+  unless the registry classifies the tool as a local read. This applies
+  even when the call is denied. Approval prompts, audit records and tool
+  results retain their original format. All paths are confined to
   the workspace root (symlink-aware), and shell children inherit only an
   allowlisted environment (`PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*,
   TERM, TMPDIR, TZ, PWD`, plus anything named in `EMBER_SHELL_ENV_ALLOW`).
