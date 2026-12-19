@@ -9,11 +9,19 @@ use tempfile::TempDir;
 
 fn eval(dir: &TempDir, args: &[&str]) -> Output {
     let root = dir.path();
+    // env_clear removes cargo-llvm-cov's profile destination. Without it,
+    // LLVM writes a .profraw into the fixture under test.
+    let profiles = tempfile::tempdir().unwrap();
+    let profile = std::env::var_os("LLVM_PROFILE_FILE")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| profiles.path().join("%m-%p.profraw"));
     let output = Command::new(env!("CARGO_BIN_EXE_ember"))
         .current_dir(root)
         .args(["eval"])
         .args(args)
         .env_clear()
+        .env("LLVM_PROFILE_FILE", profile)
         .env("HOME", root.join("home"))
         .env("EMBER_DATA_DIR", root.join("personal"))
         .env("EMBER_DB", root.join("personal.db"))

@@ -1353,3 +1353,5 @@ fn dispatcher_skips_busy_connection_and_defers_claim_errors() {
     assert!(!build().claim_prewarmed);
     assert!(db.claim_batch(8, 1, 60).is_err());
 }
+
+mod storage_faults;

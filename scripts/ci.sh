@@ -77,12 +77,31 @@ if [ "$FULL" = "1" ] && ! command -v tmux >/dev/null 2>&1; then
   fi
 fi
 
+# Each feature set owns its CLI even while another Cargo job is running.
+test_phase() {
+  local phase=$1 before after status=0
+  shift
+  cargo test --locked --no-run "$@" || return 1
+  before=$(shasum -a 256 "$CARGO_TARGET_DIR/debug/ember") || return 1
+  echo "CLI before: $(git rev-parse HEAD) $phase $before"
+  cargo test --locked "$@" || status=$?
+  after=$(shasum -a 256 "$CARGO_TARGET_DIR/debug/ember") || return 1
+  echo "CLI after: $phase $after"
+  if [[ "$before" != "$after" ]]; then
+    echo "FAIL: $phase CLI changed during tests" >&2
+    return 1
+  fi
+  return "$status"
+}
+
 run_native() {
+  local root=${CARGO_TARGET_DIR:-$CI_SRC/target}/ci
+  export CARGO_TARGET_DIR="$root/default"
   echo "=== NATIVE CI GATE (fmt + clippy + cargo test) @ ${CI_SRC} ==="
   ( cd "$CI_SRC" \
       && cargo fmt --all --check \
       && cargo clippy --all-targets --locked -- -D warnings \
-      && cargo test --locked )
+      && test_phase default )
   echo "PASS: native CI gate succeeded (fmt + clippy + cargo test)"
   ( cd "$CI_SRC" && cargo run --locked --quiet --bin ember -- eval run offline )
   echo "PASS: offline workflow evaluations"
@@ -102,15 +121,16 @@ run_native() {
   if [ "$FULL" = "1" ]; then
     echo "=== --full tier: security-feature tests + TUI screenshot suite ==="
     if grep -q '^\[features\]' "$CI_SRC/Cargo.toml" && grep -q '^security[[:space:]]*=' "$CI_SRC/Cargo.toml"; then
-      ( cd "$CI_SRC" && cargo test --locked --features security )
+      ( cd "$CI_SRC" && export CARGO_TARGET_DIR="$root/security" && test_phase security --features security )
       echo "PASS: cargo test --features security"
     else
       echo "SKIP: no 'security' cargo feature yet (lands with T00 Q11)"
     fi
     if grep -q '^\[features\]' "$CI_SRC/Cargo.toml" && grep -q '^http-ingress[[:space:]]*=' "$CI_SRC/Cargo.toml"; then
       ( cd "$CI_SRC" \
+          && export CARGO_TARGET_DIR="$root/http-ingress" \
           && cargo clippy --all-targets --locked --features http-ingress -- -D warnings \
-          && cargo test --locked --features http-ingress --test t01_ingress_daemon --test p3_service )
+          && test_phase http-ingress --features http-ingress --test t01_ingress_daemon --test p3_service )
       echo "PASS: http-ingress suite (clippy + t01_ingress_daemon + p3_service)"
     else
       echo "SKIP: no 'http-ingress' cargo feature"
