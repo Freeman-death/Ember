@@ -1,6 +1,13 @@
 use super::{Db, EventClaim, SqliteStoreError};
 use rusqlite::params;
 
+pub(crate) enum RetryState {
+    Superseded,
+    Pending,
+    Dead,
+    Unknown,
+}
+
 impl Db {
     /// `claimed -> done`: stamps `done_at=now` and clears the lease.
     /// Returns true iff the event was `claimed` by this generation.
@@ -30,6 +37,43 @@ impl Db {
         available_at: i64,
     ) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
+        Self::retry_on(&conn, claim, error, available_at)
+    }
+
+    /// Inspect after triggers run and before a competing worker can claim the
+    /// retry. Preserve the write even when decoding the resulting row fails.
+    pub(crate) fn retry_and_inspect(
+        &self,
+        event: &super::EventRecord,
+        error: &str,
+        available_at: i64,
+    ) -> Result<RetryState, SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let claim = event.claim();
+        if !Self::retry_on(&tx, claim, error, available_at)? {
+            return Ok(RetryState::Superseded);
+        }
+        let outcome = match Self::get_event_on(&tx, claim.id) {
+            Ok(Some(row)) if Some(row.attempts) == event.attempts.checked_add(1) => {
+                match row.status.as_str() {
+                    super::EVENT_STATUS_PENDING => RetryState::Pending,
+                    super::EVENT_STATUS_DEAD => RetryState::Dead,
+                    _ => RetryState::Unknown,
+                }
+            }
+            _ => RetryState::Unknown,
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn retry_on(
+        conn: &rusqlite::Connection,
+        claim: EventClaim,
+        error: &str,
+        available_at: i64,
+    ) -> Result<bool, SqliteStoreError> {
         let n = conn
             .prepare_cached(
                 "UPDATE events SET \

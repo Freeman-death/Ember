@@ -272,7 +272,8 @@ dead-lettered. The remaining cases are:
 * `transition_errors` counts failed writes. A retained claim can be recovered
   after lease expiry. Inspect durable state before considering any replay.
 * `retry_inspection_errors` counts successful retry writes whose resulting
-  pending/dead state could not be verified. Do not assume another retry is due.
+  pending/dead state or attempt number could not be verified. The dispatcher
+  inspects the row inside the retry transaction and reports only after commit. Do not assume another retry is due.
 * `superseded` means the guarded update matched no claimed row. This includes
   intentional release on pause. A generation mismatch also lands here after reclaim.
 * `deferred` leaves settlement to a worker or a later claim after capacity

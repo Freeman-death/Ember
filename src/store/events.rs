@@ -53,6 +53,7 @@ pub use generation::EventClaim;
 mod pause;
 mod settle;
 pub(super) use enqueue::enqueue_event_on;
+pub(crate) use settle::RetryState;
 
 pub const EVENT_STATUS_PENDING: &str = "pending";
 pub const EVENT_STATUS_CLAIMED: &str = "claimed";
@@ -339,6 +340,13 @@ impl Db {
 
     pub fn get_event(&self, event_id: i64) -> Result<Option<EventRecord>, SqliteStoreError> {
         let conn = self.lock()?;
+        Self::get_event_on(&conn, event_id)
+    }
+
+    fn get_event_on(
+        conn: &rusqlite::Connection,
+        event_id: i64,
+    ) -> Result<Option<EventRecord>, SqliteStoreError> {
         let sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id=?1");
         let row = conn
             .query_row(&sql, params![event_id], event_from_row)

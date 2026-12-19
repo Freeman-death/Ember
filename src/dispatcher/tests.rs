@@ -762,3 +762,29 @@ fn transition_faults_bound_the_poll_rate_without_shortening_long_polls() {
         );
     }
 }
+
+#[tokio::test]
+async fn retry_does_not_report_a_later_attempts_dead_letter() {
+    let (_dir, db) = test_db();
+    enqueue(&db, None, "probe", "probe", 100);
+    // Model a second transition visible by the time state is inspected.
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER later_attempt AFTER UPDATE ON events WHEN NEW.status='pending'
+        BEGIN UPDATE events SET status='dead', attempts=attempts+1 WHERE id=NEW.id; END;",
+        )
+        .unwrap();
+    let handler = Arc::new(RecordingHandler::new(
+        &["probe"],
+        HandlerOutcome::Retry {
+            after_secs: 1,
+            reason: "retry".into(),
+        },
+    ));
+    let d = dispatcher_with(db, vec![handler], DispatcherConfig::default());
+    let report = d.tick(100).await.unwrap();
+    assert_eq!(report.dead_lettered, 0);
+    assert_eq!(report.retried, 0);
+    assert_eq!(report.retry_inspection_errors, 1);
+}
