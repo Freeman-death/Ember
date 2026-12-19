@@ -10,6 +10,7 @@ use crate::workflow::def::NodeConfig;
 use crate::workflow::executors::{ExecutionError, NodeExecutor, RunCtx, StartOutcome};
 use crate::workflow::runner::branches::producer;
 pub(crate) use agents::AgentJob;
+pub(super) use commands::defer_live_cancel;
 use std::collections::BTreeMap;
 
 pub(super) fn require_current(

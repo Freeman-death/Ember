@@ -23,6 +23,34 @@ impl Drop for Live {
     }
 }
 
+// Called inside the cancellation write transaction. A command that has
+// not registered yet must recheck eligibility before it can spawn.
+pub(in crate::store::runs::runner) fn defer_live_cancel(
+    db: &Db,
+    conn: &Connection,
+    id: &str,
+    attempt: &NodeAttempt,
+    claim: Option<EventClaim>,
+    now: i64,
+) -> ResultOf<bool> {
+    let identity = (db.path.clone(), execution_key(id, attempt)?);
+    let live = LIVE
+        .lock()
+        .map_err(|_| WorkflowRunError::InvalidTransition)?
+        .contains(&identity);
+    if !live {
+        return Ok(false);
+    }
+    let claim = claim.ok_or(WorkflowRunError::InvalidTransition)?;
+    expect_changed(conn.execute(
+        "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL, available_at=?2
+         WHERE id=?1 AND status='claimed' AND EXISTS (
+             SELECT 1 FROM event_claim_generations WHERE event_id=?1 AND generation=?3)",
+        params![claim.id, now.saturating_add(1), claim.generation],
+    )?)?;
+    Ok(true)
+}
+
 // Keep node.ready leased while the command runs. Lease expiry can cause
 // concurrent redelivery, but only the publishing worker acknowledges it.
 pub(super) fn dispatch(
@@ -168,7 +196,9 @@ pub(super) fn run(
     );
     // The command intent is already durable. Never replay a shell when
     // the evidence or completion insert rolls back.
-    if let (Err(_), Some(output), Some(roots)) = (&published, result, &db.command_workspace) {
+    if let (Err(_) | Ok(WorkflowEventApplication::Unchanged), Some(output), Some(roots)) =
+        (&published, result, &db.command_workspace)
+    {
         output
             .discard(&roots.1)
             .map_err(|_| WorkflowRunError::InvalidTransition)?;
@@ -314,5 +344,61 @@ mod tests {
             .unwrap();
         assert!(acknowledge_publication(&b, fresh, &key).unwrap());
         assert!(!acknowledge_publication(&b, fresh, &key).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_waits_for_live_command_without_spending_retry_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("cancel.db")).unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO workflow_defs (def_id,name,created_at) VALUES ('d','d',1);
+             INSERT INTO workflow_def_versions (def_id,version,status,created_at)
+               VALUES ('d',1,'draft',1);
+             INSERT INTO workflow_nodes (def_id,version,node_key,kind) VALUES ('d',1,'s','command');
+             INSERT INTO runs (run_id,def_id,def_version,status,created_by,created_at,updated_at)
+               VALUES ('r','d',1,'cancelling','test',1,1);
+             INSERT INTO node_runs (run_id,def_id,def_version,node_key,attempt,status)
+               VALUES ('r','d',1,'s',1,'running');",
+            )
+            .unwrap();
+        let a = NodeAttempt {
+            node_key: "s".into(),
+            branch_id: "main".into(),
+            attempt: 1,
+        };
+        let live = Live((db.path.clone(), execution_key("r", &a).unwrap()));
+        assert!(LIVE.lock().unwrap().insert(live.0.clone()));
+        db.enqueue_event(&NewEvent::new(
+            Some("r".into()),
+            "node.cancel_requested",
+            serde_json::to_string(&a).unwrap(),
+            "cancel",
+            1,
+        ))
+        .unwrap();
+        let first = db.claim_batch(1, 1, 10).unwrap()[0].claim();
+        db.apply_claimed_workflow_event(first, 1).unwrap();
+        assert_eq!(
+            db.get_run("r").unwrap().unwrap().status,
+            RunStatus::Cancelling
+        );
+        assert!(!db.complete_event(first, 1).unwrap());
+        assert!(db.claim_batch(1, 1, 10).unwrap().is_empty());
+        drop(live);
+        let next = db.claim_batch(1, 2, 10).unwrap().remove(0);
+        assert_eq!(next.attempts, 0);
+        db.apply_claimed_workflow_event(next.claim(), 2).unwrap();
+        assert!(db.complete_event(next.claim(), 2).unwrap());
+        assert_eq!(
+            db.get_run("r").unwrap().unwrap().status,
+            RunStatus::Cancelled
+        );
     }
 }
