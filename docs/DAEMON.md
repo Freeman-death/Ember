@@ -54,7 +54,19 @@ thread boundary.
 
 ## Shutdown and recovery
 
-1. SIGTERM, SIGINT or a control socket `shutdown` request stops new claims.
+Use the current process's `daemon.start` log entry as the signal readiness
+boundary. The control socket is bound earlier. During initialization before
+signal registration, OS termination can leave a stale socket. The next
+daemon checks the instance lock before replacing it.
+
+The dispatcher checks for pending shutdown before polling each new tick,
+including after startup lease recovery. A control request stays pending
+even between listeners. Synchronous SQLite work inside a running tick
+can delay observation until the dispatcher yields.
+
+1. Once the dispatcher observes SIGTERM, SIGINT or a control socket
+   `shutdown` request, it starts no new ticks. A tick already running
+   can still finish claiming its batch.
 2. Any tick already in flight gets up to `EMBER_DAEMON_DRAIN_SECS` (default
    30 s) to finish. The budget begins when the dispatcher observes the first
    shutdown request. Earlier work does not consume it, and later requests
