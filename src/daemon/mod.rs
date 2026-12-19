@@ -628,6 +628,7 @@ async fn run_loop(
 }
 
 enum TickOutcome {
+    StoppedBeforeClaim,
     Processed(DispatchReport),
     Drained(DispatchReport),
     DrainTimeout,
@@ -659,6 +660,7 @@ async fn claim_loop(
             .inspect_err(|_| {
                 logger.log(Level::Error, "dispatch.tick_error", &[]);
             })? {
+            TickOutcome::StoppedBeforeClaim => return Ok(DaemonExit::Drained),
             TickOutcome::Processed(report) => {
                 log_report(logger, &report);
                 if let Some(exit) = wait_poll_or_signal(
@@ -710,21 +712,31 @@ async fn tick_with_signals(
     sigint: &mut Signal,
     control: Option<&ControlState>,
 ) -> Result<TickOutcome, DaemonError> {
-    let tick = dispatcher.tick(now_unix());
+    // Shutdown may already be pending after startup reclaim or a busy tick.
+    // Draining an unpolled future would start a fresh batch of claims.
+    let started = std::cell::Cell::new(false);
+    let tick = async {
+        started.set(true);
+        dispatcher.tick(now_unix()).await
+    };
     tokio::pin!(tick);
     let signal = tokio::select! {
-        result = &mut tick => {
-            return result.map(TickOutcome::Processed).map_err(DaemonError::Store);
-        }
+        biased;
         _ = sigterm.recv() => "SIGTERM",
         _ = sigint.recv() => "SIGINT",
         _ = control_shutdown(control) => "control.shutdown",
+        result = &mut tick => {
+            return result.map(TickOutcome::Processed).map_err(DaemonError::Store);
+        }
     };
 
     // Start one budget at first receipt. Only the in-flight tick and timer
     // remain eligible, even when the control shutdown flag stays set.
     let deadline = tokio::time::Instant::now() + config.drain_timeout;
     log_signal(logger, signal);
+    if !started.get() {
+        return Ok(TickOutcome::StoppedBeforeClaim);
+    }
     match tokio::time::timeout_at(deadline, tick).await {
         Ok(result) => result.map(TickOutcome::Drained).map_err(DaemonError::Store),
         Err(_) => Ok(TickOutcome::DrainTimeout),
