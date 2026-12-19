@@ -328,7 +328,9 @@ impl Approver for DaemonApprover {
             None => self.ask_decision(tool, summary, crate::approver::args_hash(tool, summary)),
         };
         if let Some(path) = &self.audit_path {
-            write_audit(path, tool, summary, decision);
+            if write_audit(path, tool, summary, decision).is_err() {
+                return Decision::Deny;
+            }
         }
         decision
     }
@@ -364,7 +366,9 @@ impl Approver for DaemonApprover {
             }
         };
         if let Some(path) = &self.audit_path {
-            write_audit_bound(path, tool, summary, thread_id, tool_call_id, decision);
+            if write_audit_bound(path, tool, summary, thread_id, tool_call_id, decision).is_err() {
+                return Decision::Deny;
+            }
         }
         decision
     }

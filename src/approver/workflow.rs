@@ -79,10 +79,14 @@ impl WorkflowApprover {
         if decision.is_none() && live && !timeout {
             return Ok(None);
         }
-        tx.execute(
-            "UPDATE agent_call_approvals SET consumed_at=?2 WHERE request_id=?1",
-            params![id, now],
+        let consumed = tx.execute(
+            "UPDATE agent_call_approvals SET consumed_at=?2
+             WHERE request_id=?1 AND thread_id=?3 AND consumed_at IS NULL",
+            params![id, now, thread],
         )?;
+        if consumed != 1 {
+            return Ok(Some(Decision::Deny));
+        }
         tx.commit()?;
         Ok(Some(if live && !timeout && decision == Some(true) {
             Decision::Allow
@@ -137,8 +141,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn unattended_approval_waits_for_bound_decision() {
+    fn active_attempt() -> (tempfile::TempDir, Db) {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("approval.db")).unwrap();
         db.lock().unwrap().execute_batch("
@@ -152,6 +155,122 @@ mod tests {
         INSERT INTO workflow_agent_jobs(run_id,node_key,branch_id,attempt,state,deadline,brief)
         SELECT run_id,node_key,branch_id,attempt,'started',unixepoch()+20,'test' FROM node_runs;
         ").unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn failed_call_record_or_consumption_denies_and_cannot_replay() {
+        let (dir, db) = active_attempt();
+        let broker = WorkflowApprover::new(db.clone());
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_request BEFORE INSERT ON agent_call_approvals
+             BEGIN SELECT RAISE(ABORT, 'private-marker'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            broker.approve_bound("write", "x", "t", "call"),
+            Decision::Deny
+        );
+        assert!(db
+            .pending_workflow_approvals()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER fail_request;
+             CREATE TRIGGER synthetic_allow AFTER INSERT ON agent_call_approvals
+             BEGIN UPDATE agent_call_approvals SET decision=1,decided_at=unixepoch()
+             WHERE request_id=NEW.request_id; END;
+             CREATE TRIGGER fail_consume BEFORE UPDATE OF consumed_at ON agent_call_approvals
+             BEGIN SELECT RAISE(ABORT, 'private-marker'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            broker.approve_bound("write", "x", "t", "call"),
+            Decision::Deny
+        );
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_consume;")
+            .unwrap();
+        drop(broker);
+        drop(db);
+        let db = Db::open(&dir.path().join("approval.db")).unwrap();
+        let state: (String, String, bool, Option<i64>) = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT tool, summary, decision, consumed_at FROM agent_call_approvals
+             WHERE thread_id='t' AND call_id='call'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(state, ("write".into(), "x".into(), true, None));
+        let broker = WorkflowApprover::new(db);
+        assert_eq!(
+            broker.approve_bound("write", "x", "t", "call"),
+            Decision::Deny
+        );
+        assert_eq!(
+            broker.approve_bound("edit", "y", "t", "call"),
+            Decision::Deny
+        );
+        assert_eq!(
+            broker.approve_bound("write", "x", "t", "fresh"),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn skipped_consumption_cannot_authorize_a_mutation() {
+        let (_dir, db) = active_attempt();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER synthetic_allow AFTER INSERT ON agent_call_approvals
+                 BEGIN UPDATE agent_call_approvals SET decision=1,decided_at=unixepoch()
+                 WHERE request_id=NEW.request_id; END;
+                 CREATE TRIGGER skip_consume BEFORE UPDATE OF consumed_at ON agent_call_approvals
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        let broker = WorkflowApprover::new(db.clone());
+        assert_eq!(
+            broker.approve_bound("write", "x", "t", "call"),
+            Decision::Deny
+        );
+        let conn = db.lock().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM agent_call_approvals
+                 WHERE call_id='call' AND decision=1 AND consumed_at IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+        conn.execute_batch("DROP TRIGGER skip_consume;").unwrap();
+        drop(conn);
+        assert_eq!(
+            broker.approve_bound("write", "x", "t", "call"),
+            Decision::Deny
+        );
+        assert_eq!(
+            broker.approve_bound("write", "x", "t", "fresh"),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn unattended_approval_waits_for_bound_decision() {
+        let (_dir, db) = active_attempt();
         let broker = WorkflowApprover::new(db.clone());
         assert_eq!(
             broker.approve_bound("write", "x", "unknown", "call"),
