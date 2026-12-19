@@ -29,7 +29,7 @@
 
 use crate::store::{
     configured_event_lease_secs, event_retry_available_at, Db, EventRecord, SqliteStoreError,
-    EVENT_STATUS_DEAD,
+    EVENT_STATUS_DEAD, EVENT_STATUS_PENDING,
 };
 use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
@@ -161,8 +161,7 @@ impl DispatcherConfig {
 }
 
 /// What one tick did. For compatibility, claimed includes skipped pause candidates;
-/// a row superseded mid-tick (e.g. its lease reclaimed by another
-/// claim) counts in `claimed` but in no outcome bucket.
+/// unregistered and handler_errors are diagnostic subsets, not outcomes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DispatchReport {
     pub reclaimed: usize,
@@ -174,6 +173,10 @@ pub struct DispatchReport {
     pub failed: usize,
     /// Claimed events whose durable state transition failed.
     pub transition_errors: usize,
+    /// Retry UPDATE succeeded but the subsequent state could not be verified.
+    pub retry_inspection_errors: usize,
+    pub unregistered: usize,
+    pub handler_errors: usize,
     /// Claimed events whose lease/state changed before acknowledgement.
     pub superseded: usize,
     /// Events handed to a separate worker for acknowledgement later.
@@ -188,7 +191,22 @@ enum Applied {
     Failed,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("dispatcher tick failed")]
+pub struct TickError;
+
+impl DispatchReport {
+    pub(crate) fn poll_delay(&self, configured: Duration) -> Duration {
+        if self.transition_errors + self.retry_inspection_errors > 0 {
+            configured.max(Duration::from_secs(1))
+        } else {
+            configured
+        }
+    }
+}
+
 enum ApplyOutcome {
+    RetryUnknown,
     Applied(Applied),
     Superseded,
     Deferred,
@@ -253,13 +271,22 @@ impl Dispatcher {
                 let handler = registry.get(&ev.kind);
                 let db = db.clone();
                 let ctx = ctx.clone();
-                async move { handle_and_apply(&db, handler, &ev, &ctx, now).await }
+                async move {
+                    let missing = handler.is_none();
+                    let mut handler_error = false;
+                    let result =
+                        handle_and_apply(&db, handler, &ev, &ctx, now, &mut handler_error).await;
+                    (missing, handler_error, result)
+                }
             })
             .buffer_unordered(self.config.concurrency)
             .collect::<Vec<_>>()
             .await;
-        for result in results {
+        for (missing, handler_error, result) in results {
+            report.unregistered += usize::from(missing);
+            report.handler_errors += usize::from(handler_error);
             match result {
+                Ok(ApplyOutcome::RetryUnknown) => report.retry_inspection_errors += 1,
                 Err(_) => report.transition_errors += 1,
                 Ok(ApplyOutcome::Superseded) => report.superseded += 1,
                 Ok(ApplyOutcome::Deferred) => report.deferred += 1,
@@ -275,20 +302,39 @@ impl Dispatcher {
     }
 
     /// Poll ticks until `shutdown` flips true (or its sender drops).
-    /// Store errors are swallowed and retried next poll — a
-    /// transient failure must not kill the loop; the slice-4 daemon
-    /// owns logging/shutdown policy around this.
-    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run(&self, shutdown: watch::Receiver<bool>) {
+        if self.run_checked(shutdown).await.is_err() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "dispatch.tick_error");
+        }
+    }
+
+    /// Fatal tick failure stops polling. Failed transitions retain their
+    /// leases for recovery. Emit one diagnostic per contiguous incident.
+    pub async fn run_checked(&self, mut shutdown: watch::Receiver<bool>) -> Result<(), TickError> {
+        let mut incident = false;
         loop {
             if *shutdown.borrow() {
                 break;
             }
-            let _ = self.tick(crate::store::now_unix()).await;
-            if self.config.poll_interval.is_zero() {
-                continue;
+            let report = self
+                .tick(crate::store::now_unix())
+                .await
+                .map_err(|_| TickError)?;
+            let failed = report.transition_errors + report.retry_inspection_errors > 0;
+            if failed && !incident {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "dispatch.transition_error count={} retry_inspection_errors={}",
+                    report.transition_errors,
+                    report.retry_inspection_errors
+                );
             }
+            incident = failed;
+            let delay = report.poll_delay(self.config.poll_interval);
             tokio::select! {
-                _ = tokio::time::sleep(self.config.poll_interval) => {}
+                _ = tokio::time::sleep(delay) => {}
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
@@ -296,6 +342,7 @@ impl Dispatcher {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -304,13 +351,14 @@ fn run_paused(run: Option<&str>, paused: &HashSet<String>) -> bool {
 }
 
 /// Run one event's handler (if any) and apply the outcome.
-/// `None` means the row was superseded before the transition fired.
+/// `Superseded` means the row was superseded before the transition fired.
 async fn handle_and_apply(
     db: &Db,
     handler: Option<Arc<dyn EventHandler>>,
     ev: &EventRecord,
     ctx: &DaemonCtx,
     now: i64,
+    handler_error: &mut bool,
 ) -> Result<ApplyOutcome, SqliteStoreError> {
     let Some(handler) = handler else {
         return db
@@ -350,12 +398,15 @@ async fn handle_and_apply(
                 ApplyOutcome::Superseded
             }
         }),
-        Err(e) => apply_retry(
-            db,
-            ev,
-            &e.to_string(),
-            event_retry_available_at(now, ev.attempts + 1),
-        ),
+        Err(e) => {
+            *handler_error = true;
+            apply_retry(
+                db,
+                ev,
+                &e.to_string(),
+                event_retry_available_at(now, ev.attempts + 1),
+            )
+        }
     }
 }
 
@@ -368,10 +419,13 @@ fn apply_retry(
     if !db.retry_event(ev.id, reason, available_at)? {
         return Ok(ApplyOutcome::Superseded);
     }
-    Ok(ApplyOutcome::Applied(match db.get_event(ev.id)? {
-        Some(row) if row.status == EVENT_STATUS_DEAD => Applied::Dead,
-        _ => Applied::Retried,
-    }))
+    Ok(match db.get_event(ev.id) {
+        Ok(Some(row)) if row.status == EVENT_STATUS_DEAD => ApplyOutcome::Applied(Applied::Dead),
+        Ok(Some(row)) if row.status == EVENT_STATUS_PENDING => {
+            ApplyOutcome::Applied(Applied::Retried)
+        }
+        _ => ApplyOutcome::RetryUnknown,
+    })
 }
 
 #[cfg(test)]

@@ -1,6 +1,16 @@
 use super::{DispatchReport, FieldValue, JsonLogger, Level};
 
 pub(super) fn log_report(logger: &mut JsonLogger, report: &DispatchReport) {
+    if report.retry_inspection_errors > 0 {
+        logger.log(
+            Level::Error,
+            "dispatch.retry_inspection_error",
+            &[(
+                "count",
+                FieldValue::Number(report.retry_inspection_errors as i64),
+            )],
+        );
+    }
     if report.transition_errors > 0 {
         logger.log(
             Level::Error,
@@ -17,6 +27,18 @@ pub(super) fn log_report(logger: &mut JsonLogger, report: &DispatchReport) {
             (
                 "skipped_paused",
                 FieldValue::Number(report.skipped_paused as i64),
+            ),
+            (
+                "unregistered",
+                FieldValue::Number(report.unregistered as i64),
+            ),
+            (
+                "handler_errors",
+                FieldValue::Number(report.handler_errors as i64),
+            ),
+            (
+                "retry_inspection_errors",
+                FieldValue::Number(report.retry_inspection_errors as i64),
             ),
             ("completed", FieldValue::Number(report.completed as i64)),
             ("retried", FieldValue::Number(report.retried as i64)),

@@ -426,6 +426,8 @@ async fn fail_unhandled_and_error_outcomes() {
         DispatcherConfig::default(),
     );
     let report = dispatcher.tick(100).await.expect("tick");
+    assert_eq!(report.unregistered, 1);
+    assert_eq!(report.handler_errors, 1);
     assert_eq!(report.failed, 2, "Fail outcome + unhandled kind");
     assert_eq!(report.retried, 1, "handler Err retries with backoff");
     let row = db.get_event(fail_id).expect("get fail").expect("row");
@@ -575,4 +577,188 @@ async fn run_loop_processes_and_shuts_down() {
         .await
         .expect("run loop must exit on shutdown")
         .expect("run task panicked");
+}
+
+#[derive(Clone, Copy)]
+enum Fault {
+    None,
+    Abort,
+    Busy,
+    Released,
+}
+
+struct FaultHandler {
+    action: HandlerOutcome,
+    fault: Fault,
+    writer: Db,
+}
+
+#[async_trait]
+impl EventHandler for FaultHandler {
+    fn kinds(&self) -> &[&'static str] {
+        &["probe"]
+    }
+
+    async fn handle(
+        &self,
+        ev: &EventRecord,
+        _ctx: &DaemonCtx,
+    ) -> Result<HandlerOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        match self.fault {
+            Fault::None => {}
+            Fault::Abort => self.writer.lock()?.execute_batch(
+                "CREATE TRIGGER abort_transition BEFORE UPDATE ON events
+                 BEGIN SELECT RAISE(ABORT,'private SQL fixture'); END;",
+            )?,
+            Fault::Busy => self.writer.lock()?.execute_batch("BEGIN IMMEDIATE")?,
+            Fault::Released => assert!(self.writer.release_claimed_event(ev.id)?),
+        }
+        Ok(self.action.clone())
+    }
+}
+
+#[tokio::test]
+async fn transition_matrix_distinguishes_writer_faults_and_released_claims() {
+    for action in [
+        HandlerOutcome::Done,
+        HandlerOutcome::Retry {
+            after_secs: 1,
+            reason: "retry".into(),
+        },
+        HandlerOutcome::Fail("terminal".into()),
+    ] {
+        for fault in [Fault::None, Fault::Abort, Fault::Busy, Fault::Released] {
+            let (dir, db) = test_db();
+            db.lock().unwrap().busy_timeout(Duration::ZERO).unwrap();
+            let writer = Db::open(&dir.path().join("t.db")).unwrap();
+            let id = enqueue(&db, None, "probe", "probe", 100);
+            let handler = Arc::new(FaultHandler {
+                action: action.clone(),
+                fault,
+                writer: writer.clone(),
+            });
+            let d = dispatcher_with(db.clone(), vec![handler], DispatcherConfig::default());
+            let report = d.tick(100).await.unwrap();
+            let mut expected = DispatchReport {
+                claimed: 1,
+                ..Default::default()
+            };
+            let status = match fault {
+                Fault::None if action == HandlerOutcome::Done => {
+                    expected.completed = 1;
+                    "done"
+                }
+                Fault::None if matches!(action, HandlerOutcome::Retry { .. }) => {
+                    expected.retried = 1;
+                    "pending"
+                }
+                Fault::None => {
+                    expected.failed = 1;
+                    "failed"
+                }
+                Fault::Released => {
+                    expected.superseded = 1;
+                    "pending"
+                }
+                Fault::Busy | Fault::Abort => {
+                    expected.transition_errors = 1;
+                    "claimed"
+                }
+            };
+            assert_eq!(report, expected);
+            assert_eq!(db.get_event(id).unwrap().unwrap().status, status);
+            match fault {
+                Fault::Busy => writer.lock().unwrap().execute_batch("ROLLBACK").unwrap(),
+                Fault::Abort => writer
+                    .lock()
+                    .unwrap()
+                    .execute_batch("DROP TRIGGER abort_transition")
+                    .unwrap(),
+                _ => continue,
+            }
+            assert_eq!(
+                writer
+                    .reclaim_expired_leases(100 + d.config().lease_secs)
+                    .unwrap(),
+                1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn retry_with_unreadable_result_never_counts_as_success() {
+    let (_dir, db) = test_db();
+    enqueue(&db, None, "probe", "probe", 100);
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER corrupt_retry AFTER UPDATE ON events
+        WHEN NEW.status='pending' BEGIN UPDATE events SET payload_json=X'FF' WHERE id=NEW.id; END;",
+        )
+        .unwrap();
+    let handler = Arc::new(RecordingHandler::new(
+        &["probe"],
+        HandlerOutcome::Retry {
+            after_secs: 1,
+            reason: "retry".into(),
+        },
+    ));
+    let d = dispatcher_with(db, vec![handler], DispatcherConfig::default());
+    let r = d.tick(100).await.unwrap();
+    assert_eq!(r.retried, 0);
+    assert_eq!(r.retry_inspection_errors, 1);
+}
+
+#[tokio::test]
+async fn standalone_fatal_tick_redacts_store_error() {
+    let (_dir, db) = test_db();
+    let d = dispatcher_with(db.clone(), vec![], DispatcherConfig::default());
+    db.lock()
+        .unwrap()
+        .execute_batch("DROP TABLE events")
+        .unwrap();
+    let (_tx, rx) = watch::channel(false);
+    let err = tokio::time::timeout(Duration::from_secs(2), d.run_checked(rx))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.to_string(), "dispatcher tick failed");
+}
+
+#[tokio::test]
+async fn deferred_and_claimed_are_distinct_from_committed_success() {
+    let (_dir, db) = test_db();
+    let id = enqueue(&db, None, "probe", "probe", 100);
+    let h = Arc::new(RecordingHandler::new(&["probe"], HandlerOutcome::Deferred));
+    let d = dispatcher_with(db.clone(), vec![h], DispatcherConfig::default());
+    assert_eq!(
+        d.tick(100).await.unwrap(),
+        DispatchReport {
+            claimed: 1,
+            deferred: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(db.get_event(id).unwrap().unwrap().status, "claimed");
+}
+
+#[test]
+fn transition_faults_bound_the_poll_rate_without_shortening_long_polls() {
+    for report in [
+        DispatchReport {
+            transition_errors: 1,
+            ..Default::default()
+        },
+        DispatchReport {
+            retry_inspection_errors: 1,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(report.poll_delay(Duration::ZERO), Duration::from_secs(1));
+        assert_eq!(
+            report.poll_delay(Duration::from_secs(9)),
+            Duration::from_secs(9)
+        );
+    }
 }
