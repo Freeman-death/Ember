@@ -5,3 +5,5 @@
 
 pub mod env;
 pub mod process;
+
+pub(crate) mod text;

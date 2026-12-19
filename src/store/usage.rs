@@ -22,8 +22,7 @@ impl Db {
             v.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
         }
         let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        conn.prepare_cached("INSERT INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")?.execute(
             params![
                 thread_id,
                 ord,
@@ -106,15 +105,11 @@ impl Db {
         }
     }
 
-    fn usage_totals_where(
-        &self,
-        where_sql: &str,
-        thread_id: Option<&str>,
-    ) -> Result<UsageTotals, SqliteStoreError> {
+    fn usage_totals_where(&self, thread_id: Option<&str>) -> Result<UsageTotals, SqliteStoreError> {
         let conn = self.lock()?;
-        let sql = format!(
-            "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), SUM(cost_usd) FROM message_usage {where_sql}"
-        );
+        const TOTALS: &str = "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), SUM(cost_usd) FROM message_usage";
+        static THREAD: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| format!("{TOTALS} WHERE thread_id=?1"));
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -127,8 +122,10 @@ impl Db {
             ))
         };
         let row = match thread_id {
-            Some(tid) => conn.query_row(&sql, params![tid], map_row),
-            None => conn.query_row(&sql, [], map_row),
+            Some(tid) => conn
+                .prepare_cached(&THREAD)?
+                .query_row(params![tid], map_row),
+            None => conn.prepare_cached(TOTALS)?.query_row([], map_row),
         }?;
         Ok(UsageTotals {
             api_calls: row.0,
@@ -144,19 +141,19 @@ impl Db {
     /// Global usage sums over all recorded calls. Historical messages
     /// recorded before usage persistence have no rows and contribute 0.
     pub fn usage_totals(&self) -> Result<UsageTotals, SqliteStoreError> {
-        self.usage_totals_where("", None)
+        self.usage_totals_where(None)
     }
 
     /// Usage sums for one thread.
     pub fn usage_for_thread(&self, thread_id: &str) -> Result<UsageTotals, SqliteStoreError> {
-        self.usage_totals_where("WHERE thread_id=?1", Some(thread_id))
+        self.usage_totals_where(Some(thread_id))
     }
 
     /// Per-model usage sums (all calls), busiest first.
     pub fn usage_by_model(&self) -> Result<Vec<ModelUsage>, SqliteStoreError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT COALESCE(model,''), COUNT(*), COUNT(DISTINCT thread_id), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), SUM(cost_usd) FROM message_usage GROUP BY model ORDER BY COALESCE(SUM(input_tokens),0)+COALESCE(SUM(output_tokens),0) DESC, model ASC",
             )
             ?;
@@ -185,7 +182,7 @@ impl Db {
     pub fn usage_by_day(&self, since: f64) -> Result<Vec<DayUsage>, SqliteStoreError> {
         let conn = self.lock()?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT CAST(created_at/86400.0 AS INTEGER), COUNT(*), COUNT(DISTINCT thread_id), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), SUM(cost_usd) FROM message_usage WHERE created_at>=?1 GROUP BY 1 ORDER BY 1 ASC",
             )
             ?;

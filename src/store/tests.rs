@@ -80,6 +80,33 @@ fn open_test_db() -> (tempfile::TempDir, Db) {
     (dir, db)
 }
 
+#[test]
+fn db_open_enforces_workflow_edge_destination_fk() {
+    let (_dir, db) = open_test_db();
+    let conn = db.lock().expect("store connection");
+    conn.execute_batch(
+        "INSERT INTO workflow_defs (def_id, name, created_at) VALUES ('pilot', 'Pilot', 10);
+         INSERT INTO workflow_def_versions (def_id, version, status, created_at)
+             VALUES ('pilot', 1, 'draft', 11);
+         INSERT INTO workflow_nodes (def_id, version, node_key, kind)
+             VALUES ('pilot', 1, 'start', 'start');",
+    )
+    .expect("valid source node and version");
+    let err = conn
+        .execute(
+            "INSERT INTO workflow_edges (def_id, version, edge_id, from_node, to_node)
+                 VALUES ('pilot', 1, 'go', 'start', 'missing')",
+            [],
+        )
+        .expect_err("missing destination");
+    assert_eq!(
+        err.sqlite_error()
+            .expect("SQLite constraint error")
+            .extended_code,
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    );
+}
+
 async fn spawn_child(
     conv: &SqliteConversationStore,
     parent: &str,
@@ -654,6 +681,137 @@ fn event_enqueue_dedups_by_key_including_after_claim() {
     assert_eq!(row2.max_attempts, 2);
 }
 
+fn new_test_webhook_event(tenant: &str, dedup_key: &str, now: i64) -> NewEvent {
+    NewEvent::new(
+        None,
+        WEBHOOK_CALLBACK_KIND,
+        format!(r#"{{"tenant":"{tenant}","source":"callback","payload":{{}}}}"#),
+        dedup_key,
+        now,
+    )
+}
+
+fn enqueue_webhook_inserted(db: &Db, event: &NewEvent) -> i64 {
+    let id = match db.enqueue_webhook_event(event).expect("enqueue webhook") {
+        WebhookEnqueueResult::Inserted(id) => Some(id),
+        WebhookEnqueueResult::Duplicate | WebhookEnqueueResult::Conflict => None,
+    };
+    id.expect("expected a new webhook event")
+}
+
+#[test]
+fn event_enqueue_uses_configured_max_attempts() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "store::tests::event_max_attempts_child",
+            "--ignored",
+        ])
+        .env("EMBER_EVENT_MAX_ATTEMPTS", "3")
+        .output()
+        .expect("run event enqueue test in a subprocess");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+#[test]
+#[ignore = "run by event_enqueue_uses_configured_max_attempts with an isolated environment"]
+fn event_max_attempts_child() {
+    let (_dir, db) = open_test_db();
+
+    let mut event = new_test_event("configured-event", 100);
+    let id = enqueue_inserted(&db, &event);
+    let mut webhook = new_test_webhook_event("staging", "configured-webhook", 100);
+    let webhook_id = enqueue_webhook_inserted(&db, &webhook);
+    for id in [id, webhook_id] {
+        assert_eq!(
+            db.get_event(id)
+                .expect("get event")
+                .expect("row")
+                .max_attempts,
+            3
+        );
+    }
+
+    event.max_attempts = Some(2);
+    webhook.max_attempts = Some(2);
+    assert_eq!(
+        db.enqueue_event(&event).expect("replay"),
+        EnqueueResult::Duplicate
+    );
+    assert_eq!(
+        db.enqueue_webhook_event(&webhook).expect("replay webhook"),
+        WebhookEnqueueResult::Duplicate
+    );
+    for id in [id, webhook_id] {
+        assert_eq!(
+            db.get_event(id)
+                .expect("get event")
+                .expect("row")
+                .max_attempts,
+            3
+        );
+    }
+
+    event.dedup_key = "explicit-event".into();
+    webhook.dedup_key = "explicit-webhook".into();
+    let explicit_id = enqueue_inserted(&db, &event);
+    let explicit_webhook_id = enqueue_webhook_inserted(&db, &webhook);
+    for id in [explicit_id, explicit_webhook_id] {
+        assert_eq!(
+            db.get_event(id)
+                .expect("get event")
+                .expect("row")
+                .max_attempts,
+            2
+        );
+    }
+    assert_eq!(event_count(&db), 4);
+}
+
+#[test]
+fn event_webhook_enqueue_distinguishes_duplicate_and_cross_tenant_conflict() {
+    let (_dir, db) = open_test_db();
+    let ev = new_test_webhook_event("staging", "cb-1", 100);
+    assert!(matches!(
+        db.enqueue_webhook_event(&ev).expect("insert"),
+        WebhookEnqueueResult::Inserted(_)
+    ));
+    // Same key + same tenant: duplicate, still one row.
+    assert_eq!(
+        db.enqueue_webhook_event(&ev).expect("dup"),
+        WebhookEnqueueResult::Duplicate
+    );
+    assert_eq!(event_count(&db), 1);
+    // Same key under another tenant: conflict, original row kept.
+    let other = new_test_webhook_event("production", "cb-1", 101);
+    assert_eq!(
+        db.enqueue_webhook_event(&other).expect("conflict"),
+        WebhookEnqueueResult::Conflict
+    );
+    assert_eq!(event_count(&db), 1);
+    // A payload with no tenant string is a contract error.
+    let mut no_tenant = new_test_webhook_event("staging", "cb-2", 102);
+    no_tenant.payload_json = "{}".to_string();
+    assert!(db.enqueue_webhook_event(&no_tenant).is_err());
+    assert_eq!(event_count(&db), 1);
+    // Listing helpers see only webhook kinds.
+    assert!(matches!(
+        db.enqueue_webhook_event(&new_test_webhook_event("staging", "cb-3", 103))
+            .expect("second"),
+        WebhookEnqueueResult::Inserted(_)
+    ));
+    assert_eq!(db.count_webhook_events().expect("count"), 2);
+    assert_eq!(
+        db.webhook_dedup_keys(1000).expect("keys"),
+        vec!["cb-1".to_string(), "cb-3".to_string()]
+    );
+}
+
 #[test]
 fn event_claim_only_due_pending_respects_limit_and_stamps_lease() {
     let (_dir, db) = open_test_db();
@@ -973,3 +1131,197 @@ fn event_pause_flags_default_off_and_are_per_run() {
     db.set_global_paused(false).expect("resume global");
     assert!(!db.is_global_paused().expect("global resumed"));
 }
+
+#[test]
+fn newest_event_window_is_scoped_before_limit_and_follow_pages_forward() {
+    let (_dir, db) = open_test_db();
+    let tail = |run, limit| {
+        db.list_events(run, limit)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>()
+    };
+    assert!(tail(None, 2).is_empty());
+    for i in 1..=5 {
+        let mut event = new_test_event(&format!("tail{i}"), 100);
+        event.run_id = Some(if i % 2 == 1 { "a" } else { "b" }.into());
+        enqueue_inserted(&db, &event);
+    }
+    assert!(tail(None, 0).is_empty());
+    assert_eq!(tail(None, 5), [1, 2, 3, 4, 5]);
+    assert_eq!(tail(None, 4), [2, 3, 4, 5]);
+    assert_eq!(tail(Some("a"), 2), [3, 5]);
+    assert_eq!(tail(Some("b"), 2), [2, 4]);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let page = db
+            .list_events_after(None, ids.last().copied().unwrap_or(0), 2)
+            .unwrap();
+        ids.extend(page.into_iter().map(|e| e.id));
+    }
+    assert_eq!(ids, [1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn workflow_pause_uses_status_and_allows_settlement_without_starts() {
+    let (_dir, db) = open_test_db();
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO workflow_defs (def_id,name,created_at) VALUES ('d','d',1);
+         INSERT INTO workflow_def_versions (def_id,version,status,created_at)
+             VALUES ('d',1,'draft',1);
+         INSERT INTO workflow_nodes (def_id,version,node_key,kind) VALUES ('d',1,'s','start');
+         INSERT INTO runs (run_id,def_id,def_version,status,created_by,created_at,updated_at)
+             VALUES ('r','d',1,'waiting_input','test',1,1);
+         INSERT INTO node_runs (run_id,def_id,def_version,node_key,attempt,status)
+             VALUES ('r','d',1,'s',1,'awaiting_continue');",
+        )
+        .unwrap();
+    db.set_run_paused("r", true).unwrap();
+    assert_eq!(db.get_daemon_state("run_paused:r").unwrap(), None);
+    assert_eq!(db.paused_runs().unwrap(), ["r"]);
+    assert!(db.is_run_paused("r").unwrap());
+    for kind in ["node.ready", "node.completed", "user.command"] {
+        db.enqueue_event(&NewEvent::new(Some("r".into()), kind, "{}", kind, 1))
+            .unwrap();
+    }
+    let (claimed, skipped) = db.claim_eligible(3, 2, 30, |_| true).unwrap();
+    assert_eq!(skipped, 1);
+    assert_eq!(
+        claimed.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        ["node.completed", "user.command"]
+    );
+    db.set_daemon_state("run_paused:r", "1").unwrap();
+    db.set_run_paused("r", false).unwrap();
+    assert_eq!(
+        db.get_run("r").unwrap().unwrap().status,
+        super::runs::RunStatus::WaitingInput
+    );
+    assert_eq!(
+        db.get_daemon_state("run_paused:r").unwrap().as_deref(),
+        Some("1")
+    );
+    assert!(!db.is_run_paused("r").unwrap());
+    assert!(db.paused_runs().unwrap().is_empty());
+}
+
+#[test]
+fn socket_resume_cannot_bypass_wall_clock_limit() {
+    let (_dir, db) = open_test_db();
+    db.lock().unwrap().execute_batch(
+        r#"INSERT INTO workflow_defs (def_id,name,created_at) VALUES ('d','d',1);
+         INSERT INTO workflow_def_versions (def_id,version,status,created_at)
+             VALUES ('d',1,'draft',1);
+         INSERT INTO runs (run_id,def_id,def_version,status,created_by,created_at,updated_at,settings_json)
+             VALUES ('r','d',1,'paused','test',1,1,'{"max_wall_clock":1}');"#,
+    ).unwrap();
+    assert_eq!(db.apply_run_pause("r", false).unwrap(), Some(true));
+    assert!(db.is_run_paused("r").unwrap());
+    assert_eq!(db.get_daemon_state("run_paused:r").unwrap(), None);
+}
+
+#[tokio::test]
+async fn workflow_pause_after_claim_preserves_ready_for_resume() {
+    let (_dir, db) = open_test_db();
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO workflow_defs (def_id,name,created_at) VALUES ('d','d',1);
+         INSERT INTO workflow_def_versions (def_id,version,status,created_at)
+             VALUES ('d',1,'draft',1);
+         INSERT INTO workflow_nodes (def_id,version,node_key,kind) VALUES ('d',1,'s','start');
+         INSERT INTO runs (run_id,def_id,def_version,status,created_by,created_at,updated_at)
+             VALUES ('r','d',1,'running','test',1,1);
+         INSERT INTO node_runs (run_id,def_id,def_version,node_key,attempt,status)
+             VALUES ('r','d',1,'s',1,'ready');",
+        )
+        .unwrap();
+    db.enqueue_event(&NewEvent::new(
+        Some("r".into()),
+        "node.ready",
+        r#"{"node_key":"s","branch_id":"main","attempt":1}"#,
+        "start",
+        1,
+    ))
+    .unwrap();
+    let id = db.claim_batch(1, 2, 30).unwrap()[0].id;
+    db.set_run_paused("r", true).unwrap();
+    db.dispatch_workflow_ready(id, 3).await.unwrap();
+    db.set_run_paused("r", false).unwrap();
+    let claimed = db.claim_batch(1, 4, 30).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, id);
+    assert_eq!(claimed[0].attempts, 0);
+    assert_eq!(db.list_node_runs("r").unwrap()[0].started_at, None);
+}
+
+#[test]
+fn open_sets_cache_and_temp_storage_without_changing_sync() {
+    let (_dir, db) = open_test_db();
+    let conn = db.lock().expect("connection");
+    let pragma = |name| {
+        conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+            .expect("pragma")
+    };
+    assert_eq!(pragma("synchronous"), 2);
+    assert_eq!(pragma("cache_size"), -16000);
+    assert_eq!(pragma("temp_store"), 2);
+}
+
+#[test]
+fn dispatcher_prepares_without_claiming() {
+    use crate::dispatcher::{Dispatcher, DispatcherConfig, HandlerRegistry};
+    use rusqlite::StatementStatus;
+
+    let (_dir, db) = open_test_db();
+    let id = enqueue_inserted(&db, &NewEvent::new(None, "test", "{}", "warm", 1));
+    // A one-slot cache evicts this executed probe when another statement is cached.
+    let probe_runs = || {
+        let conn = db.lock().unwrap();
+        let stmt = conn.prepare_cached("SELECT 1").unwrap();
+        stmt.get_status(StatementStatus::Run)
+    };
+    {
+        let conn = db.lock().unwrap();
+        conn.set_prepared_statement_cache_capacity(1);
+        conn.prepare_cached("SELECT 1")
+            .unwrap()
+            .query_row([], |_| Ok(()))
+            .unwrap();
+    }
+    assert_eq!(probe_runs(), 1);
+    let before = db.get_event(id).unwrap();
+    assert_eq!(probe_runs(), 1);
+    let dispatcher = Dispatcher::new(
+        db.clone(),
+        HandlerRegistry::new(),
+        DispatcherConfig::default(),
+    );
+    assert!(dispatcher.claim_prewarmed);
+    assert_eq!(probe_runs(), 0);
+    assert_eq!(db.get_event(id).unwrap(), before);
+    assert_eq!(db.claim_batch(8, 1, 60).unwrap()[0].id, id);
+}
+
+#[test]
+fn dispatcher_skips_busy_connection_and_defers_claim_errors() {
+    use crate::dispatcher::{Dispatcher, DispatcherConfig, HandlerRegistry};
+    let (_dir, db) = open_test_db();
+    let build = || {
+        Dispatcher::new(
+            db.clone(),
+            HandlerRegistry::new(),
+            DispatcherConfig::default(),
+        )
+    };
+    let conn = db.lock().unwrap();
+    assert!(!build().claim_prewarmed);
+    conn.execute_batch("DROP TABLE events").unwrap();
+    drop(conn);
+    assert!(!build().claim_prewarmed);
+    assert!(db.claim_batch(8, 1, 60).is_err());
+}
+
+mod storage_faults;

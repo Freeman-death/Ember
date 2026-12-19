@@ -1,0 +1,7 @@
+version: 1
+tasks:
+  - routing
+  - rework
+  - budget
+  - pause
+  - gate

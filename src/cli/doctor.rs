@@ -1,4 +1,4 @@
-use ember::config::{resolve_openrouter_key, AppConfig};
+use ember::config::{home_dir, resolve_openrouter_key, AppConfig};
 use ember::provider::openrouter::OpenRouterProvider;
 use ember::provider::{ProviderRegistry, FAKE_PROVIDER_ID, OPENROUTER_PROVIDER_ID};
 use std::sync::Arc;
@@ -99,6 +99,16 @@ pub(crate) async fn run_doctor(
         None => println!(
             "  openrouter_key: absent (live OpenRouter calls will fail; --fake works offline)"
         ),
+    }
+    // T17 step 1: guided deprecation path. Warns only when a Hermes file
+    // would previously have been used (no Ember-native key/skills, but
+    // Hermes ones exist). Hints never contain any secret value.
+    let ember_skills_present =
+        !ember::skills::discover_skills(std::slice::from_ref(&config.user_skills_dir)).is_empty();
+    for hint in
+        ember::import_hermes::deprecation_hints(&home_dir(), key.is_some(), ember_skills_present)
+    {
+        println!("  {hint}");
     }
     println!("  permission_mode: {}", config.permission_mode);
     println!("  fake_model: {}", config.fake_model);

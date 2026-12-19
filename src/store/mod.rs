@@ -16,29 +16,40 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod agent_profiles;
 pub mod errors;
 pub mod events;
 pub mod jobs;
+mod legacy_command;
 pub mod memory;
 pub mod messages;
+pub mod roles;
+pub mod runs;
 pub mod scopes;
 pub mod skills;
+mod snapshot_sources;
 pub mod threads;
 pub mod usage;
 pub mod workflow;
+pub mod workflow_defs;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use agent_profiles::agent_profile_on_connection;
+pub use agent_profiles::{AgentProfile, DEFAULT_AGENT_PROFILE_ID};
 pub use errors::SqliteStoreError;
 pub use events::{
     configured_event_lease_secs, configured_event_max_attempts, event_lease_secs_setting,
     event_max_attempts_setting, event_retry_available_at, event_retry_backoff_secs, EnqueueResult,
-    EventRecord, NewEvent, DEFAULT_EVENT_LEASE_SECS, DEFAULT_EVENT_MAX_ATTEMPTS,
-    EVENT_BACKOFF_BASE_SECS, EVENT_BACKOFF_MAX_SECS, EVENT_STATUS_CLAIMED, EVENT_STATUS_DEAD,
-    EVENT_STATUS_DONE, EVENT_STATUS_FAILED, EVENT_STATUS_PENDING,
+    EventRecord, EventStatusCounts, NewEvent, WebhookEnqueueResult, DEFAULT_EVENT_LEASE_SECS,
+    DEFAULT_EVENT_MAX_ATTEMPTS, EVENT_BACKOFF_BASE_SECS, EVENT_BACKOFF_MAX_SECS,
+    EVENT_STATUS_CLAIMED, EVENT_STATUS_DEAD, EVENT_STATUS_DONE, EVENT_STATUS_FAILED,
+    EVENT_STATUS_PENDING, WEBHOOK_CALLBACK_KIND, WEBHOOK_TELEGRAM_KIND,
 };
 pub use messages::{SqliteConversationStore, SqliteStateStore};
+pub use roles::AgentRoleRecord;
+pub(crate) use snapshot_sources::SnapshotDbSources;
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -123,6 +134,10 @@ pub const MAX_PENDING_USAGE_PER_THREAD: usize = 64;
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     pub path: std::path::PathBuf,
+    pub(crate) command_slots: Option<Arc<tokio::sync::Semaphore>>,
+    pub(crate) command_data_path: Option<std::path::PathBuf>,
+    pub(crate) command_workspace: Option<Arc<(cap_std::fs::Dir, cap_std::fs::Dir)>>,
+    root_history: Arc<std::sync::OnceLock<messages::RootHistory>>,
     /// Provider usage captured at `StreamChunk::Final`, keyed by thread,
     /// waiting for the assistant message insert that owns its `ord`.
     /// Peeked by `append_messages`, consumed from the head only after the
@@ -183,6 +198,52 @@ pub struct SkillRecord {
     pub path: String,
     pub description: String,
     pub body_hash: String,
+}
+
+/// Schema records for T02. JSON fields retain their stored representation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowDefRecord {
+    pub def_id: String,
+    pub name: String,
+    pub description: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowDefVersionRecord {
+    pub def_id: String,
+    pub version: i64,
+    pub status: String,
+    pub input_schema_json: Option<String>,
+    pub settings_json: String,
+    pub created_at: i64,
+    pub published_at: Option<i64>,
+    pub checksum: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowNodeRecord {
+    pub def_id: String,
+    pub version: i64,
+    pub node_key: String,
+    pub kind: String,
+    pub label: String,
+    pub config_json: String,
+    pub break_before: bool,
+    pub pos_x: Option<f64>,
+    pub pos_y: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowEdgeRecord {
+    pub def_id: String,
+    pub version: i64,
+    pub edge_id: String,
+    pub from_node: String,
+    pub from_port: String,
+    pub to_node: String,
+    pub max_traversals: Option<i64>,
+    pub on_exhausted: Option<String>,
 }
 
 /// One P2 workflow run (app or service). `artifact_revision` is the
@@ -268,6 +329,22 @@ pub struct ExternalActionRecord {
 }
 
 impl Db {
+    /// Enable trusted workflow definitions on this handle and its future clones.
+    /// Both directories come from the host, never from event or graph input.
+    pub fn with_command_workspace(
+        mut self,
+        workspace: &Path,
+        data_dir: &Path,
+    ) -> std::io::Result<Self> {
+        use cap_std::{ambient_authority, fs::Dir};
+        self.command_data_path = Some(data_dir.canonicalize()?);
+        self.command_workspace = Some(Arc::new((
+            Dir::open_ambient_dir(workspace, ambient_authority())?,
+            Dir::open_ambient_dir(data_dir, ambient_authority())?,
+        )));
+        Ok(self)
+    }
+
     pub fn open(path: &Path) -> Result<Db, SqliteStoreError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| SqliteStoreError::CreateDir {
@@ -279,13 +356,21 @@ impl Db {
         })?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "cache_size", -16_000)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         // T00 Q4: numbered migrations (src/migrate.rs) replace the
         // former SCHEMA batch + ad-hoc ALTER/rebuild blocks. 0001 is
         // the old SCHEMA verbatim; 0002/0003 are the old ad-hoc repairs.
         crate::migrate::run(&mut conn)?;
+        crate::agent::roles::seed_roles(&mut conn)?;
         Ok(Db {
+            command_data_path: None,
+            command_workspace: None,
+            command_slots: None,
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
+            root_history: Arc::default(),
             pending_usage: Arc::new(Mutex::new(HashMap::new())),
         })
     }

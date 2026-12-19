@@ -28,7 +28,7 @@ fn golden(name: &str) -> Vec<String> {
 
 fn fixture_app(no_color: bool) -> (App, Arc<FakeClock>) {
     let clock = Arc::new(FakeClock::new());
-    let app = App::new(
+    let mut app = App::new(
         AppConfig {
             model_label: "deepseek/deepseek-chat".into(),
             context_limit: Some(128_000),
@@ -37,6 +37,7 @@ fn fixture_app(no_color: bool) -> (App, Arc<FakeClock>) {
         clock.clone(),
         no_color,
     );
+    app.set_viewport(120, 40);
     (app, clock)
 }
 
@@ -277,7 +278,7 @@ fn prompt_grows_to_five_lines_max() {
     // 5 input rows: hairlines at 24-1(bottom)-1(hair)-5(input) → row 16 first hairline.
     assert_eq!(got[16], "─".repeat(40));
     assert_eq!(got[22], "─".repeat(40));
-    assert_eq!(got[23], "deepseek/deepseek-chat · ctx ░░░░ 0%");
+    assert_eq!(got[23], "deepseek/deepseek-chat · ctx 0%");
 }
 
 #[test]
@@ -620,6 +621,7 @@ fn t4_tui_approver_audit_golden_and_overlong_deny() {
         app_clock,
         false,
     );
+    app.set_viewport(120, 40);
     let mut taken = None;
     for _ in 0..200 {
         if let Some(req) = slot.take_pending() {
@@ -821,9 +823,10 @@ fn m3_overlays_render_and_effects() {
     let got = rows(&render(&app, 80, 24));
     assert!(got.iter().any(|r| r.contains("fix the tests")), "{got:?}");
     assert!(
-        got.iter().any(|r| r.contains("restart")),
-        "honesty rule shown: {got:?}"
+        got.iter().any(|r| r.contains("enter open · esc close")),
+        "in-place session controls shown: {got:?}"
     );
+    assert_eq!(got.join("\n").matches("12 msgs").count(), 1);
     app.update_key(key(KeyCode::Down));
     let fx = app.update_key(key(KeyCode::Enter));
     assert_eq!(fx, vec![Effect::ResumeSession("ccccdddd-eeee".into())]);
@@ -934,4 +937,352 @@ fn t11_harness_contract_and_classic_removed() {
         combined.contains("unknown argument: --classic"),
         "expected unknown-argument rejection, got: {combined}"
     );
+}
+
+#[test]
+fn paste_multiline_unicode_waits_for_enter_and_sends_once() {
+    use ember::tui::AppInput;
+    let (mut app, _) = fixture_app(false);
+    let block = "  café\n東京\n🦀 end\n";
+    assert!(app
+        .update(AppInput::Paste("  café\r\n東京\r🦀 end\n".into()))
+        .is_empty());
+    assert_eq!(app.input(), block);
+    let screen = rows(&render(&app, 60, 18)).join("\n");
+    for marker in ["café", "東", "京", "end"] {
+        assert!(screen.contains(marker), "{screen}");
+    }
+    let effects = app.update_key(key(KeyCode::Enter));
+    assert!(matches!(effects.as_slice(), [Effect::SendPrompt(text)] if text == block));
+    let transcript = rows(&render(&app, 60, 18));
+    assert!(
+        transcript.windows(3).any(|lines| lines[0].contains("café")
+            && lines[1].contains('東')
+            && lines[2].contains("end")),
+        "{transcript:?}"
+    );
+    assert_eq!(app.input(), "");
+    assert!(app.update(AppInput::Paste("busy".into())).is_empty());
+    assert_eq!(app.input(), "");
+}
+
+#[test]
+fn paste_edits_at_cursor_and_cannot_answer_approval() {
+    use ember::tui::AppInput;
+    let (mut app, _) = fixture_app(false);
+    app.update_key(key(KeyCode::Char('界')));
+    app.update_key(key(KeyCode::Left));
+    assert!(app.update(AppInput::Paste("?é\n".into())).is_empty());
+    app.update_key(key(KeyCode::Char('!')));
+    assert_eq!(app.input(), "?é\n!界");
+    app.show_approval(approval_fixture());
+    assert!(app.update(AppInput::Paste("y\n".into())).is_empty());
+    assert!(app.approval_active());
+    assert!(matches!(
+        app.update_key(key(KeyCode::Esc)).as_slice(),
+        [Effect::ApprovalDecision(false)]
+    ));
+    app.update_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+    assert!(app.overlay_is_model());
+    assert!(app.update(AppInput::Paste("overlay".into())).is_empty());
+    assert_eq!(app.input(), "?é\n!界");
+}
+
+#[test]
+fn paste_multiline_slash_text_is_literal_and_control_codes_are_inert() {
+    use ember::tui::AppInput;
+    let (mut app, _) = fixture_app(false);
+    assert!(app
+        .update(AppInput::Paste("/quit\n\tcode\x03\x1b".into()))
+        .is_empty());
+    let effects = app.update_key(key(KeyCode::Enter));
+    assert!(matches!(effects.as_slice(), [Effect::SendPrompt(text)] if text == "/quit\n\tcode"));
+}
+
+#[test]
+fn paste_cursor_tracks_trailing_newline_and_edits() {
+    use ember::tui::{render::cursor_position, AppInput};
+    let (mut app, _) = fixture_app(false);
+    app.update(AppInput::Paste("  café\n東京\n🦀 end\n".into()));
+    let area = render(&app, 60, 18).area;
+    assert_eq!(cursor_position(&app, area), Some((2, 15)));
+    app.update_key(key(KeyCode::Backspace));
+    assert_eq!(cursor_position(&app, area), Some((8, 15)));
+    type_str(&mut app, "界");
+    assert_eq!(cursor_position(&app, area), Some((10, 15)));
+}
+
+#[test]
+fn paste_cursor_follows_wrapped_word_when_scrolling_back() {
+    use ember::tui::{render::cursor_position, AppInput};
+    let (mut app, _) = fixture_app(false);
+    app.update(AppInput::Paste("a\nb\nc\nd\n12345 hello\nf\ng".into()));
+    let screen = render(&app, 12, 18);
+    assert_eq!(cursor_position(&app, screen.area), Some((3, 15)));
+    assert_eq!(rows(&screen)[15], "  g");
+    for _ in 0..8 {
+        app.update_key(key(KeyCode::Left));
+    }
+    let screen = render(&app, 12, 18);
+    assert_eq!(rows(&screen)[15], "  hello");
+    assert_eq!(cursor_position(&app, screen.area), Some((3, 15)));
+    type_str(&mut app, "!");
+    assert_eq!(rows(&render(&app, 12, 18))[15], "  h!ello");
+    assert_eq!(cursor_position(&app, screen.area), Some((4, 15)));
+    app.update_key(key(KeyCode::Home));
+    assert_eq!(cursor_position(&app, screen.area), Some((2, 11)));
+    assert_eq!(rows(&render(&app, 12, 18))[11], "› a");
+}
+
+#[test]
+fn paste_user_transcript_keeps_muted_foreground() {
+    use ember::tui::AppInput;
+    for (text, expected) in [
+        ("hello", &["› hello"][..]),
+        ("first\nsecond", &["› first", "  second"]),
+        ("hello world", &["› hello", "world"]),
+        ("abcdefghijkl", &["›", "abcdefghij", "kl"]),
+    ] {
+        let (mut app, _) = fixture_app(false);
+        app.update(AppInput::Paste(text.into()));
+        app.update_key(key(KeyCode::Enter));
+        let screen = render(&app, 10, 18);
+        assert_eq!(&rows(&screen)[..expected.len()], expected);
+        for (y, line) in expected.iter().enumerate() {
+            for (x, ch) in line.chars().enumerate() {
+                if ch != ' ' {
+                    assert_eq!(
+                        screen[(x as u16, y as u16)].fg,
+                        Color::Rgb(176, 176, 176),
+                        "{text:?} at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paste_cursor_tracks_wide_character_across_hard_wrap_and_resize() {
+    use ember::tui::{render::cursor_position, AppInput};
+    let (mut app, _) = fixture_app(false);
+    app.update(AppInput::Paste("abc\n123456789界x".into()));
+    let narrow = render(&app, 12, 18);
+    assert_eq!(narrow[(2, 15)].symbol(), "界");
+    assert_eq!(cursor_position(&app, narrow.area), Some((5, 15)));
+    app.update_key(key(KeyCode::Left));
+    assert_eq!(cursor_position(&app, narrow.area), Some((4, 15)));
+    let wide = render(&app, 60, 18);
+    assert_eq!(cursor_position(&app, wide.area), Some((13, 15)));
+    assert_eq!(wide[(13, 15)].symbol(), "x");
+}
+
+#[test]
+fn issue_40_slash_prefix_tab_and_no_model_matches() {
+    let (mut app, _) = fixture_app(false);
+    type_str(&mut app, "/he");
+    assert_eq!(app.menu_matches().first(), Some(&"/help"));
+    assert!(app.update_key(key(KeyCode::Tab)).is_empty());
+    assert_eq!(app.input(), "/help");
+    assert!(!app.overlay_is_help());
+    app.update_key(key(KeyCode::Enter));
+    assert!(app.overlay_is_help());
+    app.update_key(key(KeyCode::Esc));
+    app.set_model_items(model_items());
+    submit(&mut app, "/model");
+    type_str(&mut app, "zzzzz");
+    let screen = rows(&render(&app, 36, 12)).join("\n");
+    assert!(screen.contains("No matches"));
+    assert!(!screen.contains("enter"));
+}
+
+#[test]
+fn issue_40_empty_composer_history_and_small_footer() {
+    let (mut app, _) = fixture_app(false);
+    let screen = rows(&render(&app, 36, 12)).join("\n");
+    assert!(screen.contains("Type a message"));
+    assert!(screen.contains("? help"));
+    submit(&mut app, "previous prompt");
+    app.update_ui(UiEvent::TurnFinished);
+    app.update_key(key(KeyCode::Up));
+    assert_eq!(app.input(), "previous prompt");
+    app.update_key(key(KeyCode::Down));
+    assert_eq!(app.input(), "");
+    type_str(&mut app, "draft");
+    app.update_key(key(KeyCode::Up));
+    assert_eq!(app.input(), "previous prompt");
+    app.update_key(key(KeyCode::Down));
+    assert_eq!(app.input(), "draft");
+}
+
+#[test]
+fn issue_40_job_status_uses_actual_label() {
+    let (mut app, _) = fixture_app(false);
+    app.update_ui(UiEvent::ToolCall {
+        name: "run_delayed_job".into(),
+        summary: r#"{"label":"proof","delay_secs":2}"#.into(),
+    });
+    assert!(rows(&render(&app, 60, 18))
+        .join("\n")
+        .contains("Waiting for job: proof"));
+}
+
+#[test]
+fn issue_40_approval_scrolls_and_resizing_preserves_deny() {
+    let (mut app, _) = fixture_app(false);
+    app.show_approval(ApprovalView {
+        tool: "run_delayed_job".into(),
+        summary: format!(
+            "run_delayed_job {{\"label\":\"{} review-end\"}}",
+            "x".repeat(200)
+        ),
+        ..approval_fixture()
+    });
+    app.set_viewport(36, 12);
+    let initial = rows(&render(&app, 36, 12)).join("\n");
+    assert!(initial.contains("y approve · n/esc deny"));
+    assert!(!initial.contains("path:"));
+    assert!(!initial.contains("review-end"));
+    for _ in 0..3 {
+        app.update_key(key(KeyCode::PageDown));
+    }
+    let scrolled = rows(&render(&app, 36, 12)).join("\n");
+    assert!(scrolled.contains("review-end"));
+    assert!(scrolled.contains("y approve · n/esc deny"));
+    app.set_viewport(20, 6);
+    assert!(rows(&render(&app, 20, 6))
+        .join("\n")
+        .contains("Terminal too small"));
+    assert!(app.update_key(key(KeyCode::Char('y'))).is_empty());
+    assert!(app.approval_active());
+    assert_eq!(
+        app.update_key(key(KeyCode::Esc)),
+        [Effect::ApprovalDecision(false)]
+    );
+}
+
+#[test]
+fn issue_40_usage_formats_utc_dates_without_changing_counts() {
+    let (mut app, _) = fixture_app(false);
+    app.set_usage_lines(vec![
+        "day -1: 1 calls · in 2 tok · out 3 tok".into(),
+        "day 11016: 4 calls · in 5 tok · out 6 tok".into(),
+    ]);
+    submit(&mut app, "/usage");
+    let screen = rows(&render(&app, 80, 24)).join("\n");
+    assert!(screen.contains("1969-12-31 UTC: 1 calls · in 2 tok · out 3 tok"));
+    assert!(screen.contains("2000-02-29 UTC: 4 calls · in 5 tok · out 6 tok"));
+}
+
+#[test]
+fn issue_40_provider_failure_restores_draft_and_cancel_releases_busy_state() {
+    let (mut app, _) = fixture_app(false);
+    submit(&mut app, "retry this");
+    app.update_ui(UiEvent::TurnFailed("Provider unavailable".into()));
+    assert!(!app.busy());
+    assert_eq!(app.input(), "retry this");
+    app.update_key(key(KeyCode::Enter));
+    assert_eq!(
+        app.update_key(ctrl_key(KeyCode::Char('c'))),
+        [Effect::Interrupt]
+    );
+    assert!(rows(&render(&app, 36, 12))
+        .join("\n")
+        .contains("Cancelling…"));
+    app.update_ui(UiEvent::TurnCancelled);
+    assert!(!app.busy());
+    assert!(rows(&render(&app, 36, 12)).join("\n").contains("Cancelled"));
+}
+
+#[test]
+fn issue_40_session_history_replaces_transcript_and_recall() {
+    let (mut app, _) = fixture_app(false);
+    submit(&mut app, "old conversation");
+    app.update_ui(UiEvent::TurnFinished);
+    app.update_ui(UiEvent::SessionHistory(vec![
+        ember::tui::HistoryMessage {
+            is_user: true,
+            text: "saved prompt".into(),
+        },
+        ember::tui::HistoryMessage {
+            is_user: false,
+            text: "saved reply".into(),
+        },
+    ]));
+    let restored = rows(&render(&app, 60, 18)).join("\n");
+    assert!(restored.contains("saved prompt"));
+    assert!(restored.contains("saved reply"));
+    assert!(!restored.contains("old conversation"));
+    app.update_key(key(KeyCode::Up));
+    assert_eq!(app.input(), "saved prompt");
+    app.update_key(key(KeyCode::Down));
+    assert!(app.input().is_empty());
+    app.update_ui(UiEvent::SessionHistory(Vec::new()));
+    assert_eq!(app.transcript_len(), 0);
+    assert!(app.input().is_empty());
+}
+
+#[test]
+fn issue_40_session_history_keeps_a_prompt_already_sent_to_that_session() {
+    let (mut app, _) = fixture_app(false);
+    assert_eq!(
+        submit(&mut app, "new prompt"),
+        [Effect::SendPrompt("new prompt".into())]
+    );
+    app.update_ui(UiEvent::SessionHistory(vec![ember::tui::HistoryMessage {
+        is_user: false,
+        text: "prior reply".into(),
+    }]));
+    let restored = rows(&render(&app, 60, 18)).join("\n");
+    assert!(restored.contains("prior reply"));
+    assert!(restored.contains("new prompt"));
+    assert!(app.busy());
+}
+
+#[test]
+fn issue_40_session_history_preserves_a_draft_typed_during_switch() {
+    let (mut app, _) = fixture_app(false);
+    assert_eq!(submit(&mut app, "/new"), [Effect::NewThread]);
+    type_str(&mut app, "new draft");
+    app.update_ui(UiEvent::SessionHistory(Vec::new()));
+    assert_eq!(app.input(), "new draft");
+    assert_eq!(app.transcript_len(), 0);
+}
+
+#[test]
+fn issue_40_enter_honors_selection_over_exact_command() {
+    let (mut app, _) = fixture_app(false);
+    app.set_skills_lines(vec!["demo skill".into()]);
+    type_str(&mut app, "/skill");
+    app.update_key(key(KeyCode::Down));
+    let menu = rows(&render(&app, 80, 24)).join("\n");
+    assert!(menu.contains("› /skills"));
+    app.update_key(key(KeyCode::Enter));
+    assert!(rows(&render(&app, 80, 24))
+        .join("\n")
+        .contains("demo skill"));
+}
+
+#[test]
+fn profile_picker_highlights_current_and_confirms_or_cancels() {
+    let (mut app, _) = fixture_app(false);
+    for confirm in [false, true] {
+        assert_eq!(submit(&mut app, "/profile"), vec![Effect::ListProfiles]);
+        app.update_ui(UiEvent::Profiles {
+            ids: vec!["default".into(), "focused".into()],
+            active: "focused".into(),
+        });
+        assert!(rows(&render(&app, 80, 24))
+            .iter()
+            .any(|line| line.contains("focused") && line.contains("active")));
+        if confirm {
+            app.update_key(key(KeyCode::Up));
+            assert_eq!(
+                app.update_key(key(KeyCode::Enter)),
+                vec![Effect::SwitchProfile("default".into())]
+            );
+        } else {
+            assert!(app.update_key(key(KeyCode::Esc)).is_empty());
+        }
+    }
 }

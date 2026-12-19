@@ -218,3 +218,10 @@ glyphs/layout identical. `s1-nocolor-80x24.txt` therefore equals S1 narrow
 Branch/worktree/SHA: per kanban completion handoff for t_71f20be7.
 **Ready for orchestrator → Mr Freeman design approval. No engineer card
 until approval lands; no PR (not requested), no merge, no deploy.**
+
+### v0.3.0 brand review
+
+S2 shows an answer already streaming. The waiting indicator disappears
+on first content, so S2 keeps its one-line metrics and hidden reasoning.
+S3 prefixes the tool question with ▲ (ASCII ^). The target stays on the
+next line, with full arguments and the deny controls still visible.

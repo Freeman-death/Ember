@@ -157,10 +157,7 @@ pub async fn reconcile_children_on_startup(
             eprintln!("[restart] reconciled open child {child_id} (stopped, parent notified)");
         }
     }
-    for (child_id, parent_id) in &closed_before {
-        if db.parent_report_delivered(parent_id, child_id)? {
-            continue;
-        }
+    for (child_id, parent_id) in &db.closed_children_missing_report(closed_before)? {
         let text = format!(
             "Child thread with ID {child_id} has shut down. Report from child thread: \
              (report lost when the previous session ended before it was delivered; \

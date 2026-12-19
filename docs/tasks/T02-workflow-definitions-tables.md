@@ -53,7 +53,12 @@ Execution (T03), node behaviours (T03/T04), editor UI (T16).
 
 ## Technical requirements
 
-### Schema (migration 0003)
+### Schema (migrations 0005 and 0006)
+
+Migration 0005 adds versioned workflow definitions, nodes, and edges.
+Migration 0006 rebuilds the edges table for both T02 preview schemas.
+See [the preview database upgrade steps](../../src/migrations/README.md#upgrading-a-t02-preview-database-pr-39-issue-41)
+for the supported checksums and backup-first recovery instructions.
 
 ```sql
 CREATE TABLE workflow_defs (
@@ -102,19 +107,110 @@ CREATE TABLE workflow_edges (
 | `agent` | run a workflow agent with a role (T05) | `ok`, `fail`, custom |
 | `command` | run a shell/native tool command, record evidence (T04) | `ok`, `fail` |
 | `gate` | wait for human approval / confirmation (channels T12) | `approved`, `rejected` |
-| `condition` | branch on an expression over outputs (`==`, `!=`, `in`, `exists`) | named |
+| `condition` | branch on an expression over outputs (`==`, `!=`, `in`, `exists`) | `true`, `false` |
 | `split` | fan out to N branches in parallel | each edge |
 | `foreach` | fan out over a list in outputs (e.g. tasks from a plan) | `item`, `done` |
 | `join` | wait for `all` / `any` / `n` inbound branches | `ok`, `fail` |
 | `notify` | send a message through channels (T12) | `ok` |
 | `end` | terminal: `succeeded`, `failed` or `escalated` | — |
 
+### Node configuration (v1)
+
+Each node uses a JSON object in `config_json`. The typed definition model
+rejects missing required fields, unknown fields, and incorrect field types
+with an error identifying the node. Optional fields are marked below.
+
+| kind | config fields |
+|---|---|
+| `start`, `split` | empty object |
+| `agent` | role name `role`, optional `brief_template`, `output_schema`, positive `timeout_secs` and custom port list `ports` |
+| `command` | command text `command` |
+| `gate` | approval message `prompt` |
+| `condition` | object `expression` with `op` and template reference `left`. Operators `==` and `!=` take a JSON `right` value, `in` takes a `right` array, and `exists` takes only `left` |
+| `foreach` | list template reference `items` |
+| `join` | object `wait_for` with `mode` of `all`, `any` or `n`. Mode `n` requires a positive integer `count` |
+| `notify` | message template `message` |
+| `end` | `outcome` of `succeeded`, `failed` or `escalated` |
+
+### Canonical JSON and checksum
+
+Canonical definitions encode the definition ID, name, description, version,
+input schema when present, settings, nodes, and edges in compact UTF-8 JSON
+with one trailing LF. An omitted input schema field represents an absent
+schema. Each node's `kind` and `config` are sibling fields. Lifecycle
+metadata (timestamps, status, and the stored checksum) is excluded.
+
+Object keys are sorted recursively by their string ordering. The node and
+edge arrays are sorted by node key and edge ID respectively. All other
+arrays preserve their order. Duplicate node keys, duplicate edge IDs,
+a mismatched definition ID, and non-finite editor coordinates are errors.
+Workflow definition JSON reads preserve floating-point round-trip
+precision and reject duplicate JSON object keys. Zero editor coordinates
+encode as `0.0` so a SQLite REAL readback preserves the canonical bytes.
+The checksum is lowercase hexadecimal SHA-256 of the canonical bytes,
+including the trailing LF.
+
 ### Validation rules
 
-Exactly one `start`; every node reachable; at least one `end`; every port
-used by a node kind has an edge or a declared default; `join` inbound count ≥
-2; cycles only via guarded edges (D4); template references resolve to nodes
-upstream; role names exist (T05) at publish time.
+A definition has exactly one `start`, at least one terminal `end`, unique
+node keys and edge IDs, and known endpoints. Every node must be reachable
+from `start` through ordinary or exhaustion routes.
+
+Port names are case-sensitive. Nodes with named ports must provide a route
+for each built-in or declared custom port, or a single fallback edge whose
+`from_port` is `default`. An explicit route takes precedence over the
+fallback. A fallback is invalid when every port already has an explicit
+route. `split` uses all outgoing edges as branches and requires at least
+one nonblank branch port. It has no fallback. `join` needs at least two
+ordinary inbound branches and its `n` cannot exceed their count. Multiple
+edges from a single predecessor count as one branch unless that
+predecessor is a `split`.
+
+A guarded edge supplies a positive `max_traversals` and a known
+`on_exhausted` node. To prove the graph has no unbounded cycle, the
+validator removes guarded ordinary routes and checks the remaining graph,
+including every exhaustion route, for cycles. The validator uses the
+limits supplied by the definition and does not read the environment.
+
+Text templates may interpolate `{{run.input.<path>}}` and
+`{{nodes.<key>.output.<path>}}`. Path segments use letters, digits,
+underscores or hyphens. A condition's left operand and a foreach list
+require a single reference. Node output sources must be strict
+predecessors on ordinary and exhaustion routes after dropping the
+guarded ordinary routes that participate in cycles. Condition right
+operands and output schemas are literal JSON. Foreach `item` scope belongs
+to the executor and agent cards (T03/T05). Agent roles are resolved through
+the caller's role catalog at publication.
+
+### Version lifecycle
+
+Creation writes the definition and draft version 1 together. An edit
+replaces the content of a draft in place. Editing a published version
+creates a draft one greater than the definition's highest version and
+leaves the published version unchanged. Editorial fields in a workflow
+definition's graph are part of the version. The shared definition ID,
+name, and description are set at creation because they contribute to
+each version's checksum.
+
+Draft writes check that node configurations can be read back without
+changing their content. Graphs may remain incomplete while in draft.
+
+Publication validates the stored draft against a preloaded set of
+available roles, computes its canonical checksum, and records that
+checksum with the publication time. Archiving changes a published
+version's status while preserving those values and its content.
+Archived versions cannot be edited or published. Each operation uses
+one SQLite write transaction, so failed writes leave the prior state
+intact and concurrent editors get distinct new version numbers.
+
+### Legacy seeds (migration 0008)
+
+Migration 0008 adds `legacy-app` and `legacy-service` as published
+version 1 definitions with canonical checksums. Their approval routes
+follow the exact stage keys and order from `stage_template()`. Each
+rejection routes to a failed end. Existing definitions with either ID
+are preserved, regardless of their versions. See
+[Workflow definitions](../WORKFLOWS.md#legacy-definitions).
 
 ### CLI
 
@@ -125,12 +221,12 @@ upstream; role names exist (T05) at publish time.
 1. Migration + `src/workflow/def.rs` model types, kind enum, config structs.
 2. Canonical serialization + checksum (sorted keys) for publish.
 3. Validator (graph algorithms: reachability, Tarjan SCC for cycle detection).
-4. YAML/JSON import/export (`serde_yaml`).
+4. YAML/JSON import/export (`serde-saphyr` for the YAML adapter).
 5. Seed: convert `app` and `service` to definitions (`feature-dev` is a new
    richer seed: start → architect → gate(plan confirm) → foreach(tasks) →
    engineer → qa → join → review → gate(release) → end).
 6. CLI + docs (`docs/WORKFLOWS.md` with the YAML format).
-7. Mark `stage_template()` deprecated; T04 removes it.
+7. Keep `stage_template()` operational until T04 removes it.
 
 ## Acceptance tests
 

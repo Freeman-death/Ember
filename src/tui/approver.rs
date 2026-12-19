@@ -91,7 +91,10 @@ impl ApprovalSlot {
         self.ready.notify_all();
     }
 
-    fn ask(&self, request: ApprovalRequest) -> Decision {
+    /// Bridged ask (slice 6 client mode): publish a request built by
+    /// another transport and block for the UI's decision. Returns
+    /// `Deny` when closed (fail-closed).
+    pub fn ask(&self, request: ApprovalRequest) -> Decision {
         let mut g = self.lock();
         if g.closed {
             return Decision::Deny;
@@ -155,13 +158,27 @@ impl TuiApprover {
 }
 
 impl Approver for TuiApprover {
+    fn interactive(&self) -> Option<Box<dyn Approver>> {
+        if self.mode != "deny" {
+            Some(Box::new(Self {
+                mode: "ask".into(),
+                audit_path: self.audit_path.clone(),
+                slot: self.slot.clone(),
+            }))
+        } else {
+            None
+        }
+    }
+
     fn approve(&self, tool: &str, summary: &str) -> Decision {
         let decision = match self.mode_decision() {
             Some(d) => d,
             None => self.ask_decision(tool, summary, crate::approver::args_hash(tool, summary)),
         };
         if let Some(path) = &self.audit_path {
-            write_audit(path, tool, summary, decision);
+            if write_audit(path, tool, summary, decision).is_err() {
+                return Decision::Deny;
+            }
         }
         decision
     }
@@ -193,7 +210,9 @@ impl Approver for TuiApprover {
             }
         };
         if let Some(path) = &self.audit_path {
-            write_audit_bound(path, tool, summary, thread_id, tool_call_id, decision);
+            if write_audit_bound(path, tool, summary, thread_id, tool_call_id, decision).is_err() {
+                return Decision::Deny;
+            }
         }
         decision
     }

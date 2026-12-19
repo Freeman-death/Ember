@@ -7,11 +7,15 @@ use crate::tui::app::{ModelItem, ModelPicker};
 use super::palette::Palette;
 use super::put_line;
 
-fn model_header_line(pal: Palette) -> Line<'static> {
+fn model_header_line(pal: Palette, has_matches: bool) -> Line<'static> {
     Line::from(vec![
         Span::styled("/model".to_string(), pal.white_bold()),
         Span::styled(
-            "   type to filter · enter select · esc cancel".to_string(),
+            if has_matches {
+                "   type to filter · enter select · esc cancel"
+            } else {
+                "   type to filter"
+            },
             pal.muted(),
         ),
     ])
@@ -47,7 +51,13 @@ pub(super) fn render_model(buf: &mut Buffer, area: Rect, pal: Palette, picker: &
     if area.height == 0 {
         return;
     }
-    put_line(buf, area.x, area.y, area.width, &model_header_line(pal));
+    put_line(
+        buf,
+        area.x,
+        area.y,
+        area.width,
+        &model_header_line(pal, !picker.filtered.is_empty()),
+    );
     if area.height > 1 {
         put_line(
             buf,
@@ -59,6 +69,15 @@ pub(super) fn render_model(buf: &mut Buffer, area: Rect, pal: Palette, picker: &
     }
     let body_h = area.height.saturating_sub(3) as usize; // header, filter, foot
     let total = picker.filtered.len();
+    if total == 0 && body_h > 0 {
+        put_line(
+            buf,
+            area.x,
+            area.y + 2,
+            area.width,
+            &Line::from(Span::styled("No matches", pal.muted())),
+        );
+    }
     let start = if total > body_h && body_h > 0 {
         picker.selected.min(total - body_h)
     } else {
@@ -75,7 +94,9 @@ pub(super) fn render_model(buf: &mut Buffer, area: Rect, pal: Palette, picker: &
             &line,
         );
     }
-    let foot = if area.width >= 100 {
+    let foot = if total == 0 {
+        "esc cancel"
+    } else if area.width >= 100 {
         "enter persist · esc cancel (no change)"
     } else {
         "enter persist · esc cancel"

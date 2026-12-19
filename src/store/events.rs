@@ -29,10 +29,7 @@
 //!                                              lease cleared (terminal, no retry)
 //! release_claimed_event:
 //!                     claimed    -> pending    lease cleared, attempts and
-//!                                              available_at unchanged (the
-//!                                              dispatcher's pause skip: a
-//!                                              paused run's event goes back
-//!                                              exactly as it was)
+//!                                              available_at unchanged
 //! reclaim_expired_leases:
 //!                     claimed    -> pending    when lease_until <= now,
 //!                                              lease cleared, attempts unchanged
@@ -49,6 +46,10 @@
 
 use super::{Db, SqliteStoreError};
 use rusqlite::{params, OptionalExtension};
+
+mod enqueue;
+mod pause;
+pub(super) use enqueue::enqueue_event_on;
 
 pub const EVENT_STATUS_PENDING: &str = "pending";
 pub const EVENT_STATUS_CLAIMED: &str = "claimed";
@@ -85,7 +86,7 @@ pub struct EventRecord {
 }
 
 /// A not-yet-persisted event. `available_at: None` means "due at
-/// `created_at`"; `max_attempts: None` means the card default (5).
+/// `created_at`"; `max_attempts: None` uses the configured limit (default 5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewEvent {
     pub run_id: Option<String>,
@@ -125,6 +126,23 @@ impl NewEvent {
 pub enum EnqueueResult {
     Inserted(i64),
     Duplicate,
+}
+
+/// Event kind for an authenticated ingress callback (T01 slice 7).
+pub const WEBHOOK_CALLBACK_KIND: &str = "webhook.callback";
+/// Event kind for a Telegram webhook delivery (T01 slice 7).
+pub const WEBHOOK_TELEGRAM_KIND: &str = "webhook.telegram";
+
+/// Outcome of [`Db::enqueue_webhook_event`]: the slice-7
+/// tenant-aware enqueue. Same dedup key + same tenant is a
+/// `Duplicate`; same key under a different tenant is a `Conflict`
+/// (the legacy ledger's semantics, which plain `INSERT OR IGNORE`
+/// cannot distinguish).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebhookEnqueueResult {
+    Inserted(i64),
+    Duplicate,
+    Conflict,
 }
 
 /// Retry backoff in seconds: `min(2^attempts * 5s, 10min)` where
@@ -182,6 +200,26 @@ const EVENT_COLUMNS: &str = "id, run_id, kind, payload_json, dedup_key, status, 
      attempts, max_attempts, available_at, claimed_at, lease_until, last_error, \
      created_at, done_at";
 
+static CLAIM_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2 \
+         WHERE id IN (\
+             SELECT id FROM events \
+             WHERE status='pending' AND available_at<=?1 \
+             ORDER BY available_at ASC, id ASC LIMIT ?3\
+         ) \
+         RETURNING {EVENT_COLUMNS}"
+    )
+});
+
+/// Prepare without stepping. A busy connection or preparation error leaves
+/// the first claim to prepare normally and report any persistent error.
+pub(crate) fn prewarm_claim(db: &Db) -> bool {
+    db.conn
+        .try_lock()
+        .is_ok_and(|conn| conn.prepare_cached(&CLAIM_SQL).is_ok())
+}
+
 fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
     Ok(EventRecord {
         id: row.get(0)?,
@@ -209,25 +247,86 @@ impl Db {
     /// safe, handlers stay idempotent (T01 D3).
     pub fn enqueue_event(&self, ev: &NewEvent) -> Result<EnqueueResult, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "INSERT OR IGNORE INTO events \
+        enqueue_event_on(&conn, ev)
+    }
+
+    /// Tenant-aware webhook enqueue (T01 slice 7): `ev.dedup_key` is
+    /// exactly the legacy ingress idempotency key and
+    /// `ev.payload_json` must carry the recording tenant as a
+    /// top-level `"tenant"` string. Under the store lock this checks
+    /// any existing row for the key first: same tenant (including
+    /// after a claim) is [`WebhookEnqueueResult::Duplicate`], a
+    /// different — or unparsable — tenant is
+    /// [`WebhookEnqueueResult::Conflict`], and no row inserts.
+    /// A payload with no tenant string is a caller contract
+    /// violation and errors instead of guessing.
+    pub fn enqueue_webhook_event(
+        &self,
+        ev: &NewEvent,
+    ) -> Result<WebhookEnqueueResult, SqliteStoreError> {
+        let tenant = payload_tenant(&ev.payload_json).ok_or(SqliteStoreError::Database {
+            operation: "webhook enqueue",
+            kind: "missing tenant",
+        })?;
+        let conn = self.lock()?;
+        let existing: Option<String> = conn
+            .prepare_cached("SELECT payload_json FROM events WHERE dedup_key=?1")?
+            .query_row(params![ev.dedup_key], |r| r.get(0))
+            .optional()?;
+        if let Some(payload) = existing {
+            return Ok(
+                if payload_tenant(&payload).as_deref() == Some(tenant.as_str()) {
+                    WebhookEnqueueResult::Duplicate
+                } else {
+                    WebhookEnqueueResult::Conflict
+                },
+            );
+        }
+        conn.prepare_cached("INSERT INTO events \
              (run_id, kind, payload_json, dedup_key, status, attempts, max_attempts, available_at, created_at) \
-             VALUES (?1,?2,?3,?4,'pending',0,?5,?6,?7)",
+             VALUES (?1,?2,?3,?4,'pending',0,?5,?6,?7)")?.execute(
             params![
                 ev.run_id,
                 ev.kind,
                 ev.payload_json,
                 ev.dedup_key,
-                ev.max_attempts.unwrap_or(DEFAULT_EVENT_MAX_ATTEMPTS),
+                ev.max_attempts.unwrap_or_else(configured_event_max_attempts),
                 ev.available_at.unwrap_or(ev.created_at),
                 ev.created_at,
             ],
         )?;
-        Ok(if n == 1 {
-            EnqueueResult::Inserted(conn.last_insert_rowid())
-        } else {
-            EnqueueResult::Duplicate
-        })
+        Ok(WebhookEnqueueResult::Inserted(conn.last_insert_rowid()))
+    }
+
+    /// Number of webhook events (`webhook.callback` +
+    /// `webhook.telegram`): the `GET /v1/callbacks` count for the
+    /// daemon-hosted listener (T01 slice 7).
+    pub fn count_webhook_events(&self) -> Result<i64, SqliteStoreError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind IN (?1, ?2)",
+            params![WEBHOOK_CALLBACK_KIND, WEBHOOK_TELEGRAM_KIND],
+            |r| r.get(0),
+        )
+        .map_err(SqliteStoreError::from)
+    }
+
+    /// Webhook dedup keys, oldest first (`GET /v1/callbacks` keys).
+    pub fn webhook_dedup_keys(&self, limit: usize) -> Result<Vec<String>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT dedup_key FROM events WHERE kind IN (?1, ?2) \
+             ORDER BY created_at ASC, dedup_key ASC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![WEBHOOK_CALLBACK_KIND, WEBHOOK_TELEGRAM_KIND, limit as i64],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn get_event(&self, event_id: i64) -> Result<Option<EventRecord>, SqliteStoreError> {
@@ -261,16 +360,7 @@ impl Db {
         }
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let sql = format!(
-            "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2 \
-             WHERE id IN (\
-                 SELECT id FROM events \
-                 WHERE status='pending' AND available_at<=?1 \
-                 ORDER BY available_at ASC, id ASC LIMIT ?3\
-             ) \
-             RETURNING {EVENT_COLUMNS}"
-        );
-        let mut stmt = tx.prepare(&sql)?;
+        let mut stmt = tx.prepare_cached(&CLAIM_SQL)?;
         let rows = stmt.query_map(
             params![now, now.saturating_add(lease_secs), limit as i64],
             event_from_row,
@@ -285,15 +375,75 @@ impl Db {
         Ok(out)
     }
 
+    /// Scan only keys until the active batch fills. An immediate transaction
+    /// keeps selection and leasing atomic across independent daemon connections.
+    pub(crate) fn claim_eligible(
+        &self,
+        limit: usize,
+        now: i64,
+        lease_secs: i64,
+        paused: impl Fn(Option<&str>) -> bool,
+    ) -> Result<(Vec<EventRecord>, usize), SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut ids = Vec::new();
+        let mut skipped = 0;
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id,run_id,
+                 kind IN ('node.completed','node.failed','user.command','node.cancel_requested',
+                     'run.budget_paused','run.escalated','node.awaiting_continue','node.notify_audit')
+                 AND EXISTS (SELECT 1 FROM runs WHERE runs.run_id=events.run_id)
+                 FROM events WHERE status='pending' AND available_at<=?1
+                 ORDER BY available_at,id",
+            )?;
+            let mut rows = stmt.query([now])?;
+            while ids.len() < limit {
+                let Some(row) = rows.next()? else { break };
+                if paused(row.get::<_, Option<String>>(1)?.as_deref()) && !row.get::<_, bool>(2)? {
+                    skipped += 1;
+                } else {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+        }
+        let mut claimed = Vec::with_capacity(ids.len());
+        if !ids.is_empty() {
+            static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!(
+                    "UPDATE events SET status='claimed', claimed_at=?1, lease_until=?2
+                WHERE id IN (SELECT value FROM json_each(?3)) AND status='pending'
+                RETURNING {EVENT_COLUMNS}"
+                )
+            });
+            let mut stmt = tx.prepare_cached(&SQL)?;
+            let rows = stmt.query_map(
+                params![
+                    now,
+                    now.saturating_add(lease_secs),
+                    serde_json::to_string(&ids)?
+                ],
+                event_from_row,
+            )?;
+            for row in rows {
+                claimed.push(row?);
+            }
+        }
+        tx.commit()?;
+        claimed.sort_by_key(|ev| (ev.available_at, ev.id));
+        Ok((claimed, skipped))
+    }
+
     /// `claimed -> done`: stamps `done_at=now` and clears the lease.
     /// Returns true iff the event was `claimed`.
     pub fn complete_event(&self, event_id: i64, now: i64) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET status='done', done_at=?2, claimed_at=NULL, lease_until=NULL \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET status='done', done_at=?2, claimed_at=NULL, lease_until=NULL \
              WHERE id=?1 AND status='claimed'",
-            params![event_id, now],
-        )?;
+            )?
+            .execute(params![event_id, now])?;
         Ok(n == 1)
     }
 
@@ -311,15 +461,16 @@ impl Db {
         available_at: i64,
     ) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET \
              status=CASE WHEN attempts+1>=max_attempts THEN 'dead' ELSE 'pending' END, \
              attempts=attempts+1, last_error=?2, \
              available_at=CASE WHEN attempts+1>=max_attempts THEN available_at ELSE ?3 END, \
              claimed_at=NULL, lease_until=NULL \
              WHERE id=?1 AND status='claimed'",
-            params![event_id, error, available_at],
-        )?;
+            )?
+            .execute(params![event_id, error, available_at])?;
         Ok(n == 1)
     }
 
@@ -330,12 +481,13 @@ impl Db {
     /// the event was `claimed`.
     pub fn fail_event(&self, event_id: i64, error: &str) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET status='failed', attempts=attempts+1, last_error=?2, \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET status='failed', attempts=attempts+1, last_error=?2, \
              claimed_at=NULL, lease_until=NULL \
              WHERE id=?1 AND status='claimed'",
-            params![event_id, error],
-        )?;
+            )?
+            .execute(params![event_id, error])?;
         Ok(n == 1)
     }
 
@@ -346,11 +498,12 @@ impl Db {
     /// at the same `now` reclaims 0. Unexpired leases are untouched.
     pub fn reclaim_expired_leases(&self, now: i64) -> Result<usize, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
              WHERE status='claimed' AND lease_until IS NOT NULL AND lease_until<=?1",
-            params![now],
-        )?;
+            )?
+            .execute(params![now])?;
         Ok(n)
     }
 
@@ -376,11 +529,12 @@ impl Db {
     /// `claimed`.
     pub fn release_claimed_event(&self, event_id: i64) -> Result<bool, SqliteStoreError> {
         let conn = self.lock()?;
-        let n = conn.execute(
-            "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
+        let n = conn
+            .prepare_cached(
+                "UPDATE events SET status='pending', claimed_at=NULL, lease_until=NULL \
              WHERE id=?1 AND status='claimed'",
-            params![event_id],
-        )?;
+            )?
+            .execute(params![event_id])?;
         Ok(n == 1)
     }
 
@@ -395,15 +549,6 @@ impl Db {
         Ok(())
     }
 
-    // ---- pause flags (daemon_state) ----
-    //
-    // `global_paused` is the card's daemon_state key. Run-level pause
-    // has no `runs` table until T03 (whose `runs.status='paused'` the
-    // slice-5 control commands will own), so slice 3 records it as
-    // `run_paused:<run_id>` keys in the same table; the dispatcher
-    // only reads these helpers, so swapping the backing store when
-    // T03 lands does not change dispatcher behaviour.
-
     /// True when the `global_paused` daemon_state key is set ("1"/"true").
     pub fn is_global_paused(&self) -> Result<bool, SqliteStoreError> {
         Ok(daemon_state_truthy(
@@ -415,22 +560,241 @@ impl Db {
         self.set_daemon_state("global_paused", if paused { "1" } else { "0" })
     }
 
-    /// True when `run_paused:<run_id>` is set ("1"/"true").
+    /// An existing workflow always takes precedence over a stale legacy key.
     pub fn is_run_paused(&self, run_id: &str) -> Result<bool, SqliteStoreError> {
-        Ok(daemon_state_truthy(
-            self.get_daemon_state(&format!("run_paused:{run_id}"))?
-                .as_deref(),
-        ))
+        Ok(self.lock()?.query_row(
+            "SELECT COALESCE((SELECT status='paused' FROM runs WHERE run_id=?1),
+              EXISTS (SELECT 1 FROM daemon_state WHERE key='run_paused:'||?1 AND value IN ('1','true')))",
+            [run_id], |r| r.get(0),
+        )?)
     }
 
     pub fn set_run_paused(&self, run_id: &str, paused: bool) -> Result<(), SqliteStoreError> {
-        self.set_daemon_state(
-            &format!("run_paused:{run_id}"),
-            if paused { "1" } else { "0" },
-        )
+        self.apply_run_pause(run_id, paused).map(|_| ())
     }
+
+    /// Single snapshot for the dispatcher and the control socket.
+    pub fn paused_runs(&self) -> Result<Vec<String>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id FROM runs WHERE status='paused'
+             UNION ALL SELECT substr(key,12) FROM daemon_state
+             WHERE key GLOB 'run_paused:*' AND value IN ('1','true')
+               AND NOT EXISTS (SELECT 1 FROM runs WHERE run_id=substr(key,12))
+             ORDER BY 1",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // ---- read-only views for the control socket (T01 slice 5) ----
+
+    fn control_event_ids(
+        conn: &rusqlite::Connection,
+        run_id: Option<&str>,
+        after_id: Option<i64>,
+        limit: usize,
+        mut remaining: usize,
+    ) -> Result<Vec<i64>, SqliteStoreError> {
+        let order = if after_id.is_some() { "ASC" } else { "DESC" };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, 6 * (256 + length(CAST(kind AS BLOB)) + length(CAST(payload_json AS BLOB)) + \
+         length(CAST(dedup_key AS BLOB)) + length(CAST(status AS BLOB)) + \
+         coalesce(length(CAST(run_id AS BLOB)), 0) + \
+         coalesce(length(CAST(last_error AS BLOB)), 0)) \
+         FROM events WHERE (?1 IS NULL OR run_id=?1) AND (?2 IS NULL OR id>?2) \
+         ORDER BY id {order} LIMIT ?3"
+        ))?;
+        let mut rows = stmt.query(params![
+            run_id,
+            after_id,
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ])?;
+        let mut selected = Vec::new();
+        while let Some(row) = rows.next()? {
+            let size = usize::try_from(row.get::<_, i64>(1)?)
+                .map_err(|_| SqliteStoreError::ResponseTooLarge)?;
+            if let Some(left) = remaining.checked_sub(size) {
+                remaining = left;
+                selected.push(row.get(0)?);
+            } else if after_id.is_some() && !selected.is_empty() {
+                // A follow batch can finish at the previous complete event. The
+                // next window starts at this same row and checks its own budget.
+                break;
+            } else {
+                return Err(SqliteStoreError::ResponseTooLarge);
+            }
+        }
+        if after_id.is_none() {
+            selected.reverse();
+        }
+        Ok(selected)
+    }
+
+    /// Event tallies by status, for `status`.
+    pub fn event_status_counts(&self) -> Result<EventStatusCounts, SqliteStoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM events GROUP BY status")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut counts = EventStatusCounts::default();
+        for row in rows {
+            let (status, n) = row?;
+            match status.as_str() {
+                EVENT_STATUS_PENDING => counts.pending = n,
+                EVENT_STATUS_CLAIMED => counts.claimed = n,
+                EVENT_STATUS_DONE => counts.done = n,
+                EVENT_STATUS_FAILED => counts.failed = n,
+                EVENT_STATUS_DEAD => counts.dead = n,
+                _ => {}
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Most recent events (newest last), optionally scoped to one run,
+    /// for `events.tail` without `--follow`.
+    pub fn list_events(
+        &self,
+        run_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let filter = if run_id.is_some() {
+            "WHERE run_id = ?2"
+        } else {
+            ""
+        };
+        let sql = format!("SELECT {EVENT_COLUMNS} FROM events {filter} ORDER BY id DESC LIMIT ?1");
+        let mut stmt = conn.prepare(&sql)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = match run_id {
+            Some(run) => stmt.query_map(params![limit, run], event_from_row)?,
+            None => stmt.query_map(params![limit], event_from_row)?,
+        };
+        let mut events = rows.collect::<Result<Vec<_>, _>>()?;
+        events.reverse();
+        Ok(events)
+    }
+
+    /// Select the same tail window as the public event APIs. Charge the
+    /// stored text before fetching any full row, in the same read snapshot.
+    pub(crate) fn control_event_window(
+        &self,
+        run_id: Option<&str>,
+        after_id: Option<i64>,
+        limit: usize,
+        budget: usize,
+    ) -> Result<Vec<EventRecord>, SqliteStoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let ids = Self::control_event_ids(&tx, run_id, after_id, limit, budget)?;
+        let mut row = tx.prepare(&format!("SELECT {EVENT_COLUMNS} FROM events WHERE id=?1"))?;
+        ids.into_iter()
+            .map(|id| row.query_row([id], event_from_row).map_err(Into::into))
+            .collect()
+    }
+
+    /// Events with `id > after_id` (optionally scoped to one run),
+    /// oldest first — the `events.tail --follow` cursor.
+    pub fn list_events_after(
+        &self,
+        run_id: Option<&str>,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, SqliteStoreError> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {EVENT_COLUMNS} FROM events \
+             WHERE id > ?1 AND (?2 IS NULL OR run_id = ?2) \
+             ORDER BY id ASC LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![after_id, run_id, limit as i64], event_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod control_window_tests {
+    use super::*;
+    use crate::store::now_unix;
+
+    #[test]
+    fn escaped_payload_is_rejected_before_event_materialization_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("events.db")).unwrap();
+        let payload = serde_json::to_string(&"\"".repeat(5 * 1024 * 1024)).unwrap();
+        assert!(serde_json::to_vec(&payload).unwrap().len() > 16 * 1024 * 1024);
+        let event = NewEvent::new(None, "oversized", payload, "large", now_unix());
+        db.enqueue_event(&event).unwrap();
+
+        assert!(matches!(
+            db.control_event_window(None, None, 200, 16 * 1024 * 1024),
+            Err(SqliteStoreError::ResponseTooLarge)
+        ));
+    }
+
+    #[test]
+    fn bounded_event_window_preserves_run_filter_and_follow_cursor_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("event-window.db")).unwrap();
+        let now = now_unix();
+        let mut ids = Vec::new();
+        for (run_id, key) in [
+            (Some("run-a"), "a1"),
+            (Some("run-b"), "b1"),
+            (Some("run-a"), "a2"),
+        ] {
+            if let EnqueueResult::Inserted(id) = db
+                .enqueue_event(&NewEvent::new(
+                    run_id.map(str::to_owned),
+                    "fixture",
+                    "{}",
+                    key,
+                    now,
+                ))
+                .unwrap()
+            {
+                ids.push(id);
+            }
+        }
+        assert_eq!(ids.len(), 3);
+
+        let recent = db.control_event_window(None, None, 200, 16 * 1024).unwrap();
+        assert_eq!(recent.iter().map(|event| event.id).collect::<Vec<_>>(), ids);
+
+        let followed = db
+            .control_event_window(Some("run-a"), Some(ids[0]), 200, 16 * 1024)
+            .unwrap();
+        assert_eq!(
+            followed.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [ids[2]]
+        );
+    }
+}
+
+/// Event tallies by status (`status.events`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EventStatusCounts {
+    pub pending: i64,
+    pub claimed: i64,
+    pub done: i64,
+    pub failed: i64,
+    pub dead: i64,
 }
 
 fn daemon_state_truthy(value: Option<&str>) -> bool {
     matches!(value, Some("1") | Some("true"))
+}
+
+/// Top-level `"tenant"` string of an event payload, if the payload
+/// parses as a JSON object carrying one. Fail-closed: anything else
+/// is `None` (a conflict / contract error upstream, never a match).
+fn payload_tenant(payload_json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(payload_json).ok()?;
+    value.get("tenant")?.as_str().map(str::to_string)
 }

@@ -146,7 +146,7 @@ def s3_frame(cols, rows):
         assert len(text) <= inner, text
         return L(("dlg", "\u2502 "), (style, text + " " * (inner - len(text))), ("dlg", " \u2502"))
     dlg = [box("", border=True),
-           box("approve write?  src/agent.rs"),
+           box("▲ approve write?"),
            box("tool: write   path: src/agent.rs"),
            box("args: {\"path\": \"src/agent.rs\","),
            box("  \"content\": \"let cfg = load().ok_or(eyre!(\\\"no config\\\"))?;\"}"),
@@ -342,7 +342,7 @@ def write_png(fr):
         print(f"PNG skipped ({e})"); return None
     cw, ch, pad = 12, 24, 16
     font = None
-    for cand in ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]:
+    for cand in ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/System/Library/Fonts/Menlo.ttc"]:
         if os.path.exists(cand):
             font = ImageFont.truetype(cand, 19); break
     if font is None: font = ImageFont.load_default()

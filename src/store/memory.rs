@@ -38,6 +38,13 @@ impl Db {
     /// per key; the spawn cutoff selects the newest at/under it).
     pub fn recall_memory(&self, thread_id: &str) -> Result<Vec<MemoryRow>, SqliteStoreError> {
         let conn = self.lock()?;
+        Self::recall_memory_on_connection(&conn, thread_id)
+    }
+
+    pub(crate) fn recall_memory_on_connection(
+        conn: &Connection,
+        thread_id: &str,
+    ) -> Result<Vec<MemoryRow>, SqliteStoreError> {
         let row = conn
             .query_row(
                 "SELECT root_thread_id, parent_thread_id, fresh_context, spawn_memory_seq, deleted_at FROM threads WHERE thread_id=?1",
@@ -56,14 +63,14 @@ impl Db {
             ?;
         let Some((root, parent, fresh, link_seq, deleted_at)) = row else {
             // Unknown thread: only rows scoped to itself (its own root).
-            let rows = Self::live_memory_rows(&conn, thread_id, thread_id)?;
+            let rows = Self::live_memory_rows(conn, thread_id, thread_id)?;
             return Ok(rows);
         };
         if deleted_at.is_some() {
             return Ok(Vec::new());
         }
-        let visible = ancestor_visibility(&conn, thread_id, parent, fresh, link_seq)?;
-        let all = root_memory_rows(&conn, &root)?;
+        let visible = ancestor_visibility(conn, thread_id, parent, fresh, link_seq)?;
+        let all = root_memory_rows(conn, &root)?;
         Ok(closest_scope_wins(&all, &visible))
     }
 

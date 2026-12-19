@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub const SYSTEM_PROMPT: &str = "\
+#[cfg(test)]
+pub(crate) const LEGACY_SYSTEM_PROMPT: &str = "\
 You are Ember, a local-first coding agent running in the user's project workspace. \
 Be direct and precise. Use the available tools to inspect and modify code instead of guessing \
 about file contents. Read-only tools (read, list, search) are safe to use freely. \
@@ -36,22 +37,23 @@ evidence blocks them, and send/publish/dns each need separate approval. \
 You cannot record test or review evidence with a tool — tests run via the \
 CLI test command and review must come from a distinct reviewer.";
 
-pub const WORKER_PREAMBLE: &str = "\
+#[cfg(test)]
+pub(crate) const LEGACY_WORKER_PREAMBLE: &str = "\
 You are a worker thread spawned by a parent Ember thread. You are read-only: \
 use read/list/search to inspect the workspace, but do not modify files, run \
 commands, or spawn further threads. Finish by reporting your findings to your \
 parent with close_thread (report_to_parent: ...) or report_to_parent.";
 
 /// Per-thread tools/prompt resolution (upstream `ThreadConfigSource`):
-/// root and unknown threads get the full Ember toolset plus
-/// `SYSTEM_PROMPT`; threads with a parent in the store get the read-only
-/// worker toolset plus a worker preamble. Scope is derived from the
+/// roots get the full Ember toolset plus the session's selected system prompt.
+/// Other threads get the read-only worker toolset plus a worker preamble. Scope is derived from the
 /// persisted `threads` table (`Db::thread_parent`), so it survives
 /// restart and re-resolves on every thread load. Built-in tools
 /// (`spawn_thread`, `report_to_parent`, `close_thread`, ...) are appended
 /// upstream on top of whatever this returns.
 pub struct EmberThreadConfigSource {
     pub db: Db,
+    pub profile_id: Rc<std::cell::RefCell<String>>,
     pub workspace: Arc<tools::local::Workspace>,
     pub approver: Arc<dyn Approver>,
     pub child_max_tool_calls: u64,
@@ -87,12 +89,27 @@ pub fn is_worker_thread(db: &Db, thread_id: &str) -> bool {
 /// `EmberThreadConfigSource::resolve` injects), returning it with the
 /// byte length of each appended section. Single source of truth for
 /// both injection and `/context` measurement.
-pub fn assemble_prompt(db: &Db, thread_id: &str, is_worker: bool) -> (String, PromptSectionBytes) {
+pub fn assemble_prompt(
+    db: &Db,
+    thread_id: &str,
+    is_worker: bool,
+) -> Result<(String, PromptSectionBytes), crate::store::SqliteStoreError> {
+    let profile_id = db.selected_agent_profile_id()?;
+    assemble_profile_prompt(db, &profile_id, thread_id, is_worker)
+}
+
+pub(super) fn assemble_profile_prompt(
+    db: &Db,
+    profile_id: &str,
+    thread_id: &str,
+    is_worker: bool,
+) -> Result<(String, PromptSectionBytes), crate::store::SqliteStoreError> {
+    let profile = db.agent_profile(profile_id)?;
     let mut sections = PromptSectionBytes::default();
     let mut prompt = if is_worker {
-        format!("{SYSTEM_PROMPT}\n\n{WORKER_PREAMBLE}")
+        format!("{}\n\n{}", profile.system_prompt, profile.worker_preamble)
     } else {
-        SYSTEM_PROMPT.to_string()
+        profile.system_prompt
     };
     sections.system = prompt.len();
     // Root catalogue: names/descriptions only, never bodies (slice 6).
@@ -142,7 +159,7 @@ pub fn assemble_prompt(db: &Db, thread_id: &str, is_worker: bool) -> (String, Pr
             sections.memory = prompt.len() - start;
         }
     }
-    (prompt, sections)
+    Ok((prompt, sections))
 }
 
 #[async_trait::async_trait(?Send)]
@@ -152,8 +169,16 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
         thread_id: &ThreadId<str>,
     ) -> Result<ThreadConfig<ChannelSender, NoRapHttp>, Box<dyn std::error::Error + Send + Sync>>
     {
+        if self.db.is_workflow_thread(thread_id.as_str())? {
+            return Err("workflow threads cannot resume in interactive sessions".into());
+        }
         let is_worker = is_worker_thread(&self.db, thread_id.as_str());
-        let (prompt, _sections) = assemble_prompt(&self.db, thread_id.as_str(), is_worker);
+        let (prompt, _sections) = assemble_profile_prompt(
+            &self.db,
+            &self.profile_id.borrow(),
+            thread_id.as_str(),
+            is_worker,
+        )?;
         if is_worker {
             let tools = tools::worker_tools(
                 &self.workspace,
@@ -181,5 +206,95 @@ impl ThreadConfigSource<ChannelSender, NoRapHttp> for EmberThreadConfigSource {
                 rap_notifier: None,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_assembly_reads_root_and_worker_text_from_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("prompt.db")).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE agent_profiles
+                 SET system_prompt='database root', worker_preamble='database worker'
+                 WHERE profile_id=?1",
+                [crate::store::DEFAULT_AGENT_PROFILE_ID],
+            )
+            .unwrap();
+
+        let (root_prompt, root_sections) = assemble_prompt(&db, "root", false).unwrap();
+        let (worker_prompt, worker_sections) = assemble_prompt(&db, "worker", true).unwrap();
+
+        assert_eq!(root_prompt, "database root");
+        assert_eq!(worker_prompt, "database root\n\ndatabase worker");
+        assert_eq!(root_sections.system, "database root".len());
+        assert_eq!(
+            worker_sections.system,
+            "database root\n\ndatabase worker".len()
+        );
+    }
+
+    #[tokio::test]
+    async fn thread_config_uses_the_pinned_profile_for_root_and_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("prompt.db")).unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO threads(thread_id, root_thread_id) VALUES ('root', 'root');
+                 INSERT INTO agent_profiles (profile_id, name, system_prompt, worker_preamble)
+                 VALUES ('focused', 'Focused', 'Focused root', 'Focused worker');",
+            )
+            .unwrap();
+        db.select_agent_profile("focused").unwrap();
+        let (stop_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let source = EmberThreadConfigSource {
+            profile_id: Rc::new(std::cell::RefCell::new(
+                db.selected_agent_profile_id().unwrap(),
+            )),
+            db: db.clone(),
+            workspace: Arc::new(tools::local::Workspace::new(dir.path().to_path_buf())),
+            approver: Arc::new(crate::approver::PolicyApprover {
+                mode: "deny".into(),
+                audit_path: None,
+            }),
+            child_max_tool_calls: 10,
+            data_dir: dir.path().to_path_buf(),
+            stop_sender,
+        };
+        db.select_agent_profile(crate::store::DEFAULT_AGENT_PROFILE_ID)
+            .unwrap();
+
+        let root = source.resolve(&ThreadId::from("root")).await.unwrap();
+        let worker = source.resolve(&ThreadId::from("worker")).await.unwrap();
+        assert_eq!(root.extra_system_prompt.as_deref(), Some("Focused root"));
+        assert_eq!(
+            worker.extra_system_prompt.as_deref(),
+            Some("Focused root\n\nFocused worker")
+        );
+        assert!(worker.tools.len() < root.tools.len());
+    }
+
+    #[test]
+    fn prompt_assembly_propagates_a_missing_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("prompt.db")).unwrap();
+        db.lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM agent_profiles WHERE profile_id=?1",
+                [crate::store::DEFAULT_AGENT_PROFILE_ID],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            assemble_prompt(&db, "root", false),
+            Err(crate::store::SqliteStoreError::AgentProfileUnavailable)
+        ));
     }
 }

@@ -23,16 +23,46 @@
 #   S7 narrow/resize     200x50 turn, resize pane to target, capture
 #
 # Env overrides: EMBER_BIN (preset binary), P4_SHOTS_DIR, CARGO.
+#
+# TUI mode (T01 slice 6): P4_TUI_MODE=in-process (default, the
+# historical behaviour) drives `ember --fake` with the session in the
+# client process. P4_TUI_MODE=daemon first starts a real
+# `ember daemon --foreground` (fake model) on the same data dir and
+# then starts the same `--fake` TUI, whose TTY attach probe claims
+# the daemon session — the identical scenarios render from the
+# daemon-client path. `--mode daemon|in-process` / `--daemon` /
+# `--in-process` flags override the env var; unknown modes fail.
 set -u
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 REPO=$PWD
+TUI_MODE=${P4_TUI_MODE:-in-process}
 OUT=${P4_SHOTS_DIR:-$REPO/shots/p4}
 RENDER=$REPO/scripts/p4_shots_render.py
 SIZES=("80 24" "120 40" "200 50")
 SCENARIOS=(s1-cold-start s2-streaming s3-approval s4-context s5-model s6-help s7-narrow s8-denied)
 MANIFEST=$OUT/manifest.txt
 FAILURES=0
+DAEMON_SESS=""
+
+# Parse mode flags (anything else stays reserved for future flags).
+VERIFY_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --verify) VERIFY_ONLY=1 ;;
+    --mode)
+      [ $# -ge 2 ] || { echo "FAIL: --mode needs a value (daemon|in-process)" >&2; exit 2; }
+      TUI_MODE=$2; shift ;;
+    --daemon) TUI_MODE=daemon ;;
+    --in-process) TUI_MODE=in-process ;;
+    *) echo "FAIL: unknown argument '$1' (usage: p4-shots.sh [--verify] [--mode daemon|in-process])" >&2; exit 2 ;;
+  esac
+  shift
+done
+case "$TUI_MODE" in
+  in-process|daemon) ;;
+  *) echo "FAIL: unknown TUI mode '$TUI_MODE' (expected daemon|in-process)" >&2; exit 2 ;;
+esac
 
 fail() { echo "FAIL: $*" >&2; FAILURES=$((FAILURES + 1)); }
 
@@ -57,7 +87,7 @@ verify_only() {
   exit 0
 }
 
-if [ "${1:-}" = "--verify" ]; then verify_only; fi
+if [ "$VERIFY_ONLY" = "1" ]; then verify_only; fi
 
 # --- prerequisites -------------------------------------------------------
 for tool in tmux python3; do
@@ -73,12 +103,14 @@ if [ -z "$BIN" ]; then
   if ! "$CARGO" build --offline --locked >/dev/null 2>&1; then
     "$CARGO" build --locked || exit 2
   fi
-  BIN=$REPO/target/debug/ember
+  target=${CARGO_TARGET_DIR:-$REPO/target}
+  case "$target" in /*) ;; *) target="$REPO/$target" ;; esac
+  BIN="$target/debug/ember"
 fi
 [ -x "$BIN" ] || { echo "FAIL: binary not executable: $BIN" >&2; exit 2; }
 BIN_VERSION=$("$BIN" --version 2>/dev/null | head -1)
 GIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-echo "binary: $BIN ($BIN_VERSION) git: $GIT_SHA out: $OUT"
+echo "binary: $BIN ($BIN_VERSION) git: $GIT_SHA out: $OUT mode: $TUI_MODE"
 
 mkdir -p "$OUT"
 WORK=$(mktemp -d)
@@ -90,6 +122,7 @@ fi
 SESS=""
 cleanup() {
   [ -n "$SESS" ] && tmux kill-session -t "$SESS" 2>/dev/null
+  [ -n "$DAEMON_SESS" ] && tmux kill-session -t "$DAEMON_SESS" 2>/dev/null
   [ "$FIXTURE_CREATED" = 1 ] && rm -f "$FIXTURE"
   rm -rf "$WORK"
 }
@@ -100,8 +133,23 @@ start_session() { # name w h datadir
   SESS=$1
   tmux kill-session -t "$SESS" 2>/dev/null || true
   rm -rf "$WORK/$4"; mkdir -p "$WORK/$4"
+  if [ "$TUI_MODE" = "daemon" ]; then
+    # Real daemon on this data dir first; the --fake TUI below then
+    # probes + attaches to it (slice 6 TTY policy) instead of
+    # constructing an in-process session.
+    DAEMON_SESS="${SESS}d"
+    tmux kill-session -t "$DAEMON_SESS" 2>/dev/null || true
+    tmux new-session -d -s "$DAEMON_SESS" -x 80 -y 24 -c "$REPO" \
+      "EMBER_DATA_DIR=$WORK/$4 EMBER_DB=$WORK/$4/ember.db EMBER_FAKE_MODEL=1 EMBER_DAEMON_DRAIN_SECS=5 $BIN daemon --foreground" || return 1
+    local dwaited=0
+    while [ "$dwaited" -lt 120 ]; do
+      [ -S "$WORK/$4/ember.sock" ] && break
+      sleep 0.5; dwaited=$((dwaited + 1))
+    done
+    [ -S "$WORK/$4/ember.sock" ] || return 1
+  fi
   tmux new-session -d -s "$SESS" -x "$2" -y "$3" -c "$REPO" \
-    "EMBER_DATA_DIR=$WORK/$4 $BIN --fake" || return 1
+    "EMBER_NO_SPLASH=1 EMBER_DATA_DIR=$WORK/$4 $BIN --fake" || return 1
   # Keys sent before the TUI is up are lost (typed into a not-yet-ready
   # input, Enter dropped) — wait for the bottom line before returning.
   local waited=0 txt
@@ -129,6 +177,30 @@ wait_marker() {
     sleep 0.5; waited=$((waited + 1))
   done
   return 1
+}
+
+# Exercise the missing-key CLI path on an actual TTY before capturing shots.
+check_missing_provider_key() {
+  local home=$WORK/missing-provider-key
+  mkdir -p "$home" || return 1
+  SESS="p4-$$-missing-key"
+  tmux new-session -d -s "$SESS" -x 60 -y 18 -c "$home" \
+    /bin/sh -c '
+      env -i "PATH=$2" "HOME=$3" TERM=xterm-256color "EMBER_DATA_DIR=$3/data" \
+        HTTPS_PROXY=http://127.0.0.1:1 "$1"
+      printf "ember exit: %s\n" "$?"
+      read -r ignored
+    ' sh "$BIN" "$PATH" "$home" || return 1
+  wait_marker "$SESS" 10 "ember exit:" || return 1
+  local screen
+  screen=$(tmux capture-pane -p -t "$SESS") || return 1
+  [[ "$screen" == *"OpenRouter configuration needed."* &&
+     "$screen" == *"Set OPENROUTER_API_KEY and restart Ember."* &&
+     "$screen" == *"ember --fake --provider scripted"* &&
+     "$screen" == *"ember exit: 1"* ]] || return 1
+  tmux kill-session -t "$SESS" || return 1
+  SESS=""
+  echo "PASS: missing OpenRouter credentials get setup guidance before the TUI"
 }
 
 # manifest_block file scenario size steps
@@ -259,8 +331,15 @@ run_scenario() { # scenario size-label w h
       ;;
   esac
   tmux kill-session -t "$sess" 2>/dev/null || true
+  [ -n "$DAEMON_SESS" ] && tmux kill-session -t "$DAEMON_SESS" 2>/dev/null || true
+  DAEMON_SESS=""
   SESS=""
 }
+
+if [ "$TUI_MODE" = "in-process" ] && ! check_missing_provider_key; then
+  echo "FAIL: missing OpenRouter credentials did not get startup guidance" >&2
+  exit 1
+fi
 
 # --- manifest header -------------------------------------------------------
 {
@@ -270,6 +349,7 @@ run_scenario() { # scenario size-label w h
   echo "binary_version: $BIN_VERSION"
   echo "git_sha: $GIT_SHA"
   echo "sizes: 80x24 120x40 200x50"
+  echo "tui_mode: $TUI_MODE"
   echo "scenarios: S1 cold-start, S2 streaming, S3 approval, S4 /context, S5 /model, S6 /help, S7 narrow/resize, S8 denied"
   echo "---"
 } > "$MANIFEST"

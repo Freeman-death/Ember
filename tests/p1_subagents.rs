@@ -926,11 +926,29 @@ fn restart_redelivers_lost_report_for_closed_child_exactly_once() {
             "no report in parent history before restart"
         );
 
+        let quoted = infinity_agent_core::message::InfinityMessage::from_message(
+            infinity_provider_protocol::Message::user(format!("Quoted example: {needle}")),
+        );
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO messages (thread_id, ord, dedup_id, message_json)
+             SELECT ?1, COALESCE(MAX(ord) + 1, 0), 'quoted-report', ?2
+             FROM messages WHERE thread_id=?1",
+            rusqlite::params![root_id, serde_json::to_string(&quoted).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+
         let session = restart_on_same_db(&dirs, loop_budget()).await;
         let dedup = format!("restart-report-{child_id}");
         let delivered = wait_until(5, || {
             processed_count(&db_path, &root_id, &dedup) == 1
                 && thread_history_contains(&db_path, &root_id, &needle)
+                && thread_history_contains(
+                    &db_path,
+                    &root_id,
+                    "report lost when the previous session ended",
+                )
         })
         .await;
         assert!(delivered, "lost report must be redelivered on restart");

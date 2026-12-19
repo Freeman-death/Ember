@@ -2,6 +2,11 @@
 //! revision-change invalidation, staging hash read-back, service brief
 //! private preview with separate external actions, bounded rework.
 
+#[path = "p2_workflows/commands.rs"]
+mod commands;
+#[path = "p2_workflows/graph.rs"]
+mod graph;
+
 use ember::config::WorkflowConfig;
 use ember::store::Db;
 use ember::workflow;
@@ -764,9 +769,12 @@ fn binary_cli_pilot_end_to_end() {
         let out = Command::new(env!("CARGO_BIN_EXE_ember"))
             .args(args)
             .env("EMBER_DATA_DIR", &data)
+            .env_remove("EMBER_DB")
             .env_remove("OPENROUTER_API_KEY")
             .output()
             .expect("run ember");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("deprecated"));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("deprecated"));
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -862,6 +870,29 @@ fn binary_cli_pilot_end_to_end() {
     assert!(ok, "{out}");
     assert!(out.contains(&format!("artifact_revision={rev}")), "{out}");
     assert!(out.contains("status=deployed"), "{out}");
+    let db = Db::open(&data.join("ember.db")).unwrap();
+    let events = db.list_events(Some(&run_id), 100).unwrap();
+    let mut verbs = Vec::new();
+    for e in events.iter().filter(|e| e.kind == "user.command") {
+        assert_eq!(e.status, "done");
+        let value: serde_json::Value = serde_json::from_str(&e.payload_json).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 1);
+        verbs.push(value["legacy_workflow"].as_str().unwrap().to_owned());
+    }
+    verbs.sort();
+    assert_eq!(
+        verbs,
+        [
+            "approve",
+            "create",
+            "promote",
+            "review",
+            "snapshot",
+            "status",
+            "test",
+            "verify-staging"
+        ]
+    );
 }
 
 /// Restores process env vars on drop so env-mutating tests below cannot
@@ -979,4 +1010,86 @@ fn test_command_timeout_kills_group_and_records_failure() {
         log.contains("timed out after 1s"),
         "timeout line missing from log: {log:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn noisy_workflow_keeps_complete_ordered_log_and_revision_hash() {
+    let (_tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "noisy output", "builder-1").unwrap();
+    let revision = workflow::snapshot_artifact(&db, &run, &app, &store).unwrap();
+    let log_root = store.join("evidence");
+    let ev = workflow::run_test_evidence(
+        &db,
+        &run,
+        "head -c 1048576 /dev/zero & { head -c 1048576 /dev/zero; printf tail; } >&2 & wait",
+        &app,
+        &log_root,
+        &WorkflowConfig::default(),
+    )
+    .unwrap();
+
+    let mut expected = vec![0; 1048576];
+    expected.extend_from_slice(b"\n--- stderr ---\n");
+    expected.extend_from_slice(&vec![0; 1048576]);
+    expected.extend_from_slice(b"tail");
+    assert_eq!(std::fs::read(ev.log_path.unwrap()).unwrap(), expected);
+    assert_eq!(ev.log_hash.unwrap(), workflow::sha256_hex(&expected));
+    assert_eq!(ev.revision_hash, revision);
+    assert_eq!(ev.status, "pass");
+    assert_eq!(std::fs::read_dir(log_root.join(run)).unwrap().count(), 1);
+}
+
+#[test]
+fn failed_capture_removes_spool_and_leaves_no_evidence() {
+    let (_tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "spawn error", "builder-1").unwrap();
+    workflow::snapshot_artifact(&db, &run, &app, &store).unwrap();
+    let log_root = store.join("evidence");
+    let result = workflow::run_test_evidence(
+        &db,
+        &run,
+        "exit 0",
+        &app.join("does-not-exist"),
+        &log_root,
+        &WorkflowConfig::default(),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(workflow::WorkflowError::Io {
+                operation: "capture evidence log",
+                kind: "not found",
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(db.list_workflow_evidence(&run).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(log_root.join(run)).unwrap().count(), 0);
+}
+
+#[test]
+fn failed_evidence_insert_removes_published_log() {
+    let (tmp, db, app, store) = fixture_app();
+    let run = workflow::create_run(&db, "app", "evidence insert error", "builder-1").unwrap();
+    workflow::snapshot_artifact(&db, &run, &app, &store).unwrap();
+    let fixture_db = rusqlite::Connection::open(tmp.path().join("data/ember.db")).unwrap();
+    fixture_db
+        .execute_batch(
+            "CREATE TRIGGER reject_evidence BEFORE INSERT ON workflow_evidence
+             BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END;",
+        )
+        .unwrap();
+    let log_root = store.join("evidence");
+    let result = workflow::run_test_evidence(
+        &db,
+        &run,
+        "printf evidence",
+        &app,
+        &log_root,
+        &WorkflowConfig::default(),
+    );
+    assert!(matches!(result, Err(workflow::WorkflowError::Store(_))));
+    assert!(db.list_workflow_evidence(&run).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(log_root.join(run)).unwrap().count(), 0);
 }

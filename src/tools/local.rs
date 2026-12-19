@@ -13,7 +13,7 @@
 //!   (`crate::sys::env`; extra names via `EMBER_SHELL_ENV_ALLOW`),
 //! * outputs are truncated, shell runs time out.
 
-use crate::approver::{Approver, Decision};
+use crate::approver::{ApprovalDenial, Approver};
 use crate::store::Db;
 use async_trait::async_trait;
 use infinity_agent_core::system::local::ChannelSender;
@@ -22,11 +22,14 @@ use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent};
 use rap_protocol::{ProviderCallId, ToolCallId};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use crate::tools::workspace::Workspace;
 use crate::tools::workspace::{confined_metadata, join_rel};
+
+mod read;
+pub(super) mod scoped;
 
 fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
@@ -40,7 +43,7 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn result(id: &ToolCallId<str>, text: String) -> ToolResult {
+pub(super) fn result(id: &ToolCallId<str>, text: String) -> ToolResult {
     ToolResult {
         id: id.as_str().to_owned(),
         call_id: None,
@@ -83,9 +86,6 @@ pub fn worker_gate_error(
     }
     None
 }
-
-#[cfg(unix)]
-use crate::sys::process::terminate_process_group;
 
 /// Try each shell candidate in order and return the spawned child.
 ///
@@ -146,80 +146,42 @@ fn spawn_shell_child(
     Err(last_err.unwrap_or_else(|| std::io::Error::other("no shell candidate available")))
 }
 
-/// Spawn the shell command in `cwd_dir`, wait with a wall-clock
-/// timeout, and format the result text. Extracted verbatim from
-/// `do_shell`. On unix the child starts its own session/process
-/// group so a timeout can terminate the whole group, not just
-/// the leader.
+/// Wait with a wall-clock timeout while retaining a bounded preview
+/// of each stream. The child starts its own process group on Unix.
 fn run_shell_command(
     command: &str,
     cwd_dir: cap_std::fs::Dir,
     cwd_display: PathBuf,
     timeout_secs: u64,
 ) -> String {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let pid_shared = Arc::new(Mutex::new(None::<i32>));
-    let pid_for_thread = Arc::clone(&pid_shared);
-    let command_owned = command.to_string();
-    let handle = std::thread::spawn(move || {
-        // Prefer zsh (the macOS default), fall back to bash/sh so the
-        // shell tool also works on stock Linux (e.g. minimal containers
-        // without zsh installed).
-        const SHELL_CANDIDATES: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
-        let child =
-            match spawn_shell_child(&SHELL_CANDIDATES, &command_owned, &cwd_dir, &cwd_display) {
-                Ok(child) => child,
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                    return;
-                }
-            };
-        // Publish the pid before waiting so the waiting thread can
-        // signal the whole process group on timeout.
-        match pid_for_thread.lock() {
-            Ok(mut slot) => *slot = Some(child.id() as i32),
-            Err(poisoned) => *poisoned.into_inner() = Some(child.id() as i32),
+    use crate::sys::process::{capture_with_timeout, drain_output};
+    let command = command.to_owned();
+    let spawn = move || {
+        // Prefer zsh on macOS, with bash and sh available on Linux.
+        const CANDIDATES: [&str; 3] = ["/bin/zsh", "/bin/bash", "/bin/sh"];
+        spawn_shell_child(&CANDIDATES, &command, &cwd_dir, &cwd_display)
+    };
+    let capture = |child| drain_output(child, stream_preview, stream_preview);
+    match capture_with_timeout(spawn, capture, Duration::from_secs(timeout_secs)) {
+        Ok(Some((status, stdout, stderr))) => {
+            let code = status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into());
+            format!("exit_code={code}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}")
         }
-        let out = child.wait_with_output();
-        let _ = tx.send(out);
-    });
-    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-        Ok(Ok(output)) => {
-            let _ = handle.join();
-            let stdout = truncate(&String::from_utf8_lossy(&output.stdout), 30_000);
-            let stderr = truncate(&String::from_utf8_lossy(&output.stderr), 30_000);
-            format!(
-                "exit_code={}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-                output
-                    .status
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "signal".into()),
-                stdout,
-                stderr
-            )
-        }
-        Ok(Err(e)) => format!("Error: failed to run shell command: {e}"),
-        Err(_) => {
-            // Timed out: terminate the child's whole process group
-            // (SIGTERM, brief poll, SIGKILL), then reap with a
-            // bounded wait instead of leaving it running detached.
-            #[cfg(unix)]
-            {
-                terminate_process_group(&pid_shared);
-                if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
-                    let _ = handle.join();
-                }
-                // Otherwise dropping `handle` detaches the worker
-                // rather than blocking past the timeout return.
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = handle;
-            }
-            format!("Error: shell command timed out after {timeout_secs}s (process group was terminated)")
-        }
+        Ok(None) => format!(
+            "Error: shell command timed out after {timeout_secs}s (process group was terminated)"
+        ),
+        Err(e) => format!("Error: failed to run shell command: {e}"),
     }
+}
+
+fn stream_preview(reader: impl std::io::Read) -> std::io::Result<String> {
+    use crate::sys::text::{scan_utf8, Preview};
+    let mut preview = Preview::new(30_000);
+    scan_utf8(reader, true, |text| preview.push_str(text))?;
+    Ok(preview.finish())
 }
 
 pub struct LocalTools {
@@ -232,18 +194,21 @@ pub struct LocalTools {
 impl LocalTools {
     /// Bound approval (P1 T7): the decision binds
     /// `(tool, args_json, thread_id, tool_call_id)` in prompt + audit.
-    fn approve_bound(
+    fn approve_bound_result(
         &self,
         tool: &str,
         args: &serde_json::Value,
         thread_id: &str,
         tool_call_id: &str,
-    ) -> bool {
+    ) -> Result<(), ApprovalDenial> {
         let summary = format!("{tool} {}", serde_json::to_string(args).unwrap_or_default());
-        matches!(
-            self.approver
-                .approve_bound(tool, &summary, thread_id, tool_call_id),
-            Decision::Allow
+        crate::safety::authorize(
+            &self.db,
+            self.approver.as_ref(),
+            tool,
+            &summary,
+            thread_id,
+            tool_call_id,
         )
     }
 
@@ -259,25 +224,15 @@ impl LocalTools {
             Ok(d) => d,
             Err(e) => return format!("Error: cannot read {}: {e}", resolved.display()),
         };
-        match dir.read_to_string(&rel) {
-            Ok(content) => {
-                let max_lines = args
-                    .get("max_lines")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(2000) as usize;
-                let lines: Vec<&str> = content.lines().collect();
-                let shown: Vec<String> = lines
-                    .iter()
-                    .take(max_lines)
-                    .enumerate()
-                    .map(|(i, l)| format!("{}|{}", i + 1, l))
-                    .collect();
-                let mut out = shown.join("\n");
-                if lines.len() > max_lines {
-                    out.push_str(&format!("\n…[{} more lines]", lines.len() - max_lines));
-                }
-                truncate(&out, 60_000)
-            }
+        let max_lines = args
+            .get("max_lines")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2000) as usize;
+        match dir
+            .open(&rel)
+            .and_then(|file| read::read_preview(file, max_lines))
+        {
+            Ok(preview) => preview,
             Err(e) => format!("Error: cannot read {}: {e}", resolved.display()),
         }
     }
@@ -377,7 +332,7 @@ impl LocalTools {
         };
         let mut hits = Vec::new();
         // Stack of `(io_rel, display_rel)` root-relative pairs, walked
-        // through the root handle. `metadata`/`read_to_string` on the
+        // through the root handle. `metadata`/`open` on the
         // handle follow symlinks only while they stay inside the
         // workspace, so nested escaping symlinks are neither descended
         // into nor searched; `confined_metadata` additionally follows
@@ -416,10 +371,7 @@ impl LocalTools {
                 }
             } else if md.is_file() {
                 visited_files += 1;
-                if let Ok(content) = dir.read_to_string(&effective) {
-                    if content.len() > 1_000_000 {
-                        continue;
-                    }
+                if let Ok(Some(content)) = dir.open(&effective).and_then(read::read_search_text) {
                     for (i, line) in content.lines().enumerate() {
                         if line.contains(query) {
                             hits.push(format!(
@@ -606,18 +558,15 @@ macro_rules! sync_impl {
                         return Some(result(id, gate_error));
                     }
                 }
-                if $mutating
-                    && !self.0.approve_bound(
+                if $mutating {
+                    if let Err(denial) = self.0.approve_bound_result(
                         $tool_name,
                         args,
                         context.group_id.as_str(),
                         id.as_str(),
-                    )
-                {
-                    return Some(result(
-                        id,
-                        format!("Error: user denied {} tool execution", $tool_name),
-                    ));
+                    ) {
+                        return Some(result(id, denial.tool_error($tool_name)));
+                    }
                 }
                 let cloned_args = args.clone();
                 let tools = self.0.clone_shallow();
@@ -688,20 +637,30 @@ pub fn local_tools(
     db: &Db,
     child_max_tool_calls: u64,
 ) -> Vec<Box<dyn Tool<ChannelSender>>> {
+    registry(workspace, approver, db, child_max_tool_calls).finish()
+}
+
+pub(super) fn registry(
+    workspace: &Arc<Workspace>,
+    approver: &Arc<dyn Approver>,
+    db: &Db,
+    child_max_tool_calls: u64,
+) -> crate::safety::Registry {
     let mk = || LocalTools {
         workspace: workspace.clone(),
         approver: approver.clone(),
         db: db.clone(),
         child_max_tool_calls,
     };
-    vec![
-        Box::new(ReadTool(mk())) as Box<dyn Tool<ChannelSender>>,
-        Box::new(ListTool(mk())),
-        Box::new(SearchTool(mk())),
-        Box::new(WriteTool(mk())),
-        Box::new(EditTool(mk())),
-        Box::new(ShellTool(mk())),
-    ]
+    use crate::safety::Registry;
+    let mut tools = Registry::default();
+    tools.push(ReadTool(mk()));
+    tools.push(ListTool(mk()));
+    tools.push(SearchTool(mk()));
+    tools.push(WriteTool(mk()));
+    tools.push(EditTool(mk()));
+    tools.push(ShellTool(mk()));
+    tools
 }
 
 /// Read-only tool set for worker (child) threads: `read`, `list`,
@@ -720,11 +679,12 @@ pub fn worker_tools(
         db: db.clone(),
         child_max_tool_calls,
     };
-    vec![
-        Box::new(ReadTool(mk())) as Box<dyn Tool<ChannelSender>>,
-        Box::new(ListTool(mk())),
-        Box::new(SearchTool(mk())),
-    ]
+    use crate::safety::Registry;
+    let mut tools = Registry::default();
+    tools.push(ReadTool(mk()));
+    tools.push(ListTool(mk()));
+    tools.push(SearchTool(mk()));
+    tools.finish()
 }
 
 #[cfg(test)]

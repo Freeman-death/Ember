@@ -8,6 +8,15 @@ use super::palette::Palette;
 use super::put_line;
 use super::wrap::width_of;
 
+pub(crate) fn help_scroll_limit(width: u16, height: u16) -> u16 {
+    let rows = if width >= 100 {
+        3 + HELP_COMMANDS.len().max(HELP_SHORTCUTS.len())
+    } else {
+        4 + HELP_COMMANDS.len() + HELP_SHORTCUTS.len()
+    };
+    (rows as u16).saturating_sub(height.saturating_sub(1))
+}
+
 pub(super) fn render_help(buf: &mut Buffer, area: Rect, pal: Palette, scroll: u16) {
     let wide = area.width >= 100;
     let mut content: Vec<Line<'static>> = Vec::new();
@@ -51,13 +60,9 @@ pub(super) fn render_help(buf: &mut Buffer, area: Rect, pal: Palette, scroll: u1
             content.push(Line::from(Span::styled((*s).to_string(), pal.muted())));
         }
     }
-    let foot = if wide {
-        "esc close · full tables scroll (§5)"
-    } else {
-        "esc close · scroll for all commands"
-    };
+    let foot = "esc close · ↑/↓ or PgUp/PgDn scroll";
     let body_h = (area.height.saturating_sub(1)) as usize;
-    let start = (scroll as usize).min(content.len());
+    let start = (scroll as usize).min(content.len().saturating_sub(body_h));
     for (i, line) in content.into_iter().skip(start).take(body_h).enumerate() {
         put_line(buf, area.x, area.y + i as u16, area.width, &line);
     }

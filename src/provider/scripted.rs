@@ -99,6 +99,9 @@ pub(super) fn last_tool_result_text(history: &[Message]) -> Option<String> {
     for msg in history.iter().rev() {
         if let Message::User { content } = msg {
             for part in content.iter().rev() {
+                if matches!(part, UserContent::Text(_)) {
+                    return None;
+                }
                 if let UserContent::ToolResult(tr) = part {
                     let text: Vec<String> = tr
                         .content

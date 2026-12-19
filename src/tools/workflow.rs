@@ -6,7 +6,7 @@
 //! bound approver, whose summary carries run + action + revision hash.
 //! The model cannot record test/review evidence through any tool.
 
-use crate::approver::{Approver, Decision};
+use crate::approver::Approver;
 use crate::config::WorkflowConfig;
 use crate::store::Db;
 use crate::tools::errors::WorkflowToolError;
@@ -116,9 +116,18 @@ impl WorkflowCreateTool {
         &self,
         args: &serde_json::Value,
         caller: &str,
-        _id: &ToolCallId,
+        id: &ToolCallId,
         _context: &ToolContext<ChannelSender>,
     ) -> Result<String, WorkflowToolError> {
+        crate::safety::authorize(
+            &self.shell.db,
+            self.shell.approver.as_ref(),
+            "workflow_create",
+            &args.to_string(),
+            caller,
+            id.as_str(),
+        )
+        .map_err(|_| WorkflowToolError::ApprovalDenied)?;
         let kind = arg_str(args, "kind");
         let title = arg_str(args, "title");
         let run_id = workflow::create_run(&self.shell.db, &kind, &title, caller)?;
@@ -166,11 +175,15 @@ impl WorkflowApproveTool {
             .ok_or(WorkflowToolError::NoRevision)?;
         workflow::gates_pass(&self.shell.db, &run)?;
         let summary = format!("workflow approve run={run_id} action={action} revision={revision}");
-        if self
-            .shell
-            .approver
-            .approve_bound("workflow_approve", &summary, caller, id.as_str())
-            != Decision::Allow
+        if crate::safety::authorize(
+            &self.shell.db,
+            self.shell.approver.as_ref(),
+            "workflow_approve",
+            &summary,
+            caller,
+            id.as_str(),
+        )
+        .is_err()
         {
             return Err(WorkflowToolError::ApprovalDenied);
         }
@@ -203,18 +216,24 @@ impl WorkflowPromoteTool {
             .clone()
             .ok_or(WorkflowToolError::NoRevision)?;
         workflow::gates_pass(&self.shell.db, &run)?;
-        if workflow::approval_for(&self.shell.db, &run_id, "staging_deploy", &revision)?.is_none() {
+        if workflow::current_approval_for(&self.shell.db, &run_id, "staging_deploy", &revision)?
+            .is_none()
+        {
             return Err(WorkflowToolError::MissingApproval {
                 action: "staging_deploy".to_string(),
                 revision,
             });
         }
         let summary = format!("workflow promote staging run={run_id} revision={revision}");
-        if self
-            .shell
-            .approver
-            .approve_bound("workflow_promote", &summary, caller, id.as_str())
-            != Decision::Allow
+        if crate::safety::authorize(
+            &self.shell.db,
+            self.shell.approver.as_ref(),
+            "workflow_promote",
+            &summary,
+            caller,
+            id.as_str(),
+        )
+        .is_err()
         {
             return Err(WorkflowToolError::PromoteDenied);
         }
@@ -249,7 +268,8 @@ impl WorkflowPreviewTool {
             .clone()
             .ok_or(WorkflowToolError::NoRevision)?;
         workflow::gates_pass(&self.shell.db, &run)?;
-        if workflow::approval_for(&self.shell.db, &run_id, "private_preview", &revision)?.is_none()
+        if workflow::current_approval_for(&self.shell.db, &run_id, "private_preview", &revision)?
+            .is_none()
         {
             return Err(WorkflowToolError::MissingApproval {
                 action: "private_preview".to_string(),
@@ -257,11 +277,15 @@ impl WorkflowPreviewTool {
             });
         }
         let summary = format!("workflow private preview run={run_id} revision={revision}");
-        if self
-            .shell
-            .approver
-            .approve_bound("workflow_preview", &summary, caller, id.as_str())
-            != Decision::Allow
+        if crate::safety::authorize(
+            &self.shell.db,
+            self.shell.approver.as_ref(),
+            "workflow_preview",
+            &summary,
+            caller,
+            id.as_str(),
+        )
+        .is_err()
         {
             return Err(WorkflowToolError::PreviewDenied);
         }

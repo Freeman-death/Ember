@@ -31,23 +31,29 @@ pub(crate) fn classify_status(status: reqwest::StatusCode, body: &str) -> Comple
     }
 }
 
-fn tool_call_arguments(acc: &ToolAccumulator) -> serde_json::Value {
-    if acc.arguments.trim().is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str(&acc.arguments).unwrap_or(serde_json::json!({}))
-    }
-}
-
 fn tool_call_chunks(
     tools: BTreeMap<usize, ToolAccumulator>,
 ) -> Vec<Result<StreamChunk, CompletionError>> {
     let mut chunks = Vec::new();
     for (_idx, acc) in tools {
+        // Validate every buffered argument string, including entries that
+        // cannot become calls because their function name is absent.
+        let arguments = if acc.arguments.is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str(&acc.arguments) {
+                Ok(value) => value,
+                Err(_) => {
+                    return vec![Err(CompletionError::provider(
+                        ErrorClass::Fatal,
+                        "OpenRouter returned malformed tool arguments",
+                    ))]
+                }
+            }
+        };
         if acc.name.is_empty() {
             continue;
         }
-        let arguments = tool_call_arguments(&acc);
         chunks.push(Ok(StreamChunk::ToolCall(ToolCall::new(
             if acc.id.is_empty() {
                 format!("call_{}", uuid::Uuid::new_v4().simple())
@@ -95,6 +101,9 @@ pub(crate) fn assemble_final(
         parsed_usage,
     } = acc;
     let mut chunks = tool_call_chunks(tools);
+    if chunks.iter().any(Result::is_err) {
+        return chunks;
+    }
     push_usage_extra(usage_sink, model_id, &parsed_usage);
     chunks.push(Ok(StreamChunk::Final(FinalResponse { usage })));
     chunks
@@ -123,15 +132,85 @@ pub(crate) fn drive_sse_stream(
                     return;
                 }
             };
-            for value in parser.push(&chunk) {
+            let values = match parser.push(&chunk) {
+                Ok(values) => values,
+                Err(error) => { yield Err(error); return; }
+            };
+            for value in values {
                 for item in acc.apply(&value) {
                     yield item;
                 }
             }
+        }
+        if let Err(error) = parser.finish() {
+            yield Err(error);
+            return;
         }
         for item in assemble_final(acc, &usage_sink, &model_id) {
             yield item;
         }
     };
     Box::pin(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn finish(parts: &[(usize, &str)]) -> Vec<Result<StreamChunk, CompletionError>> {
+        let mut acc = StreamAccumulator::new();
+        for &(index, arguments) in parts {
+            acc.apply(&json!({"choices":[{"delta":{"tool_calls":[{
+                "index":index,"id":format!("id{index}"),
+                "function":{"name":"read","arguments":arguments}
+            }]}}]}));
+        }
+        assemble_final(acc, &Arc::new(UsageExtraSink::new()), "fixture")
+    }
+
+    #[test]
+    fn truncated_arguments_at_eof_reject_entire_batch_without_disclosure(
+    ) -> Result<(), &'static str> {
+        for bad in [r#"{"path":"secret"#, "secret", " "] {
+            let chunks = finish(&[(0, "{}"), (1, bad)]);
+            let [Err(error)] = chunks.as_slice() else {
+                return Err("expected only a provider error");
+            };
+            assert!(!error.to_string().contains("secret"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_unnamed_call_rejects_mixed_batch() -> Result<(), &'static str> {
+        let mut acc = StreamAccumulator::new();
+        acc.apply(&json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"valid","function":{"name":"read","arguments":"{}"}},
+            {"index":1,"id":"unnamed","function":{"arguments":"{\"path\":"}}
+        ]}}]}));
+        let chunks = assemble_final(acc, &Arc::new(UsageExtraSink::new()), "fixture");
+        let [Err(error)] = chunks.as_slice() else {
+            return Err("expected only a sanitized provider error");
+        };
+        assert!(error.to_string().contains("malformed tool arguments"));
+        assert!(!error.to_string().contains("path"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_and_empty_arguments_preserve_call_order() -> Result<(), &'static str> {
+        let chunks = finish(&[(2, "{}"), (0, r#"{"path":"#), (1, ""), (0, r#""abc"}"#)]);
+        let [Ok(StreamChunk::ToolCall(a)), Ok(StreamChunk::ToolCall(b)), Ok(StreamChunk::ToolCall(c)), Ok(StreamChunk::Final(_))] =
+            chunks.as_slice()
+        else {
+            return Err("expected three calls and final");
+        };
+        assert_eq!(a.id, "id0");
+        assert_eq!(a.function.arguments, json!({"path":"abc"}));
+        assert_eq!(b.function.arguments, json!({}));
+        assert_eq!(c.function.arguments, json!({}));
+
+        Ok(())
+    }
 }
