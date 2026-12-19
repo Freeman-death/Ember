@@ -226,7 +226,10 @@ Design points that matter:
   of the action. Plain CLI transcripts show `[redacted]` for tool arguments
   unless the registry classifies the tool as a local read. This applies
   even when the call is denied. Approval prompts, audit records and tool
-  results retain their original format. All paths are confined to
+  results retain their original format. Workflow agents use a separate
+  SQLite approval broker. A live worker can act only after the transaction
+  marks exactly one matching decision consumed and commits. A skipped update
+  denies the call. All paths are confined to
   the workspace root (symlink-aware), and shell children inherit only an
   allowlisted environment (`PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*,
   TERM, TMPDIR, TZ, PWD`, plus anything named in `EMBER_SHELL_ENV_ALLOW`).
