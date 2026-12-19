@@ -69,9 +69,30 @@ claim to `pending` **before** the first claim (`startup.reclaim` in the log),
 so at-least-once delivery plus idempotent handlers means one effect
 (`tests/t01_daemon.rs::sigkill_claim_is_reclaimed_and_effect_runs_once`).
 
+### Engine supervision
+
+The daemon gives engine startup 60 seconds to become ready. On a readiness
+timeout it records `daemon.engine.overrun` with phase `readiness`, requests
+shutdown and waits for the engine to exit before returning a startup error.
+
+After dispatch drain and control-server shutdown, the engine gets 5 seconds
+to reply. A reply timeout logs phase `reply`. Joining the thread then has
+a separate 5-second warning budget. If cleanup is still running, the daemon
+logs phase `cleanup` once and keeps waiting for the same thread. Thus an
+unresponsive engine raises a warning within 10 seconds of the engine stop
+request, subject to runtime scheduling. Neither timer is a forced exit.
+The drain budget and time spent stopping other services are separate.
+
 If the engine command channel closes during a turn, the session actor stops
 reading commands, waits for that turn to finish and rejects queued prompts.
 Closing the channel does not acknowledge shutdown or release the writer lock.
+
+On an overrun, alert the service supervisor and inspect the stalled process.
+Do not remove the instance lock or start another writer. Keep waiting for
+a delayed commit where possible. If supervised process termination is
+unavoidable, confirm the old process has exited before restart and reconcile
+interrupted work before retrying external effects. A stop deadline imposed by
+a service manager can interrupt cleanup. Allow for all shutdown phases.
 
 ## Logs
 
@@ -93,6 +114,13 @@ most `EMBER_DAEMON_LOG_BACKUPS` (default 3) rotated files are kept.
 **Never logged:** event payloads, prompts, message bodies, credentials. Call
 sites pass identifiers, counters and static outcome words only; values are
 reduced to a single JSON-safe line so a crafted value cannot forge a record.
+
+A shutdown reply and engine cleanup are separate outcomes. If cleanup fails,
+look for the error event `daemon.engine.cleanup` with outcome `failed`,
+`panicked` or `join_failed`. The daemon omits error and panic payloads from
+the event. The acknowledgement bit and process exit policy are unchanged.
+On restart the daemon marks interrupted agent attempts failed before admitting
+new work. Check the affected runs before retrying any external action.
 
 ## Configuration
 
@@ -286,41 +314,68 @@ dead-lettered. The remaining cases are:
 * `transition_errors` counts failed writes. A retained claim can be recovered
   after lease expiry. Inspect durable state before considering any replay.
 * `retry_inspection_errors` counts successful retry writes whose resulting
-  pending/dead state could not be verified. Do not assume another retry is due.
+  pending/dead state or attempt number could not be verified. The dispatcher
+  inspects the row inside the retry transaction and reports only after commit. Do not assume another retry is due.
 * `superseded` means the guarded update matched no claimed row. This includes
-  intentional release on pause. It cannot detect a new claim on the same ID.
+  intentional release on pause. A generation mismatch also lands here after reclaim.
 * `deferred` leaves settlement to a worker or a later claim after capacity
   becomes available. A worker crash can leave a lease outstanding.
 
 Handler errors and missing registrations are diagnostic counts that overlap
 these buckets. The daemon reports aggregate counts in its rotating log.
 Standalone polling emits one warning per continuous series of faulty ticks.
+Deferred command workers report settlement write or read failures through
+`dispatch.deferred_error`. Unmatched writes (stale receipts or publication
+still outstanding) increment `dispatch.deferred_unsettled`. The daemon drains
+these counters once per poll and when the claim loop ends. They contain no
+event data and can be lost on abrupt shutdown. Recovery relies on leases.
 A write or inspection fault imposes a minimum one-second poll interval in
 both loops. Shutdown can interrupt that wait.
 
-### Open ownership decision (#143)
+### Claim generations (#143, owner-approved draft)
 
-The following is a proposed policy pending approval. Current updates check
-only event ID and claimed status. Even after expiry, an old claimant can
-settle a replacement claim. Clock jumps can accelerate or delay reclaim.
+The [owner-approved plan](https://github.com/Freeman-death/Ember/issues/143#issuecomment-7856352758)
+uses migration 0020 to introduce a per-event generation table. The approved policy
+is local to Ember. There is no upstream Infinity lease policy to inherit.
+The generation advances in the transaction that grants each lease, including
+pause-filtered claims and legacy command reservations. An expired receipt
+remains valid until the queue actually releases or reclaims the event.
+A release followed by a claim in the same second grants a different receipt.
+Time changes may alter when recovery runs but cannot restore old authority.
 
-* Fence ordinary completion, retry, failure and release with a generation
-  incremented atomically on each claim in both claim paths and legacy command
-  admission. A handoff invalidates the old generation. Expiry alone makes
-  the row eligible for handoff. Renewal can reduce overlap but cannot fence it.
-* Apply that rule to acknowledge-only webhooks and workflow notifications
-  (awaiting continue, notification audit, escalation and budget pause),
-  workflow transitions (run start, completion, failure, cancellation and
-  user commands), unregistered kinds and synchronous node execution.
-  Preserve transactional handling of direct pending workflow commands.
-* For deferred command nodes, preserve intent before spawn and deduplicated
-  publication. A late worker may publish evidence for the pinned attempt.
-  Only the current generation should acknowledge after checking durable
-  publication. Carry the generation through capacity release, cancellation,
-  retry and terminal failure too. Legacy command settlement needs the same
-  guard. Never replay an ambiguous shell invocation on process death.
+The first generation starts at a randomized positive offset to reduce
+accidental collisions across independent databases. Receipts are local to
+one database and its trusted workers. They are not authorization tokens.
+Never transfer them across databases, snapshots or backup restores.
 
-The generation requires an approved numbered migration. SQLite can serialize
-claim changes and durable results. It cannot guarantee a remote or shell
-effect ran once. Require an external idempotency key or reconcile ambiguous
-effects before allowing replay.
+Rust callers of completion, retry, failure and release must pass the opaque
+`EventClaim` from the claimed row's `claim()` method instead of the event ID.
+An ordinary read grants no authority. Event IDs and deduplication keys stay
+stable across claims. No CLI or event payload migration is necessary.
+
+* Acknowledge-only webhook and notification handlers use the dispatcher
+  receipt, as do unknown handlers, failures and retries.
+* Workflow admission of run starts, node events, cancellations and user
+  commands checks the receipt in the write transaction. Direct pending
+  workflow commands retain their transactional acknowledgement. Legacy
+  commands reject settlement after handoff and never replay shell operands.
+* Deferred commands check the receipt during capacity requeue, durable
+  intent, publication and acknowledgement. Redelivery can acknowledge
+  existing publication by its stable execution key. If a handoff wins
+  during an external command, stale publication is refused. The original
+  intent prevents a second spawn. Recovery may record a command failure
+  without a result, even if the external effect occurred. Reconcile the
+  external state before any manual action. SQLite cannot guarantee exactly
+  one external effect.
+
+Stop older writers and back up the database before upgrading. In-flight
+0019 claims are recovered on lease reclaim. Rollback requires restoring the
+pre-upgrade backup before using the old binary.
+
+### Cancelling a running command
+
+The daemon waits for its local command worker to exit before acknowledging
+cancellation. While the attempt is live, its cancellation event returns to
+the queue for one second without spending the retry budget. A cancelled
+worker discards unpublished output. Cancellation cannot undo external
+effects. After process death reconcile those effects against durable intent.

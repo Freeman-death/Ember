@@ -349,8 +349,8 @@ pub struct Daemon {
     /// by the ingress header timeout.
     http_stop: Arc<AtomicBool>,
     http_thread: Option<std::thread::JoinHandle<()>>,
-    /// Released when the daemon is dropped (flock closes with the fd).
-    _lock: InstanceLock,
+    /// Released after both the daemon and the engine thread finish.
+    _lock: Arc<InstanceLock>,
 }
 
 impl Daemon {
@@ -398,7 +398,7 @@ impl Daemon {
         // Flock *before* the database is opened and before the control
         // socket's stale-cleanup runs (T01 D1): a second instance fails
         // here and never touches a live daemon's socket or DB.
-        let lock = InstanceLock::acquire(&config.data_dir, std::process::id())?;
+        let lock = Arc::new(InstanceLock::acquire(&config.data_dir, std::process::id())?);
         let mut logger = JsonLogger::open(config.log.clone()).map_err(|_| DaemonError::Log)?;
         let db = Db::open(&app.db_path)?;
         let db = if std::env::var_os("EMBER_WORKFLOW_COMMANDS").as_deref()
@@ -434,7 +434,10 @@ impl Daemon {
             ],
         );
         let hub = hub.unwrap_or_else(|| Arc::new(session::SessionHub::new()));
-        let engine = runtime::spawn_engine_with_hub(app, approver, hub.clone())?;
+        let engine =
+            runtime::spawn_supervised(app, approver, hub.clone(), Some(lock.clone()), |phase| {
+                runtime::warn_overrun(&mut logger, phase);
+            })?;
         let runner = runner.unwrap_or_else(|| {
             Arc::new(EngineTurnRunner::new_with_flag(
                 engine.control(),
@@ -590,7 +593,7 @@ async fn run_loop(
     if let Some(slots) = &db.command_slots {
         slots.close();
     }
-    let exit = exit?;
+    report::log_deferred(logger, db);
     // Stop the control listener (a signal-initiated drain must not leave
     // it accepting) and let any in-flight connection handler finish.
     if let Some(state) = &control_state {
@@ -599,7 +602,15 @@ async fn run_loop(
     if let Some(task) = control_task {
         let _ = task.await;
     }
-    let report = engine.shutdown_report(DEFAULT_ENGINE_STOP_TIMEOUT).await;
+    let report = engine
+        .shutdown_supervised(
+            DEFAULT_ENGINE_STOP_TIMEOUT,
+            runtime::ENGINE_CLEANUP_WARNING,
+            |phase| runtime::warn_overrun(logger, phase),
+        )
+        .await;
+    report.cleanup.log_failure(logger);
+
     let acknowledged = report.ack.acknowledged();
     logger.log(
         if acknowledged {
@@ -613,7 +624,7 @@ async fn run_loop(
             ("ack_status", FieldValue::Text(report.ack.as_str())),
         ],
     );
-    Ok(exit)
+    exit
 }
 
 enum TickOutcome {
@@ -635,6 +646,7 @@ async fn claim_loop(
 ) -> Result<DaemonExit, DaemonError> {
     let mut last_sweep = None;
     loop {
+        report::log_deferred(logger, db);
         let now = now_unix();
         if last_sweep != Some(now) {
             last_sweep = Some(now);

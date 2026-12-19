@@ -38,7 +38,9 @@ fn storage_faults_preserve_claim_and_atomic_effect() {
     let path = dir.path().join("t.db");
     let event = new_test_event("durable", 100);
     let id = enqueue_inserted(&db, &event);
-    assert_eq!(db.claim_batch(1, 100, 10).unwrap()[0].id, id);
+    let rows = db.claim_batch(1, 100, 10).unwrap();
+    assert_eq!(rows[0].id, id);
+    let receipt = rows[0].claim();
     {
         let conn = db.lock().unwrap();
         // Bound this connection alone. Force allocation after changing the
@@ -61,7 +63,7 @@ fn storage_faults_preserve_claim_and_atomic_effect() {
             .unwrap();
         assert_eq!(limit, pages);
     }
-    let err = db.complete_event(id, 101).unwrap_err();
+    let err = db.complete_event(receipt, 101).unwrap_err();
     assert_eq!(
         err.to_string(),
         "sqlite store: database operation failed (disk full)"
@@ -81,7 +83,7 @@ fn storage_faults_preserve_claim_and_atomic_effect() {
     );
     let readonly = Db::open(&path).unwrap();
     *readonly.lock().unwrap() = conn;
-    let err = readonly.complete_event(id, 101).unwrap_err();
+    let err = readonly.complete_event(receipt, 101).unwrap_err();
     assert_eq!(
         err.to_string(),
         "sqlite store: database operation failed (read-only database)"
@@ -91,12 +93,12 @@ fn storage_faults_preserve_claim_and_atomic_effect() {
 
     let db = Db::open(&path).unwrap();
     verify(&db, id, EVENT_STATUS_CLAIMED, 0);
-    assert!(db.complete_event(id, 102).unwrap());
+    assert!(db.complete_event(receipt, 102).unwrap());
     verify(&db, id, EVENT_STATUS_DONE, 1);
     drop(db);
 
     let db = Db::open(&path).unwrap();
-    assert!(!db.complete_event(id, 103).unwrap());
+    assert!(!db.complete_event(receipt, 103).unwrap());
     assert!(matches!(
         db.enqueue_event(&event).unwrap(),
         EnqueueResult::Duplicate
@@ -109,7 +111,9 @@ fn deferred_commit_failure_rolls_back_completion_and_effect_across_reopens() {
     let (dir, db) = open_test_db();
     let path = dir.path().join("t.db");
     let id = enqueue_inserted(&db, &new_test_event("commit", 100));
-    assert_eq!(db.claim_batch(1, 100, 10).unwrap()[0].id, id);
+    let rows = db.claim_batch(1, 100, 10).unwrap();
+    assert_eq!(rows[0].id, id);
+    let receipt = rows[0].claim();
     {
         let mut conn = db.lock().unwrap();
         conn.execute_batch(
@@ -145,11 +149,11 @@ fn deferred_commit_failure_rolls_back_completion_and_effect_across_reopens() {
         .unwrap()
         .execute("INSERT INTO parents VALUES(1)", [])
         .unwrap();
-    assert!(db.complete_event(id, 102).unwrap());
+    assert!(db.complete_event(receipt, 102).unwrap());
     drop(db);
     for _ in 0..2 {
         let db = Db::open(&path).unwrap();
-        assert!(!db.complete_event(id, 103).unwrap());
+        assert!(!db.complete_event(receipt, 103).unwrap());
         verify(&db, id, EVENT_STATUS_DONE, 1);
     }
 }

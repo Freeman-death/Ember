@@ -73,6 +73,7 @@ pub(super) fn run(
     a: &NodeAttempt,
     config: &GateConfig,
     now: i64,
+    claim: Option<crate::store::EventClaim>,
 ) -> ResultOf<WorkflowEventApplication> {
     let dedup = execution::execution_key(id, a)?;
     let staged = if let Some(spec) = &config.snapshot {
@@ -99,6 +100,7 @@ pub(super) fn run(
     };
     let mut conn = db.lock()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    execution::require_current(&tx, claim)?;
     if execution::eligible(&tx, id, a)?.is_none() || settled(&tx, &dedup)? {
         return Ok(WorkflowEventApplication::Unchanged);
     }

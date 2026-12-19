@@ -28,8 +28,8 @@
 //! here is only the polling loop those will drive.
 
 use crate::store::{
-    configured_event_lease_secs, event_retry_available_at, Db, EventRecord, SqliteStoreError,
-    EVENT_STATUS_DEAD, EVENT_STATUS_PENDING,
+    configured_event_lease_secs, event_retry_available_at, events::RetryState, Db, EventRecord,
+    SqliteStoreError,
 };
 use async_trait::async_trait;
 use futures_util::stream::{self, StreamExt};
@@ -363,7 +363,7 @@ async fn handle_and_apply(
     let Some(handler) = handler else {
         return db
             .fail_event(
-                ev.id,
+                ev.claim(),
                 &format!("no handler registered for kind '{}'", ev.kind),
             )
             .map(|updated| {
@@ -376,7 +376,7 @@ async fn handle_and_apply(
     };
     match handler.handle(ev, ctx).await {
         Ok(HandlerOutcome::Deferred) => Ok(ApplyOutcome::Deferred),
-        Ok(HandlerOutcome::Done) => db.complete_event(ev.id, now).map(|updated| {
+        Ok(HandlerOutcome::Done) => db.complete_event(ev.claim(), now).map(|updated| {
             if updated {
                 ApplyOutcome::Applied(Applied::Done)
             } else {
@@ -391,7 +391,7 @@ async fn handle_and_apply(
             };
             apply_retry(db, ev, &reason, available_at)
         }
-        Ok(HandlerOutcome::Fail(reason)) => db.fail_event(ev.id, &reason).map(|updated| {
+        Ok(HandlerOutcome::Fail(reason)) => db.fail_event(ev.claim(), &reason).map(|updated| {
             if updated {
                 ApplyOutcome::Applied(Applied::Failed)
             } else {
@@ -416,15 +416,11 @@ fn apply_retry(
     reason: &str,
     available_at: i64,
 ) -> Result<ApplyOutcome, SqliteStoreError> {
-    if !db.retry_event(ev.id, reason, available_at)? {
-        return Ok(ApplyOutcome::Superseded);
-    }
-    Ok(match db.get_event(ev.id) {
-        Ok(Some(row)) if row.status == EVENT_STATUS_DEAD => ApplyOutcome::Applied(Applied::Dead),
-        Ok(Some(row)) if row.status == EVENT_STATUS_PENDING => {
-            ApplyOutcome::Applied(Applied::Retried)
-        }
-        _ => ApplyOutcome::RetryUnknown,
+    Ok(match db.retry_and_inspect(ev, reason, available_at)? {
+        RetryState::Superseded => ApplyOutcome::Superseded,
+        RetryState::Dead => ApplyOutcome::Applied(Applied::Dead),
+        RetryState::Pending => ApplyOutcome::Applied(Applied::Retried),
+        RetryState::Unknown => ApplyOutcome::RetryUnknown,
     })
 }
 

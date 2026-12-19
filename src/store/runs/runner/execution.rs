@@ -5,11 +5,25 @@ mod commands;
 use super::*;
 use crate::dispatcher::HandlerOutcome;
 use crate::store::runs::{node_run_record, NodeRunRecord};
+use crate::store::EventClaim;
 use crate::workflow::def::NodeConfig;
 use crate::workflow::executors::{ExecutionError, NodeExecutor, RunCtx, StartOutcome};
 use crate::workflow::runner::branches::producer;
 pub(crate) use agents::AgentJob;
+pub(super) use commands::defer_live_cancel;
 use std::collections::BTreeMap;
+
+pub(super) fn require_current(
+    conn: &Connection,
+    claim: Option<EventClaim>,
+) -> Result<(), WorkflowRunError> {
+    if let Some(receipt) = claim {
+        if !receipt.current(conn)? {
+            return Err(WorkflowRunError::InvalidTransition);
+        }
+    }
+    Ok(())
+}
 
 struct Work {
     attempt: NodeRunRecord,
@@ -42,10 +56,21 @@ impl Db {
             branch_id: branch_id.into(),
             attempt,
         };
+        self.execute_attempt(run_id, a, now, None).await
+    }
+
+    async fn execute_attempt(
+        &self,
+        run_id: &str,
+        a: NodeAttempt,
+        now: i64,
+        claim: Option<EventClaim>,
+    ) -> Result<WorkflowEventApplication, WorkflowRunError> {
         let key = execution_key(run_id, &a)?;
         let work = {
             let mut conn = self.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_current(&tx, claim)?;
             let Some((run, row)) = eligible(&tx, run_id, &a)? else {
                 return Ok(WorkflowEventApplication::Unchanged);
             };
@@ -64,7 +89,7 @@ impl Db {
                 let db = self.clone();
                 let cfg = cfg.clone();
                 return tokio::task::spawn_blocking(move || {
-                    gates::run(&db, &work.attempt.run_id, &a, &cfg, now)
+                    gates::run(&db, &work.attempt.run_id, &a, &cfg, now, claim)
                 })
                 .await
                 .map_err(|_| WorkflowRunError::InvalidTransition)?;
@@ -72,9 +97,11 @@ impl Db {
         }
         if matches!(work.config, NodeConfig::Command(_)) && self.command_workspace.is_some() {
             let db = self.clone();
-            return tokio::task::spawn_blocking(move || commands::run(&db, &a, &work, key, now))
-                .await
-                .map_err(|_| WorkflowRunError::InvalidTransition)?;
+            return tokio::task::spawn_blocking(move || {
+                commands::run(&db, &a, &work, key, now, claim)
+            })
+            .await
+            .map_err(|_| WorkflowRunError::InvalidTransition)?;
         }
         if work.config.snapshot().is_some()
             && matches!(
@@ -86,6 +113,7 @@ impl Db {
                 &a,
                 &work,
                 key,
+                claim,
                 |_, _| {
                     Ok(Ok(StartOutcome::Completed {
                         port: String::new(),
@@ -101,7 +129,7 @@ impl Db {
             outputs: &work.outputs,
         };
         let outcome = work.config.start(&work.attempt, &ctx).await;
-        self.publish_result(&a, &work, key, |_, _| Ok(outcome), now)
+        self.publish_result(&a, &work, key, claim, |_, _| Ok(outcome), now)
     }
 
     fn publish_result(
@@ -109,6 +137,7 @@ impl Db {
         a: &NodeAttempt,
         work: &Work,
         key: String,
+        claim: Option<EventClaim>,
         settle: impl FnOnce(
             &Connection,
             &mut Value,
@@ -118,6 +147,7 @@ impl Db {
         let run_id = &work.attempt.run_id;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_current(&tx, claim)?;
         // Cancellation, pause or another caller may have won the race.
         if eligible(&tx, run_id, a)?.is_none() {
             return Ok(WorkflowEventApplication::Unchanged);
@@ -263,15 +293,16 @@ impl Db {
     // may be a no-op while publication still needs to run.
     pub(crate) async fn dispatch_workflow_ready(
         &self,
-        event_id: i64,
+        claim: EventClaim,
         now: i64,
     ) -> Result<HandlerOutcome, WorkflowRunError> {
+        let event_id = claim.id;
         let event = read_workflow_event(&*self.lock()?, event_id)?;
         let RunnerInput::Attempt(a, AttemptEvent::Ready) = event.input else {
             return Err(WorkflowRunError::InvalidEvent);
         };
         let id = &event.run_id;
-        self.apply_event(event_id, now, true)?;
+        self.apply_claimed_workflow_event(claim, now)?;
         let (status, paused, active, command) = self
             .lock()?
             .query_row(
@@ -294,20 +325,17 @@ impl Db {
             .optional()?
             .ok_or(WorkflowRunError::NodeAttemptMissing)?;
         if (paused && status == NodeRunStatus::Running) || status == NodeRunStatus::Ready {
-            self.release_claimed_event(event_id)?;
+            self.release_claimed_event(claim)?;
             return Ok(HandlerOutcome::Done);
         }
         if status == NodeRunStatus::Running && active {
             if let (true, Some(slots)) = (command, &self.command_slots) {
-                return commands::dispatch(self, event_id, now, event.run_id, a, slots);
+                return commands::dispatch(self, claim, now, event.run_id, a, slots);
             }
-            match self
-                .execute_workflow_node(id, &a.node_key, &a.branch_id, a.attempt, now)
-                .await
-            {
+            match self.execute_attempt(id, a, now, Some(claim)).await {
                 // A pause or cancellation won the race with publication.
                 Err(WorkflowRunError::InvalidTransition) => {
-                    self.release_claimed_event(event_id)?;
+                    self.release_claimed_event(claim)?;
                 }
                 other => {
                     other?;
@@ -315,5 +343,77 @@ impl Db {
             }
         }
         Ok(HandlerOutcome::Done)
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use crate::workflow::def::{EmptyConfig, GateConfig};
+
+    #[test]
+    fn stale_result_and_gate_are_refused_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("receipt.db")).unwrap();
+        db.enqueue_event(&NewEvent::new(None, "node.ready", "{}", "ready", 100))
+            .unwrap();
+        let claim = db.claim_batch(1, 100, 5).unwrap()[0].claim();
+        db.reclaim_expired_leases(105).unwrap();
+        let current = db.claim_batch(1, 105, 5).unwrap()[0].claim();
+        let a = NodeAttempt {
+            node_key: "gate".into(),
+            branch_id: "main".into(),
+            attempt: 1,
+        };
+        let cfg = GateConfig {
+            snapshot: None,
+            prompt: "review".into(),
+            requires: vec![],
+            action: None,
+            independent: true,
+        };
+        assert!(matches!(
+            gates::run(&db, "r", &a, &cfg, 106, Some(claim)),
+            Err(WorkflowRunError::InvalidTransition)
+        ));
+        let work = Work {
+            attempt: NodeRunRecord {
+                run_id: "r".into(),
+                def_id: "d".into(),
+                def_version: 1,
+                node_key: "gate".into(),
+                branch_id: "main".into(),
+                attempt: 1,
+                status: NodeRunStatus::Running,
+                port: None,
+                input_json: None,
+                output_json: None,
+                prompt_override: None,
+                role_version: None,
+                thread_id: None,
+                error: None,
+                started_at: Some(100),
+                finished_at: None,
+            },
+            config: NodeConfig::Start(EmptyConfig { snapshot: None }),
+            input: Value::Null,
+            run_input: Value::Null,
+            outputs: BTreeMap::new(),
+        };
+        let mut called = false;
+        let result = db.publish_result(
+            &a,
+            &work,
+            "key".into(),
+            Some(claim),
+            |_, _| {
+                called = true;
+                Err(WorkflowRunError::InvalidEvent)
+            },
+            106,
+        );
+        assert!(matches!(result, Err(WorkflowRunError::InvalidTransition)));
+        assert!(!called);
+        assert!(db.complete_event(current, 106).unwrap());
     }
 }

@@ -93,7 +93,7 @@ fn daemon_restart_preserves_completed_node_and_dispatches_continue() {
 
 fn acknowledge_fixture_events(db: &Db) {
     for event in db.claim_batch(100, 100, 10).unwrap() {
-        assert!(db.complete_event(event.id, 100).unwrap());
+        assert!(db.complete_event(event.claim(), 100).unwrap());
     }
 }
 
