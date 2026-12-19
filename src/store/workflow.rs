@@ -105,11 +105,20 @@ impl Db {
         current_stage: &str,
     ) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
-        conn.prepare_cached(
+        Self::set_workflow_run_status_on(&conn, run_id, status, current_stage)?;
+        Ok(())
+    }
+
+    fn set_workflow_run_status_on(
+        conn: &rusqlite::Connection,
+        run_id: &str,
+        status: &str,
+        current_stage: &str,
+    ) -> Result<usize, SqliteStoreError> {
+        Ok(conn.prepare_cached(
             "UPDATE workflow_runs SET status=?2, current_stage=?3, updated_at=?4 WHERE run_id=?1",
         )?
-        .execute(params![run_id, status, current_stage, now_unix()])?;
-        Ok(())
+        .execute(params![run_id, status, current_stage, now_unix()])?)
     }
 
     pub fn list_workflow_stages(
@@ -147,11 +156,20 @@ impl Db {
         status: &str,
     ) -> Result<(), SqliteStoreError> {
         let conn = self.lock()?;
-        conn.prepare_cached(
+        Self::set_workflow_stage_status_on(&conn, run_id, stage_key, status)?;
+        Ok(())
+    }
+
+    fn set_workflow_stage_status_on(
+        conn: &rusqlite::Connection,
+        run_id: &str,
+        stage_key: &str,
+        status: &str,
+    ) -> Result<usize, SqliteStoreError> {
+        Ok(conn.prepare_cached(
             "UPDATE workflow_stages SET status=?3, updated_at=?4 WHERE run_id=?1 AND stage_key=?2",
         )?
-        .execute(params![run_id, stage_key, status, now_unix()])?;
-        Ok(())
+        .execute(params![run_id, stage_key, status, now_unix()])?)
     }
 
     // Capture before reading the run. A concurrent snapshot (even of
@@ -273,16 +291,13 @@ impl Db {
         revision_hash: &str,
         approver: &str,
     ) -> Result<i64, SqliteStoreError> {
-        self.insert_current_approval(
-            run_id,
-            action,
-            revision_hash,
-            approver,
-            self.workflow_generation(run_id)?,
-        )
+        let generation = self.workflow_generation(run_id)?;
+        let conn = self.lock()?;
+        Self::insert_current_approval(&conn, run_id, action, revision_hash, approver, generation)
     }
 
-    pub(crate) fn insert_current_approval(
+    /// A failed stage transition must not leave a usable grant behind.
+    pub(crate) fn approve_workflow_action(
         &self,
         run_id: &str,
         action: &str,
@@ -290,7 +305,38 @@ impl Db {
         approver: &str,
         generation: Option<i64>,
     ) -> Result<i64, SqliteStoreError> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let id = Self::insert_current_approval(
+            &tx,
+            run_id,
+            action,
+            revision_hash,
+            approver,
+            generation,
+        )?;
+        if matches!(action, "staging_deploy" | "private_preview")
+            && (Self::set_workflow_stage_status_on(&tx, run_id, "approve", "done")? != 1
+                || Self::set_workflow_stage_status_on(&tx, run_id, action, "running")? != 1
+                || Self::set_workflow_run_status_on(&tx, run_id, "running", action)? != 1)
+        {
+            return Err(SqliteStoreError::Database {
+                operation: "advance approved workflow",
+                kind: "missing stage or run",
+            });
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn insert_current_approval(
+        conn: &rusqlite::Connection,
+        run_id: &str,
+        action: &str,
+        revision_hash: &str,
+        approver: &str,
+        generation: Option<i64>,
+    ) -> Result<i64, SqliteStoreError> {
         let written = conn.execute(
             "INSERT INTO workflow_approvals
              (run_id, stage_key, node_key, action, revision_hash, approver, created_at)
@@ -570,3 +616,6 @@ fn reset_stages(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod approval_faults;

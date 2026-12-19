@@ -204,3 +204,50 @@ async fn failed_completion_commit_removes_unpublished_log() {
         0
     );
 }
+
+#[test]
+fn interrupted_approval_never_leaves_a_usable_grant() {
+    use ember::workflow::{approve, promote_to_staging, status_summary};
+    for (operation, failure) in [
+        ("INSERT ON workflow_approvals", "ABORT, 'private-marker'"),
+        (
+            "UPDATE OF status ON workflow_stages",
+            "ABORT, 'private-marker'",
+        ),
+        (
+            "UPDATE OF status ON workflow_runs",
+            "ABORT, 'private-marker'",
+        ),
+        ("UPDATE OF status ON workflow_stages", "IGNORE"),
+        ("UPDATE OF status ON workflow_runs", "IGNORE"),
+    ] {
+        let (tmp, db, app, store) = super::fixture_app();
+        let (run, rev) = super::gated_app_run(&db, &app, &store);
+        let path = tmp.path().join("data/ember.db");
+        let before = status_summary(&db, &run).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER interrupt_grant BEFORE {operation}
+             BEGIN SELECT RAISE({failure}); END;"
+        ))
+        .unwrap();
+        let err = approve(&db, &run, "staging_deploy", "operator", &rev).unwrap_err();
+        assert!(!err.to_string().contains("private-marker"));
+        drop(db);
+        conn.execute_batch("DROP TRIGGER interrupt_grant;").unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        assert!(
+            db.list_workflow_approvals(&run).unwrap().is_empty(),
+            "{operation}"
+        );
+        assert_eq!(status_summary(&db, &run).unwrap(), before);
+        let staging = store.join("staging");
+        assert!(promote_to_staging(&db, &run, &staging).is_err());
+        assert!(!staging.join(&run).exists());
+        approve(&db, &run, "staging_deploy", "operator", &rev).unwrap();
+        assert_eq!(db.list_workflow_approvals(&run).unwrap().len(), 1);
+        promote_to_staging(&db, &run, &staging).unwrap();
+    }
+}

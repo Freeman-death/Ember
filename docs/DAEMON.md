@@ -83,6 +83,10 @@ unresponsive engine raises a warning within 10 seconds of the engine stop
 request, subject to runtime scheduling. Neither timer is a forced exit.
 The drain budget and time spent stopping other services are separate.
 
+If the engine command channel closes during a turn, the session actor stops
+reading commands, waits for that turn to finish and rejects queued prompts.
+Closing the channel does not acknowledge shutdown or release the writer lock.
+
 On an overrun, alert the service supervisor and inspect the stalled process.
 Do not remove the instance lock or start another writer. Keep waiting for
 a delayed commit where possible. If supervised process termination is
