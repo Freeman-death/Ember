@@ -39,3 +39,37 @@ fn abandoning_queued_prompts_returns_explicit_failures() {
         Err(AttachError::Unavailable)
     );
 }
+
+#[tokio::test]
+async fn closed_commands_do_not_starve_a_completed_turn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let hub = Arc::new(SessionHub::new());
+            hub.turn_active.store(true, Ordering::SeqCst);
+            let (finished, done) = oneshot::channel();
+            let turn = tokio::task::spawn_local(async move {
+                finished.send(()).unwrap();
+                None
+            });
+            done.await.unwrap();
+            assert!(turn.is_finished());
+            let actor = Actor {
+                session: None,
+                turn: Some(turn),
+                queued: VecDeque::new(),
+                shutting_down: true,
+                root_thread_id: "root".into(),
+                interrupt: Arc::new(AtomicBool::new(false)),
+            };
+            let (tx, rx) = mpsc::unbounded_channel();
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(2), actor.run(hub.clone(), rx))
+                .await
+                .expect("the closed command stream must not prevent joining the turn");
+            assert!(!hub.turn_active.load(Ordering::SeqCst));
+        })
+        .await;
+}

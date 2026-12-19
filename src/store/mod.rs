@@ -139,6 +139,7 @@ pub struct Db {
     pub(crate) command_slots: Option<Arc<tokio::sync::Semaphore>>,
     pub(crate) command_data_path: Option<std::path::PathBuf>,
     pub(crate) command_workspace: Option<Arc<(cap_std::fs::Dir, cap_std::fs::Dir)>>,
+    root_history: Arc<std::sync::OnceLock<messages::RootHistory>>,
     /// Provider usage captured at `StreamChunk::Final`, keyed by thread,
     /// waiting for the assistant message insert that owns its `ord`.
     /// Peeked by `append_messages`, consumed from the head only after the
@@ -373,6 +374,7 @@ impl Db {
             command_slots: None,
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
+            root_history: Arc::default(),
             pending_usage: Arc::new(Mutex::new(HashMap::new())),
         })
     }

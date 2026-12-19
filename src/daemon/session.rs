@@ -39,7 +39,6 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// One live driver's stream: frames are the attach-request frames.
@@ -442,6 +441,7 @@ impl Actor {
         mut commands: mpsc::UnboundedReceiver<crate::daemon::runtime::EngineCommand>,
     ) {
         use std::sync::atomic::Ordering;
+        let mut commands_open = true;
         loop {
             if self.shutting_down && self.turn.is_none() {
                 break;
@@ -451,10 +451,12 @@ impl Actor {
             }
             tokio::select! {
                 biased;
-                cmd = commands.recv() => {
+                cmd = commands.recv(), if commands_open => {
                     let Some(cmd) = cmd else {
-                        if self.turn.is_none() { break; }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        // A closed stream is permanently ready. Stop polling it
+                        // so this biased select can still join the active turn.
+                        commands_open = false;
+                        self.shutting_down = true;
                         continue;
                     };
                     if self.handle_command(cmd, &hub).await == ActorStep::Stop {

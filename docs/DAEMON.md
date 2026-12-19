@@ -69,6 +69,31 @@ claim to `pending` **before** the first claim (`startup.reclaim` in the log),
 so at-least-once delivery plus idempotent handlers means one effect
 (`tests/t01_daemon.rs::sigkill_claim_is_reclaimed_and_effect_runs_once`).
 
+### Engine supervision
+
+The daemon gives engine startup 60 seconds to become ready. On a readiness
+timeout it records `daemon.engine.overrun` with phase `readiness`, requests
+shutdown and waits for the engine to exit before returning a startup error.
+
+After dispatch drain and control-server shutdown, the engine gets 5 seconds
+to reply. A reply timeout logs phase `reply`. Joining the thread then has
+a separate 5-second warning budget. If cleanup is still running, the daemon
+logs phase `cleanup` once and keeps waiting for the same thread. Thus an
+unresponsive engine raises a warning within 10 seconds of the engine stop
+request, subject to runtime scheduling. Neither timer is a forced exit.
+The drain budget and time spent stopping other services are separate.
+
+If the engine command channel closes during a turn, the session actor stops
+reading commands, waits for that turn to finish and rejects queued prompts.
+Closing the channel does not acknowledge shutdown or release the writer lock.
+
+On an overrun, alert the service supervisor and inspect the stalled process.
+Do not remove the instance lock or start another writer. Keep waiting for
+a delayed commit where possible. If supervised process termination is
+unavoidable, confirm the old process has exited before restart and reconcile
+interrupted work before retrying external effects. A stop deadline imposed by
+a service manager can interrupt cleanup. Allow for all shutdown phases.
+
 ## Logs
 
 JSON lines in `<data-dir>/logs/daemon.log`, one object per line:
@@ -89,6 +114,13 @@ most `EMBER_DAEMON_LOG_BACKUPS` (default 3) rotated files are kept.
 **Never logged:** event payloads, prompts, message bodies, credentials. Call
 sites pass identifiers, counters and static outcome words only; values are
 reduced to a single JSON-safe line so a crafted value cannot forge a record.
+
+A shutdown reply and engine cleanup are separate outcomes. If cleanup fails,
+look for the error event `daemon.engine.cleanup` with outcome `failed`,
+`panicked` or `join_failed`. The daemon omits error and panic payloads from
+the event. The acknowledgement bit and process exit policy are unchanged.
+On restart the daemon marks interrupted agent attempts failed before admitting
+new work. Check the affected runs before retrying any external action.
 
 ## Configuration
 
