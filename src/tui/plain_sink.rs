@@ -1,11 +1,11 @@
-//! `PlainSink`: the pre-P4 terminal rendering, byte-for-byte.
+//! `PlainSink`: legacy terminal rendering with mutating arguments redacted.
 //!
 //! Used by `--once`, the REPL, piped/non-TTY runs, and the test suite.
-//! Every variant maps to exactly the `print!`/`eprintln!` call the
+//! Except for redacted tool summaries, each variant maps to the `print!`/`eprintln!` call the
 //! driver made inline before M1 (see `tests/p4_parity.rs` goldens):
 //!
 //! - `TextDelta` → stdout, verbatim, flushed (streaming latency).
-//! - `ToolCall` → stderr `\n[tool] <name> <summary>\n`
+//! - `ToolCall` → stderr `\n[tool] <name> <summary>\n` (only local reads expose arguments)
 //! - `ToolResult` → stderr `\n[tool result] <summary>\n` (name/ok unused)
 //! - `Notice` → stderr `[info] <text>\n`
 //! - `SubscriptionNotice` → stderr `[event:<name>] <text>\n`
@@ -20,6 +20,7 @@
 //! Owner overrides (monochrome palette, logo, empty prompt, …) apply to
 //! the M2 ratatui frame only; this sink intentionally stays plain text.
 
+use crate::safety::{metadata, Class};
 use crate::tui::events::{UiEvent, UiSink};
 use std::io::Write;
 
@@ -70,6 +71,12 @@ impl<WOut: Write + Send, WErr: Write + Send> UiSink for PlainSink<WOut, WErr> {
                 let _ = self.stdout.flush();
             }
             UiEvent::ToolCall { name, summary } => {
+                // Emission may precede approval. Keep the original event and
+                // exact-call prompt intact, redact only this transcript.
+                let summary = match metadata(&name) {
+                    Some((Class::ReadLocal, _)) => summary.as_str(),
+                    _ => "[redacted]",
+                };
                 let _ = writeln!(self.stderr, "\n[tool] {name} {summary}");
             }
             UiEvent::ToolResult { summary, .. } => {
