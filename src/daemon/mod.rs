@@ -37,6 +37,7 @@ pub mod ingress;
 pub mod lock;
 pub mod logging;
 pub mod protocol;
+mod report;
 pub mod runtime;
 pub mod session;
 pub mod session_conn;
@@ -54,6 +55,7 @@ use crate::store::{now_unix, Db, SqliteStoreError};
 use control::{ControlConfig, ControlError, ControlServer, ControlState, TurnRunner};
 use lock::{InstanceLock, LockError};
 use logging::{FieldValue, JsonLogger, Level, LogConfig};
+use report::log_report;
 use runtime::{EngineHandle, EngineTurnRunner, DEFAULT_ENGINE_STOP_TIMEOUT};
 use std::fmt;
 #[cfg(feature = "http-ingress")]
@@ -759,41 +761,6 @@ fn log_signal(logger: &mut JsonLogger, name: &str) {
         Level::Info,
         "daemon.signal",
         &[("signal", FieldValue::Text(name))],
-    );
-}
-
-fn log_report(logger: &mut JsonLogger, report: &DispatchReport) {
-    if report.transition_errors > 0 {
-        logger.log(
-            Level::Error,
-            "dispatch.transition_error",
-            &[("count", FieldValue::Number(report.transition_errors as i64))],
-        );
-    }
-    logger.log(
-        Level::Info,
-        "dispatch.tick",
-        &[
-            ("reclaimed", FieldValue::Number(report.reclaimed as i64)),
-            ("claimed", FieldValue::Number(report.claimed as i64)),
-            (
-                "skipped_paused",
-                FieldValue::Number(report.skipped_paused as i64),
-            ),
-            ("completed", FieldValue::Number(report.completed as i64)),
-            ("retried", FieldValue::Number(report.retried as i64)),
-            ("failed", FieldValue::Number(report.failed as i64)),
-            (
-                "transition_errors",
-                FieldValue::Number(report.transition_errors as i64),
-            ),
-            ("superseded", FieldValue::Number(report.superseded as i64)),
-            ("deferred", FieldValue::Number(report.deferred as i64)),
-            (
-                "dead_lettered",
-                FieldValue::Number(report.dead_lettered as i64),
-            ),
-        ],
     );
 }
 
