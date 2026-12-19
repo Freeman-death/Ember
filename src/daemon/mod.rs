@@ -37,6 +37,7 @@ pub mod ingress;
 pub mod lock;
 pub mod logging;
 pub mod protocol;
+mod report;
 pub mod runtime;
 pub mod session;
 pub mod session_conn;
@@ -54,6 +55,7 @@ use crate::store::{now_unix, Db, SqliteStoreError};
 use control::{ControlConfig, ControlError, ControlServer, ControlState, TurnRunner};
 use lock::{InstanceLock, LockError};
 use logging::{FieldValue, JsonLogger, Level, LogConfig};
+use report::log_report;
 use runtime::{EngineHandle, EngineTurnRunner, DEFAULT_ENGINE_STOP_TIMEOUT};
 use std::fmt;
 #[cfg(feature = "http-ingress")]
@@ -640,11 +642,21 @@ async fn claim_loop(
                 logger.log(Level::Error, "workflow.budget.error", &[]);
             }
         }
-        match tick_with_signals(config, dispatcher, logger, sigterm, sigint, control).await? {
+        match tick_with_signals(config, dispatcher, logger, sigterm, sigint, control)
+            .await
+            .inspect_err(|_| {
+                logger.log(Level::Error, "dispatch.tick_error", &[]);
+            })? {
             TickOutcome::Processed(report) => {
                 log_report(logger, &report);
-                if let Some(exit) =
-                    wait_poll_or_signal(config, logger, sigterm, sigint, control).await
+                if let Some(exit) = wait_poll_or_signal(
+                    report.poll_delay(config.dispatcher.poll_interval),
+                    logger,
+                    sigterm,
+                    sigint,
+                    control,
+                )
+                .await
                 {
                     return Ok(exit);
                 }
@@ -710,17 +722,17 @@ async fn tick_with_signals(
 /// Between ticks: sleep out the poll interval, but stop immediately on
 /// a signal (nothing is in flight, so this is a clean drain).
 async fn wait_poll_or_signal(
-    config: &DaemonConfig,
+    delay: Duration,
     logger: &mut JsonLogger,
     sigterm: &mut Signal,
     sigint: &mut Signal,
     control: Option<&ControlState>,
 ) -> Option<DaemonExit> {
-    if config.dispatcher.poll_interval.is_zero() {
+    if delay.is_zero() {
         return None;
     }
     tokio::select! {
-        _ = tokio::time::sleep(config.dispatcher.poll_interval) => None,
+        _ = tokio::time::sleep(delay) => None,
         _ = sigterm.recv() => {
             log_signal(logger, "SIGTERM");
             Some(DaemonExit::Drained)
@@ -741,28 +753,6 @@ fn log_signal(logger: &mut JsonLogger, name: &str) {
         Level::Info,
         "daemon.signal",
         &[("signal", FieldValue::Text(name))],
-    );
-}
-
-fn log_report(logger: &mut JsonLogger, report: &DispatchReport) {
-    logger.log(
-        Level::Info,
-        "dispatch.tick",
-        &[
-            ("reclaimed", FieldValue::Number(report.reclaimed as i64)),
-            ("claimed", FieldValue::Number(report.claimed as i64)),
-            (
-                "skipped_paused",
-                FieldValue::Number(report.skipped_paused as i64),
-            ),
-            ("completed", FieldValue::Number(report.completed as i64)),
-            ("retried", FieldValue::Number(report.retried as i64)),
-            ("failed", FieldValue::Number(report.failed as i64)),
-            (
-                "dead_lettered",
-                FieldValue::Number(report.dead_lettered as i64),
-            ),
-        ],
     );
 }
 

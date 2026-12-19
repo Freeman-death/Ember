@@ -270,3 +270,57 @@ cargo test --locked --features http-ingress --test t01_ingress_daemon  # slice-7
 cargo test --locked --lib daemon::             # lock/runtime/log/daemon units
 EMBER_CI_MODE=native ./scripts/ci.sh --full
 ```
+
+## Dispatcher recovery and ownership
+
+A reclaim, pause lookup or claim failure aborts the polling loop. The daemon
+records `dispatch.tick_error` and propagates its typed store error. Standalone
+`Dispatcher::run` writes the same event name to stderr before returning.
+Supervisors can use `run_checked` for a typed failure. Repair the database
+or restore writer access before restarting.
+
+A completed tick accounts for each claim (including skipped pause candidates)
+in one bucket. The normal buckets are skipped, completed, retried, failed and
+dead-lettered. The remaining cases are:
+
+* `transition_errors` counts failed writes. A retained claim can be recovered
+  after lease expiry. Inspect durable state before considering any replay.
+* `retry_inspection_errors` counts successful retry writes whose resulting
+  pending/dead state could not be verified. Do not assume another retry is due.
+* `superseded` means the guarded update matched no claimed row. This includes
+  intentional release on pause. It cannot detect a new claim on the same ID.
+* `deferred` leaves settlement to a worker or a later claim after capacity
+  becomes available. A worker crash can leave a lease outstanding.
+
+Handler errors and missing registrations are diagnostic counts that overlap
+these buckets. The daemon reports aggregate counts in its rotating log.
+Standalone polling emits one warning per continuous series of faulty ticks.
+A write or inspection fault imposes a minimum one-second poll interval in
+both loops. Shutdown can interrupt that wait.
+
+### Open ownership decision (#143)
+
+The following is a proposed policy pending approval. Current updates check
+only event ID and claimed status. Even after expiry, an old claimant can
+settle a replacement claim. Clock jumps can accelerate or delay reclaim.
+
+* Fence ordinary completion, retry, failure and release with a generation
+  incremented atomically on each claim in both claim paths and legacy command
+  admission. A handoff invalidates the old generation. Expiry alone makes
+  the row eligible for handoff. Renewal can reduce overlap but cannot fence it.
+* Apply that rule to acknowledge-only webhooks and workflow notifications
+  (awaiting continue, notification audit, escalation and budget pause),
+  workflow transitions (run start, completion, failure, cancellation and
+  user commands), unregistered kinds and synchronous node execution.
+  Preserve transactional handling of direct pending workflow commands.
+* For deferred command nodes, preserve intent before spawn and deduplicated
+  publication. A late worker may publish evidence for the pinned attempt.
+  Only the current generation should acknowledge after checking durable
+  publication. Carry the generation through capacity release, cancellation,
+  retry and terminal failure too. Legacy command settlement needs the same
+  guard. Never replay an ambiguous shell invocation on process death.
+
+The generation requires an approved numbered migration. SQLite can serialize
+claim changes and durable results. It cannot guarantee a remote or shell
+effect ran once. Require an external idempotency key or reconcile ambiguous
+effects before allowing replay.
