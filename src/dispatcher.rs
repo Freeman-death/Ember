@@ -172,6 +172,12 @@ pub struct DispatchReport {
     pub retried: usize,
     pub dead_lettered: usize,
     pub failed: usize,
+    /// Claimed events whose durable state transition failed.
+    pub transition_errors: usize,
+    /// Claimed events whose lease/state changed before acknowledgement.
+    pub superseded: usize,
+    /// Events handed to a separate worker for acknowledgement later.
+    pub deferred: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +186,12 @@ enum Applied {
     Retried,
     Dead,
     Failed,
+}
+
+enum ApplyOutcome {
+    Applied(Applied),
+    Superseded,
+    Deferred,
 }
 
 pub struct Dispatcher {
@@ -246,12 +258,17 @@ impl Dispatcher {
             .buffer_unordered(self.config.concurrency)
             .collect::<Vec<_>>()
             .await;
-        for applied in results.into_iter().flatten() {
-            match applied {
-                Applied::Done => report.completed += 1,
-                Applied::Retried => report.retried += 1,
-                Applied::Dead => report.dead_lettered += 1,
-                Applied::Failed => report.failed += 1,
+        for result in results {
+            match result {
+                Err(_) => report.transition_errors += 1,
+                Ok(ApplyOutcome::Superseded) => report.superseded += 1,
+                Ok(ApplyOutcome::Deferred) => report.deferred += 1,
+                Ok(ApplyOutcome::Applied(applied)) => match applied {
+                    Applied::Done => report.completed += 1,
+                    Applied::Retried => report.retried += 1,
+                    Applied::Dead => report.dead_lettered += 1,
+                    Applied::Failed => report.failed += 1,
+                },
             }
         }
         Ok(report)
@@ -294,24 +311,30 @@ async fn handle_and_apply(
     ev: &EventRecord,
     ctx: &DaemonCtx,
     now: i64,
-) -> Option<Applied> {
+) -> Result<ApplyOutcome, SqliteStoreError> {
     let Some(handler) = handler else {
-        db.fail_event(
-            ev.id,
-            &format!("no handler registered for kind '{}'", ev.kind),
-        )
-        .ok()?;
-        return Some(Applied::Failed);
+        return db
+            .fail_event(
+                ev.id,
+                &format!("no handler registered for kind '{}'", ev.kind),
+            )
+            .map(|updated| {
+                if updated {
+                    ApplyOutcome::Applied(Applied::Failed)
+                } else {
+                    ApplyOutcome::Superseded
+                }
+            });
     };
     match handler.handle(ev, ctx).await {
-        Ok(HandlerOutcome::Deferred) => None,
-        Ok(HandlerOutcome::Done) => {
-            if db.complete_event(ev.id, now).ok()? {
-                Some(Applied::Done)
+        Ok(HandlerOutcome::Deferred) => Ok(ApplyOutcome::Deferred),
+        Ok(HandlerOutcome::Done) => db.complete_event(ev.id, now).map(|updated| {
+            if updated {
+                ApplyOutcome::Applied(Applied::Done)
             } else {
-                None
+                ApplyOutcome::Superseded
             }
-        }
+        }),
         Ok(HandlerOutcome::Retry { after_secs, reason }) => {
             let available_at = if after_secs > 0 {
                 now.saturating_add(after_secs as i64)
@@ -320,13 +343,13 @@ async fn handle_and_apply(
             };
             apply_retry(db, ev, &reason, available_at)
         }
-        Ok(HandlerOutcome::Fail(reason)) => {
-            if db.fail_event(ev.id, &reason).ok()? {
-                Some(Applied::Failed)
+        Ok(HandlerOutcome::Fail(reason)) => db.fail_event(ev.id, &reason).map(|updated| {
+            if updated {
+                ApplyOutcome::Applied(Applied::Failed)
             } else {
-                None
+                ApplyOutcome::Superseded
             }
-        }
+        }),
         Err(e) => apply_retry(
             db,
             ev,
@@ -336,14 +359,19 @@ async fn handle_and_apply(
     }
 }
 
-fn apply_retry(db: &Db, ev: &EventRecord, reason: &str, available_at: i64) -> Option<Applied> {
-    if !db.retry_event(ev.id, reason, available_at).ok()? {
-        return None;
+fn apply_retry(
+    db: &Db,
+    ev: &EventRecord,
+    reason: &str,
+    available_at: i64,
+) -> Result<ApplyOutcome, SqliteStoreError> {
+    if !db.retry_event(ev.id, reason, available_at)? {
+        return Ok(ApplyOutcome::Superseded);
     }
-    match db.get_event(ev.id).ok()? {
-        Some(row) if row.status == EVENT_STATUS_DEAD => Some(Applied::Dead),
-        _ => Some(Applied::Retried),
-    }
+    Ok(ApplyOutcome::Applied(match db.get_event(ev.id)? {
+        Some(row) if row.status == EVENT_STATUS_DEAD => Applied::Dead,
+        _ => Applied::Retried,
+    }))
 }
 
 #[cfg(test)]
@@ -489,6 +517,37 @@ mod tests {
             assert_eq!(row.status, EVENT_STATUS_DONE);
             assert_eq!(row.done_at, Some(100));
         }
+    }
+
+    #[tokio::test]
+    async fn failed_completion_transition_is_reported_separately_from_superseded_claim() {
+        let (_dir, db) = test_db();
+        let id = enqueue(&db, None, "node.completed", "transition-failure", 100);
+        db.lock()
+            .expect("store connection")
+            .execute_batch(
+                "CREATE TRIGGER reject_done BEFORE UPDATE OF status ON events
+                 WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'synthetic fault'); END;",
+            )
+            .expect("install synthetic transition failure");
+        let handler = Arc::new(RecordingHandler::new(
+            &["node.completed"],
+            HandlerOutcome::Done,
+        ));
+        let dispatcher = dispatcher_with(db.clone(), vec![handler], DispatcherConfig::default());
+
+        let report = dispatcher
+            .tick(100)
+            .await
+            .expect("tick reports per-event failure");
+
+        assert_eq!(report.claimed, 1);
+        assert_eq!(report.completed, 0);
+        assert_eq!(report.transition_errors, 1);
+        assert_eq!(report.superseded, 0);
+        let row = db.get_event(id).expect("get").expect("row");
+        assert_eq!(row.status, "claimed");
+        assert_eq!(row.last_error, None);
     }
 
     #[tokio::test]
