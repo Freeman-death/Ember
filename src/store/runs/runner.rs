@@ -265,11 +265,7 @@ impl Db {
         let mut staged = snapshots::stage(self, event_id)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(receipt) = claim {
-            if !receipt.current(&tx)? {
-                return Err(WorkflowRunError::InvalidTransition);
-            }
-        }
+        execution::require_current(&tx, claim)?;
         let event = read_workflow_event(&tx, event_id)?;
         let run = get_run_on(&tx, &event.run_id)?.ok_or(WorkflowRunError::RunMissing)?;
         ensure_graph_control(&tx, &run)?;

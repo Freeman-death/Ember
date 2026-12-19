@@ -134,6 +134,8 @@ pub const MAX_PENDING_USAGE_PER_THREAD: usize = 64;
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     pub path: std::path::PathBuf,
+    pub(crate) deferred_errors: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) deferred_unsettled: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) command_slots: Option<Arc<tokio::sync::Semaphore>>,
     pub(crate) command_data_path: Option<std::path::PathBuf>,
     pub(crate) command_workspace: Option<Arc<(cap_std::fs::Dir, cap_std::fs::Dir)>>,
@@ -366,6 +368,8 @@ impl Db {
         Ok(Db {
             command_data_path: None,
             command_workspace: None,
+            deferred_errors: Default::default(),
+            deferred_unsettled: Default::default(),
             command_slots: None,
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),

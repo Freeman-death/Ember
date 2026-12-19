@@ -36,11 +36,12 @@ pub(super) fn dispatch(
     let event_id = claim.id;
     let Ok(permit) = slots.clone().try_acquire_owned() else {
         // Do not count waiting for capacity as a failed delivery.
-        db.lock()?.execute(
+        let changed=db.lock()?.execute(
             "UPDATE events SET status='pending',claimed_at=NULL,lease_until=NULL,available_at=?2
              WHERE id=?1 AND status='claimed' AND EXISTS(SELECT 1 FROM event_claim_generations WHERE event_id=?1 AND generation=?3)",
             params![event_id, now.saturating_add(1),claim.generation],
         )?;
+        record_settlement(db, Ok(changed == 1));
         return Ok(HandlerOutcome::Deferred);
     };
     let db = db.clone();
@@ -48,32 +49,44 @@ pub(super) fn dispatch(
     tokio::spawn(async move {
         let _permit = permit;
         let result = db.execute_attempt(&id, a, now, Some(claim)).await;
-        match result {
-            Ok(WorkflowEventApplication::Applied) => {
-                let _ = db.complete_event(claim, crate::store::now_unix());
-            }
-            Ok(WorkflowEventApplication::Unchanged) => {
-                // Only acknowledge replay after publication, not live overlap.
-                let _ = acknowledge_publication(&db, claim, &key);
-            }
-            Err(WorkflowRunError::InvalidTransition) => {
-                let _ = db.release_claimed_event(claim);
-            }
-            Err(WorkflowRunError::Store(_)) => {
-                if let Ok(Some(event)) = db.get_event(event_id) {
-                    let due = crate::store::event_retry_available_at(
-                        crate::store::now_unix(),
-                        event.attempts.saturating_add(1),
-                    );
-                    let _ = db.retry_event(claim, "workflow store unavailable", due);
-                }
-            }
-            Err(error) => {
-                let _ = db.fail_event(claim, &error.to_string());
-            }
-        }
+        record_settlement(&db, settle_delivery(&db, claim, &key, result));
     });
     Ok(HandlerOutcome::Deferred)
+}
+
+fn record_settlement(db: &Db, outcome: ResultOf<bool>) {
+    let counter = match outcome {
+        Ok(true) => return,
+        Ok(false) => &db.deferred_unsettled,
+        Err(_) => &db.deferred_errors,
+    };
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn settle_delivery(
+    db: &Db,
+    claim: EventClaim,
+    key: &str,
+    result: ResultOf<WorkflowEventApplication>,
+) -> ResultOf<bool> {
+    Ok(match result {
+        Ok(WorkflowEventApplication::Applied) => {
+            db.complete_event(claim, crate::store::now_unix())?
+        }
+        Ok(WorkflowEventApplication::Unchanged) => acknowledge_publication(db, claim, key)?,
+        Err(WorkflowRunError::InvalidTransition) => db.release_claimed_event(claim)?,
+        Err(WorkflowRunError::Store(_)) => {
+            let event = db
+                .get_event(claim.id)?
+                .ok_or(WorkflowRunError::EventMissing)?;
+            let due = crate::store::event_retry_available_at(
+                crate::store::now_unix(),
+                event.attempts.saturating_add(1),
+            );
+            db.retry_event(claim, "workflow store unavailable", due)?
+        }
+        Err(error) => db.fail_event(claim, &error.to_string())?,
+    })
 }
 
 fn acknowledge_publication(db: &Db, claim: EventClaim, key: &str) -> ResultOf<bool> {
@@ -143,8 +156,8 @@ pub(super) fn run(
         a,
         work,
         key,
+        claim,
         |tx, payload| {
-            require_current(tx, claim)?;
             let Some(result) = &result else {
                 return Ok(Err(ExecutionError::CommandFailed));
             };
@@ -161,15 +174,6 @@ pub(super) fn run(
             .map_err(|_| WorkflowRunError::InvalidTransition)?;
     }
     published
-}
-
-fn require_current(conn: &Connection, claim: Option<EventClaim>) -> ResultOf<()> {
-    if let Some(receipt) = claim {
-        if !receipt.current(conn)? {
-            return Err(WorkflowRunError::InvalidTransition);
-        }
-    }
-    Ok(())
 }
 
 fn execute(
@@ -284,6 +288,30 @@ mod tests {
             EnqueueResult::Duplicate
         );
         assert!(!acknowledge_publication(&a, old, &key).unwrap());
+        b.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER abort_done BEFORE UPDATE ON events
+          BEGIN SELECT RAISE(ABORT,'private failure'); END;",
+            )
+            .unwrap();
+        record_settlement(
+            &b,
+            settle_delivery(&b, fresh, &key, Ok(WorkflowEventApplication::Applied)),
+        );
+        assert_eq!(
+            b.deferred_errors.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            a.deferred_unsettled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        b.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER abort_done")
+            .unwrap();
         assert!(acknowledge_publication(&b, fresh, &key).unwrap());
         assert!(!acknowledge_publication(&b, fresh, &key).unwrap());
     }

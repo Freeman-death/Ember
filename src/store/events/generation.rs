@@ -10,9 +10,11 @@ pub struct EventClaim {
 
 impl EventClaim {
     pub(crate) fn issue(tx: &Transaction<'_>, id: i64) -> Result<Self, SqliteStoreError> {
+        // Independent stores can allocate the same event ID. Start at a
+        // random positive offset, leaving 62 bits of increment headroom.
         let generation = tx
             .prepare_cached(
-                "INSERT INTO event_claim_generations(event_id,generation) VALUES(?1,1)
+                "INSERT INTO event_claim_generations(event_id,generation) VALUES(?1,1+(random() & 4611686018427387903))
               ON CONFLICT(event_id) DO UPDATE SET generation=generation+1 RETURNING generation",
             )?
             .query_row([id], |row| row.get(0))?;
@@ -120,6 +122,17 @@ mod tests {
     }
 
     #[test]
+    fn equal_row_ids_in_independent_stores_do_not_authorize_settlement() {
+        let (_first, a, _a2) = fixture();
+        let (_second, b, _b2) = fixture();
+        let receipt = a.claim_batch(1, 100, 5).unwrap()[0].claim();
+        let other = b.claim_batch(1, 100, 5).unwrap()[0].claim();
+        assert_eq!(receipt.id, other.id);
+        assert!(!b.complete_event(receipt, 101).unwrap());
+        assert!(b.complete_event(other, 101).unwrap());
+    }
+
+    #[test]
     fn genuine_concurrent_settlement_has_one_winner() {
         let (_dir, a, b) = fixture();
         let receipt = a.claim_batch(1, 100, 5).unwrap()[0].claim();
@@ -141,11 +154,14 @@ mod tests {
         let mut calls = 0;
         let result = a.dispatch_legacy_command("test", "r", |_, _| {
             calls += 1;
+            let prior:i64=b.lock().unwrap().query_row(
+                "SELECT generation FROM event_claim_generations JOIN events ON events.id=event_id WHERE kind='user.command'",
+                [],|r|r.get(0)).unwrap();
             assert_eq!(b.reclaim_expired_leases(i64::MAX).unwrap(), 1);
             let claimed = b.claim_batch(2, crate::store::now_unix(), 1).unwrap();
             assert!(claimed
                 .iter()
-                .any(|row| row.kind == "user.command" && row.claim().generation == 2));
+                .any(|row| row.kind == "user.command" && row.claim().generation == prior+1));
             Ok::<_, ()>(())
         });
         assert!(result.is_err());

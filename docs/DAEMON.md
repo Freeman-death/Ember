@@ -281,18 +281,29 @@ dead-lettered. The remaining cases are:
 Handler errors and missing registrations are diagnostic counts that overlap
 these buckets. The daemon reports aggregate counts in its rotating log.
 Standalone polling emits one warning per continuous series of faulty ticks.
+Deferred command workers report settlement write or read failures through
+`dispatch.deferred_error`. Unmatched writes (stale receipts or publication
+still outstanding) increment `dispatch.deferred_unsettled`. The daemon drains
+these counters once per poll and when the claim loop ends. They contain no
+event data and can be lost on abrupt shutdown. Recovery relies on leases.
 A write or inspection fault imposes a minimum one-second poll interval in
 both loops. Shutdown can interrupt that wait.
 
 ### Claim generations (#143, owner-approved draft)
 
-Migration 0020 introduces a per-event generation table. The approved policy
+The [owner-approved plan](https://github.com/Freeman-death/Ember/issues/143#issuecomment-7856352758)
+uses migration 0020 to introduce a per-event generation table. The approved policy
 is local to Ember. There is no upstream Infinity lease policy to inherit.
 The generation advances in the transaction that grants each lease, including
 pause-filtered claims and legacy command reservations. An expired receipt
 remains valid until the queue actually releases or reclaims the event.
 A release followed by a claim in the same second grants a different receipt.
 Time changes may alter when recovery runs but cannot restore old authority.
+
+The first generation starts at a randomized positive offset to reduce
+accidental collisions across independent databases. Receipts are local to
+one database and its trusted workers. They are not authorization tokens.
+Never transfer them across databases, snapshots or backup restores.
 
 Rust callers of completion, retry, failure and release must pass the opaque
 `EventClaim` from the claimed row's `claim()` method instead of the event ID.

@@ -1,5 +1,24 @@
 use super::{DispatchReport, FieldValue, JsonLogger, Level};
 
+/// Drain at most two counters per poll. A zero-row update can mean a
+/// superseded lease or a live command still waiting for publication.
+pub(super) fn log_deferred(logger: &mut JsonLogger, db: &crate::store::Db) {
+    use std::sync::atomic::Ordering;
+    for (counter, level, event) in [
+        (&db.deferred_errors, Level::Error, "dispatch.deferred_error"),
+        (
+            &db.deferred_unsettled,
+            Level::Info,
+            "dispatch.deferred_unsettled",
+        ),
+    ] {
+        let count = counter.swap(0, Ordering::Relaxed);
+        if count > 0 {
+            logger.log(level, event, &[("count", FieldValue::Number(count as i64))]);
+        }
+    }
+}
+
 pub(super) fn log_report(logger: &mut JsonLogger, report: &DispatchReport) {
     if report.retry_inspection_errors > 0 {
         logger.log(

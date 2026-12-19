@@ -12,6 +12,18 @@ use crate::workflow::runner::branches::producer;
 pub(crate) use agents::AgentJob;
 use std::collections::BTreeMap;
 
+pub(super) fn require_current(
+    conn: &Connection,
+    claim: Option<EventClaim>,
+) -> Result<(), WorkflowRunError> {
+    if let Some(receipt) = claim {
+        if !receipt.current(conn)? {
+            return Err(WorkflowRunError::InvalidTransition);
+        }
+    }
+    Ok(())
+}
+
 struct Work {
     attempt: NodeRunRecord,
     config: NodeConfig,
@@ -57,11 +69,7 @@ impl Db {
         let work = {
             let mut conn = self.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some(receipt) = claim {
-                if !receipt.current(&tx)? {
-                    return Err(WorkflowRunError::InvalidTransition);
-                }
-            }
+            require_current(&tx, claim)?;
             let Some((run, row)) = eligible(&tx, run_id, &a)? else {
                 return Ok(WorkflowEventApplication::Unchanged);
             };
@@ -80,7 +88,7 @@ impl Db {
                 let db = self.clone();
                 let cfg = cfg.clone();
                 return tokio::task::spawn_blocking(move || {
-                    gates::run(&db, &work.attempt.run_id, &a, &cfg, now)
+                    gates::run(&db, &work.attempt.run_id, &a, &cfg, now, claim)
                 })
                 .await
                 .map_err(|_| WorkflowRunError::InvalidTransition)?;
@@ -104,6 +112,7 @@ impl Db {
                 &a,
                 &work,
                 key,
+                claim,
                 |_, _| {
                     Ok(Ok(StartOutcome::Completed {
                         port: String::new(),
@@ -119,7 +128,7 @@ impl Db {
             outputs: &work.outputs,
         };
         let outcome = work.config.start(&work.attempt, &ctx).await;
-        self.publish_result(&a, &work, key, |_, _| Ok(outcome), now)
+        self.publish_result(&a, &work, key, claim, |_, _| Ok(outcome), now)
     }
 
     fn publish_result(
@@ -127,6 +136,7 @@ impl Db {
         a: &NodeAttempt,
         work: &Work,
         key: String,
+        claim: Option<EventClaim>,
         settle: impl FnOnce(
             &Connection,
             &mut Value,
@@ -136,6 +146,7 @@ impl Db {
         let run_id = &work.attempt.run_id;
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_current(&tx, claim)?;
         // Cancellation, pause or another caller may have won the race.
         if eligible(&tx, run_id, a)?.is_none() {
             return Ok(WorkflowEventApplication::Unchanged);
@@ -331,5 +342,77 @@ impl Db {
             }
         }
         Ok(HandlerOutcome::Done)
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use crate::workflow::def::{EmptyConfig, GateConfig};
+
+    #[test]
+    fn stale_result_and_gate_are_refused_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("receipt.db")).unwrap();
+        db.enqueue_event(&NewEvent::new(None, "node.ready", "{}", "ready", 100))
+            .unwrap();
+        let claim = db.claim_batch(1, 100, 5).unwrap()[0].claim();
+        db.reclaim_expired_leases(105).unwrap();
+        let current = db.claim_batch(1, 105, 5).unwrap()[0].claim();
+        let a = NodeAttempt {
+            node_key: "gate".into(),
+            branch_id: "main".into(),
+            attempt: 1,
+        };
+        let cfg = GateConfig {
+            snapshot: None,
+            prompt: "review".into(),
+            requires: vec![],
+            action: None,
+            independent: true,
+        };
+        assert!(matches!(
+            gates::run(&db, "r", &a, &cfg, 106, Some(claim)),
+            Err(WorkflowRunError::InvalidTransition)
+        ));
+        let work = Work {
+            attempt: NodeRunRecord {
+                run_id: "r".into(),
+                def_id: "d".into(),
+                def_version: 1,
+                node_key: "gate".into(),
+                branch_id: "main".into(),
+                attempt: 1,
+                status: NodeRunStatus::Running,
+                port: None,
+                input_json: None,
+                output_json: None,
+                prompt_override: None,
+                role_version: None,
+                thread_id: None,
+                error: None,
+                started_at: Some(100),
+                finished_at: None,
+            },
+            config: NodeConfig::Start(EmptyConfig { snapshot: None }),
+            input: Value::Null,
+            run_input: Value::Null,
+            outputs: BTreeMap::new(),
+        };
+        let mut called = false;
+        let result = db.publish_result(
+            &a,
+            &work,
+            "key".into(),
+            Some(claim),
+            |_, _| {
+                called = true;
+                Err(WorkflowRunError::InvalidEvent)
+            },
+            106,
+        );
+        assert!(matches!(result, Err(WorkflowRunError::InvalidTransition)));
+        assert!(!called);
+        assert!(db.complete_event(current, 106).unwrap());
     }
 }
