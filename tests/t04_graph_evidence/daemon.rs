@@ -151,3 +151,72 @@ fn command_intent_store_failure_uses_dispatcher_retry_budget() {
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+
+fn wait_until(running: &mut Running, mut observed: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !observed() {
+        assert!(running.daemon.try_wait().unwrap().is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "daemon did not reach expected state"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn handoff_during_command_refuses_stale_publication_and_never_spawns_twice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let db = Db::open(&root.join("db")).unwrap();
+    start(
+        &db,
+        &json!({
+            "command":"echo $$ >> marker; while [ ! -f release ]; do sleep 0.05; done",
+            "timeout_secs":90
+        }),
+    );
+    let mut running = Running {
+        daemon: daemon(root),
+        pid: None,
+    };
+    let marker = root.join("marker");
+    let pid = || {
+        std::fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+    };
+    wait_until(&mut running, || pid().is_some());
+    running.pid = pid();
+    assert!(probe_pid(running.pid.unwrap()));
+
+    // Pause new daemon claims, then acquire a replacement delivery while
+    // the old worker remains blocked on the command's completion barrier.
+    db.set_global_paused(true).unwrap();
+    assert_eq!(db.reclaim_expired_leases(i64::MAX).unwrap(), 1);
+    let replacement = db.claim_batch(1, ember::store::now_unix(), 300).unwrap();
+    assert_eq!(replacement[0].kind, "node.ready");
+    std::fs::write(root.join("release"), "").unwrap();
+    wait_until(&mut running, || {
+        std::fs::read_to_string(root.join("logs/daemon.log"))
+            .is_ok_and(|log| log.contains("dispatch.deferred_unsettled"))
+    });
+    assert!(!probe_pid(running.pid.unwrap()));
+    running.pid = None;
+    assert_eq!(super::last(&db).kind, "node.command_started");
+    assert!(db.release_claimed_event(replacement[0].claim()).unwrap());
+    db.set_global_paused(false).unwrap();
+    wait_until(&mut running, || {
+        db.get_run(KEY.run_id).unwrap().unwrap().status == RunStatus::Failed
+    });
+    let events = db.list_events(Some(KEY.run_id), 100).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind == "node.command_started")
+            .count(),
+        1
+    );
+    assert_eq!(events.iter().filter(|e| e.kind == "node.failed").count(), 1);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+}

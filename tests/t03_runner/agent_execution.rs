@@ -473,3 +473,46 @@ async fn safety_extracted_issue_number_stays_clean_but_raw_text_survives_daemon_
         assert_eq!((tainted, brief), (expected, expected));
     }
 }
+
+#[tokio::test]
+async fn failed_engine_cleanup_preserves_started_job_for_next_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = fake(dir.path());
+    let mut flow = draft("original");
+    architect(&mut flow, "T05_COMPLETE", "finish");
+    let db = queue_plan(&config.db_path, &flow).await;
+    let conn = rusqlite::Connection::open(&config.db_path).unwrap();
+    conn.execute_batch(
+        "UPDATE workflow_agent_jobs SET state='started';
+         CREATE TRIGGER refuse_cleanup BEFORE UPDATE ON workflow_agent_jobs
+         WHEN OLD.state='started' AND NEW.state='settled'
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    )
+    .unwrap();
+    let engine = spawn_engine(config.clone(), Arc::new(FixedApprover(Decision::Deny))).unwrap();
+    assert!(engine.shutdown(DEFAULT_ENGINE_STOP_TIMEOUT).await);
+    let state: String = conn
+        .query_row("SELECT state FROM workflow_agent_jobs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(state, "started");
+    conn.execute_batch("DROP TRIGGER refuse_cleanup").unwrap();
+    drop(conn);
+    drop(db);
+
+    let db = Db::open(&config.db_path).unwrap();
+    let engine = spawn_engine(config, Arc::new(FixedApprover(Decision::Deny))).unwrap();
+    let plan = wait_for(&db, "plan", 1).await.pop().unwrap();
+    assert!(engine.shutdown(DEFAULT_ENGINE_STOP_TIMEOUT).await);
+    assert_eq!(plan.kind, "node.failed");
+    assert_eq!(
+        serde_json::from_str::<Value>(&plan.payload_json).unwrap()["error"],
+        "agent_interrupted"
+    );
+    assert!(db
+        .list_node_runs(RUN_ID)
+        .unwrap()
+        .iter()
+        .all(|n| n.thread_id.is_none()));
+}

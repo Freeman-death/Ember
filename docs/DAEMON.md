@@ -54,9 +54,11 @@ thread boundary.
 
 ## Shutdown and recovery
 
-1. SIGTERM/SIGINT → stop claiming new events.
+1. SIGTERM, SIGINT or a control socket `shutdown` request stops new claims.
 2. Any tick already in flight gets up to `EMBER_DAEMON_DRAIN_SECS` (default
-   30 s) to finish; completed events are persisted as usual.
+   30 s) to finish. The budget begins when the dispatcher observes the first
+   shutdown request. Earlier work does not consume it, and later requests
+   cannot restart it. Completed events are persisted as usual.
 3. If the budget expires, the tick is abandoned: its claimed rows keep their
    `lease_until` and stay `claimed` — never marked `done`, never artificially
    retried. The log records `daemon.drain.timeout` and the process exits 0.
@@ -67,10 +69,43 @@ claim to `pending` **before** the first claim (`startup.reclaim` in the log),
 so at-least-once delivery plus idempotent handlers means one effect
 (`tests/t01_daemon.rs::sigkill_claim_is_reclaimed_and_effect_runs_once`).
 
+### Engine supervision
+
+The daemon gives engine startup 60 seconds to become ready. On a readiness
+timeout it records `daemon.engine.overrun` with phase `readiness`, requests
+shutdown and waits for the engine to exit before returning a startup error.
+
+After dispatch drain and control-server shutdown, the engine gets 5 seconds
+to reply. A reply timeout logs phase `reply`. Joining the thread then has
+a separate 5-second warning budget. If cleanup is still running, the daemon
+logs phase `cleanup` once and keeps waiting for the same thread. Thus an
+unresponsive engine raises a warning within 10 seconds of the engine stop
+request, subject to runtime scheduling. Neither timer is a forced exit.
+The drain budget and time spent stopping other services are separate.
+
+If the engine command channel closes during a turn, the session actor stops
+reading commands, waits for that turn to finish and rejects queued prompts.
+Closing the channel does not acknowledge shutdown or release the writer lock.
+
+On an overrun, alert the service supervisor and inspect the stalled process.
+Do not remove the instance lock or start another writer. Keep waiting for
+a delayed commit where possible. If supervised process termination is
+unavoidable, confirm the old process has exited before restart and reconcile
+interrupted work before retrying external effects. A stop deadline imposed by
+a service manager can interrupt cleanup. Allow for all shutdown phases.
+
 ## Logs
 
 JSON lines in `<data-dir>/logs/daemon.log`, one object per line:
 `{"ts":…,"level":"info","event":"dispatch.tick","claimed":3,…}`.
+
+For `daemon.engine.stop`, `acknowledged` is 1 only when the engine replies
+within five seconds. The `ack_status` field is `delivered` in that case.
+A dropped reply (including shutdown during an active turn), a failed command
+send or a timeout produces a warning with `acknowledged` set to 0 and
+`ack_status` set to `reply_dropped`, `send_failed` or `timed_out` respectively.
+The daemon still joins the engine thread. This field describes receipt of
+the reply and does not establish that cleanup succeeded.
 
 Rotation is bounded: when a line would exceed `EMBER_DAEMON_LOG_MAX_BYTES`
 (default 4 MiB) the file becomes `daemon.log.1`, older files shift, and at
@@ -80,6 +115,13 @@ most `EMBER_DAEMON_LOG_BACKUPS` (default 3) rotated files are kept.
 sites pass identifiers, counters and static outcome words only; values are
 reduced to a single JSON-safe line so a crafted value cannot forge a record.
 
+A shutdown reply and engine cleanup are separate outcomes. If cleanup fails,
+look for the error event `daemon.engine.cleanup` with outcome `failed`,
+`panicked` or `join_failed`. The daemon omits error and panic payloads from
+the event. The acknowledgement bit and process exit policy are unchanged.
+On restart the daemon marks interrupted agent attempts failed before admitting
+new work. Check the affected runs before retrying any external action.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -87,7 +129,7 @@ reduced to a single JSON-safe line so a crafted value cannot forge a record.
 | `EMBER_DATA_DIR` | `~/.ember` | data dir; lock, db, `logs/` live here |
 | `EMBER_DB` | `<data-dir>/ember.db` | database override |
 | `EMBER_DAEMON_SOCKET` | `<data-dir>/ember.sock` | control socket path override |
-| `EMBER_DAEMON_DRAIN_SECS` | `30` | SIGTERM drain budget |
+| `EMBER_DAEMON_DRAIN_SECS` | `30` | In-flight tick budget from the first shutdown request |
 | `EMBER_DAEMON_LOG_MAX_BYTES` | `4194304` | rotation threshold |
 | `EMBER_DAEMON_LOG_BACKUPS` | `3` | rotated files kept |
 | `EMBER_DISPATCH_CONCURRENCY` | `4` | handlers in flight per tick |
@@ -256,3 +298,84 @@ cargo test --locked --features http-ingress --test t01_ingress_daemon  # slice-7
 cargo test --locked --lib daemon::             # lock/runtime/log/daemon units
 EMBER_CI_MODE=native ./scripts/ci.sh --full
 ```
+
+## Dispatcher recovery and ownership
+
+A reclaim, pause lookup or claim failure aborts the polling loop. The daemon
+records `dispatch.tick_error` and propagates its typed store error. Standalone
+`Dispatcher::run` writes the same event name to stderr before returning.
+Supervisors can use `run_checked` for a typed failure. Repair the database
+or restore writer access before restarting.
+
+A completed tick accounts for each claim (including skipped pause candidates)
+in one bucket. The normal buckets are skipped, completed, retried, failed and
+dead-lettered. The remaining cases are:
+
+* `transition_errors` counts failed writes. A retained claim can be recovered
+  after lease expiry. Inspect durable state before considering any replay.
+* `retry_inspection_errors` counts successful retry writes whose resulting
+  pending/dead state or attempt number could not be verified. The dispatcher
+  inspects the row inside the retry transaction and reports only after commit. Do not assume another retry is due.
+* `superseded` means the guarded update matched no claimed row. This includes
+  intentional release on pause. A generation mismatch also lands here after reclaim.
+* `deferred` leaves settlement to a worker or a later claim after capacity
+  becomes available. A worker crash can leave a lease outstanding.
+
+Handler errors and missing registrations are diagnostic counts that overlap
+these buckets. The daemon reports aggregate counts in its rotating log.
+Standalone polling emits one warning per continuous series of faulty ticks.
+Deferred command workers report settlement write or read failures through
+`dispatch.deferred_error`. Unmatched writes (stale receipts or publication
+still outstanding) increment `dispatch.deferred_unsettled`. The daemon drains
+these counters once per poll and when the claim loop ends. They contain no
+event data and can be lost on abrupt shutdown. Recovery relies on leases.
+A write or inspection fault imposes a minimum one-second poll interval in
+both loops. Shutdown can interrupt that wait.
+
+### Claim generations (#143, owner-approved draft)
+
+The [owner-approved plan](https://github.com/Freeman-death/Ember/issues/143#issuecomment-7856352758)
+uses migration 0020 to introduce a per-event generation table. The approved policy
+is local to Ember. There is no upstream Infinity lease policy to inherit.
+The generation advances in the transaction that grants each lease, including
+pause-filtered claims and legacy command reservations. An expired receipt
+remains valid until the queue actually releases or reclaims the event.
+A release followed by a claim in the same second grants a different receipt.
+Time changes may alter when recovery runs but cannot restore old authority.
+
+The first generation starts at a randomized positive offset to reduce
+accidental collisions across independent databases. Receipts are local to
+one database and its trusted workers. They are not authorization tokens.
+Never transfer them across databases, snapshots or backup restores.
+
+Rust callers of completion, retry, failure and release must pass the opaque
+`EventClaim` from the claimed row's `claim()` method instead of the event ID.
+An ordinary read grants no authority. Event IDs and deduplication keys stay
+stable across claims. No CLI or event payload migration is necessary.
+
+* Acknowledge-only webhook and notification handlers use the dispatcher
+  receipt, as do unknown handlers, failures and retries.
+* Workflow admission of run starts, node events, cancellations and user
+  commands checks the receipt in the write transaction. Direct pending
+  workflow commands retain their transactional acknowledgement. Legacy
+  commands reject settlement after handoff and never replay shell operands.
+* Deferred commands check the receipt during capacity requeue, durable
+  intent, publication and acknowledgement. Redelivery can acknowledge
+  existing publication by its stable execution key. If a handoff wins
+  during an external command, stale publication is refused. The original
+  intent prevents a second spawn. Recovery may record a command failure
+  without a result, even if the external effect occurred. Reconcile the
+  external state before any manual action. SQLite cannot guarantee exactly
+  one external effect.
+
+Stop older writers and back up the database before upgrading. In-flight
+0019 claims are recovered on lease reclaim. Rollback requires restoring the
+pre-upgrade backup before using the old binary.
+
+### Cancelling a running command
+
+The daemon waits for its local command worker to exit before acknowledging
+cancellation. While the attempt is live, its cancellation event returns to
+the queue for one second without spending the retry budget. A cancelled
+worker discards unpublished output. Cancellation cannot undo external
+effects. After process death reconcile those effects against durable intent.

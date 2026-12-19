@@ -42,10 +42,10 @@ pub use errors::SqliteStoreError;
 pub use events::{
     configured_event_lease_secs, configured_event_max_attempts, event_lease_secs_setting,
     event_max_attempts_setting, event_retry_available_at, event_retry_backoff_secs, EnqueueResult,
-    EventRecord, EventStatusCounts, NewEvent, WebhookEnqueueResult, DEFAULT_EVENT_LEASE_SECS,
-    DEFAULT_EVENT_MAX_ATTEMPTS, EVENT_BACKOFF_BASE_SECS, EVENT_BACKOFF_MAX_SECS,
-    EVENT_STATUS_CLAIMED, EVENT_STATUS_DEAD, EVENT_STATUS_DONE, EVENT_STATUS_FAILED,
-    EVENT_STATUS_PENDING, WEBHOOK_CALLBACK_KIND, WEBHOOK_TELEGRAM_KIND,
+    EventClaim, EventRecord, EventStatusCounts, NewEvent, WebhookEnqueueResult,
+    DEFAULT_EVENT_LEASE_SECS, DEFAULT_EVENT_MAX_ATTEMPTS, EVENT_BACKOFF_BASE_SECS,
+    EVENT_BACKOFF_MAX_SECS, EVENT_STATUS_CLAIMED, EVENT_STATUS_DEAD, EVENT_STATUS_DONE,
+    EVENT_STATUS_FAILED, EVENT_STATUS_PENDING, WEBHOOK_CALLBACK_KIND, WEBHOOK_TELEGRAM_KIND,
 };
 pub use messages::{SqliteConversationStore, SqliteStateStore};
 pub use roles::AgentRoleRecord;
@@ -134,9 +134,12 @@ pub const MAX_PENDING_USAGE_PER_THREAD: usize = 64;
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     pub path: std::path::PathBuf,
+    pub(crate) deferred_errors: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) deferred_unsettled: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) command_slots: Option<Arc<tokio::sync::Semaphore>>,
     pub(crate) command_data_path: Option<std::path::PathBuf>,
     pub(crate) command_workspace: Option<Arc<(cap_std::fs::Dir, cap_std::fs::Dir)>>,
+    root_history: Arc<std::sync::OnceLock<messages::RootHistory>>,
     /// Provider usage captured at `StreamChunk::Final`, keyed by thread,
     /// waiting for the assistant message insert that owns its `ord`.
     /// Peeked by `append_messages`, consumed from the head only after the
@@ -366,9 +369,12 @@ impl Db {
         Ok(Db {
             command_data_path: None,
             command_workspace: None,
+            deferred_errors: Default::default(),
+            deferred_unsettled: Default::default(),
             command_slots: None,
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
+            root_history: Arc::default(),
             pending_usage: Arc::new(Mutex::new(HashMap::new())),
         })
     }

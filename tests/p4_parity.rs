@@ -126,3 +126,26 @@ fn plain_sink_renders_each_legacy_line_shape_and_discards_thinking() {
          [oauth required] https://example.invalid/auth\n"
     );
 }
+
+#[test]
+fn plain_sink_displays_only_read_local_arguments() {
+    use ember::safety::{metadata, Class, BUILTINS, TOOL_NAMES};
+    for &name in TOOL_NAMES
+        .iter()
+        .chain(BUILTINS)
+        .chain(&["complete_node", "unknown"])
+    {
+        let mut sink = PlainSink::new(Vec::new(), Vec::new());
+        sink.emit(UiEvent::ToolCall {
+            name: name.to_owned(),
+            summary: "private-marker".to_owned(),
+        });
+        let (stdout, stderr) = sink.into_writer_pair();
+        assert!(stdout.is_empty());
+        let expected = match metadata(name) {
+            Some((Class::ReadLocal, _)) => "private-marker",
+            _ => "[redacted]",
+        };
+        assert_eq!(stderr, format!("\n[tool] {name} {expected}\n").as_bytes());
+    }
+}

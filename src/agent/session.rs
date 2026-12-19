@@ -374,6 +374,9 @@ impl Session {
 
         let handle = attach_or_launch_root(&system, &db, &config).await?;
         let root_id = handle.thread_id().as_str().to_string();
+        if !interactive_startup {
+            db.observe_root_history(&root_id);
+        }
         if let Ok(mut guard) = system_slot.lock() {
             *guard = Some(system);
         }
@@ -541,6 +544,7 @@ impl Session {
             ..Default::default()
         };
         let mut failure = None;
+        let thread_id = self.thread_id();
         let deadline_secs = self.config.budget.turn_timeout_secs;
         let started = now_unix();
         self.interrupted_turn.store(false, Ordering::SeqCst);
@@ -561,9 +565,10 @@ impl Session {
             if !interactive && now_unix() - started > deadline_secs {
                 return Err(format!("turn timed out after {deadline_secs}s").into());
             }
-            let event = match self.handle.recv().await {
-                Some(e) => e,
-                None => return Err("agent system closed the thread event stream".into()),
+            let event = tokio::select! {
+                biased;
+                error = self.db.history_failure(&thread_id) => return Err(error.into()),
+                event = self.handle.recv() => event.ok_or("agent system closed the thread event stream")?,
             };
             if interactive {
                 match &event {
@@ -596,6 +601,7 @@ impl Session {
                 break;
             }
         }
+        self.db.check_root_history(&thread_id)?;
         Ok(state.stats)
     }
 
@@ -707,6 +713,8 @@ impl Session {
     }
 
     pub async fn send_and_drive(&mut self, text: &str) -> Result<TurnStats, SessionError> {
+        self.db
+            .check_root_history(self.handle.thread_id().as_str())?;
         self.handle.send_user_text(text.to_string()).await?;
         self.drive_until_quiet().await
     }

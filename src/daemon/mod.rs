@@ -37,6 +37,7 @@ pub mod ingress;
 pub mod lock;
 pub mod logging;
 pub mod protocol;
+mod report;
 pub mod runtime;
 pub mod session;
 pub mod session_conn;
@@ -54,6 +55,7 @@ use crate::store::{now_unix, Db, SqliteStoreError};
 use control::{ControlConfig, ControlError, ControlServer, ControlState, TurnRunner};
 use lock::{InstanceLock, LockError};
 use logging::{FieldValue, JsonLogger, Level, LogConfig};
+use report::log_report;
 use runtime::{EngineHandle, EngineTurnRunner, DEFAULT_ENGINE_STOP_TIMEOUT};
 use std::fmt;
 #[cfg(feature = "http-ingress")]
@@ -347,8 +349,8 @@ pub struct Daemon {
     /// by the ingress header timeout.
     http_stop: Arc<AtomicBool>,
     http_thread: Option<std::thread::JoinHandle<()>>,
-    /// Released when the daemon is dropped (flock closes with the fd).
-    _lock: InstanceLock,
+    /// Released after both the daemon and the engine thread finish.
+    _lock: Arc<InstanceLock>,
 }
 
 impl Daemon {
@@ -396,7 +398,7 @@ impl Daemon {
         // Flock *before* the database is opened and before the control
         // socket's stale-cleanup runs (T01 D1): a second instance fails
         // here and never touches a live daemon's socket or DB.
-        let lock = InstanceLock::acquire(&config.data_dir, std::process::id())?;
+        let lock = Arc::new(InstanceLock::acquire(&config.data_dir, std::process::id())?);
         let mut logger = JsonLogger::open(config.log.clone()).map_err(|_| DaemonError::Log)?;
         let db = Db::open(&app.db_path)?;
         let db = if std::env::var_os("EMBER_WORKFLOW_COMMANDS").as_deref()
@@ -432,7 +434,10 @@ impl Daemon {
             ],
         );
         let hub = hub.unwrap_or_else(|| Arc::new(session::SessionHub::new()));
-        let engine = runtime::spawn_engine_with_hub(app, approver, hub.clone())?;
+        let engine =
+            runtime::spawn_supervised(app, approver, hub.clone(), Some(lock.clone()), |phase| {
+                runtime::warn_overrun(&mut logger, phase);
+            })?;
         let runner = runner.unwrap_or_else(|| {
             Arc::new(EngineTurnRunner::new_with_flag(
                 engine.control(),
@@ -588,7 +593,7 @@ async fn run_loop(
     if let Some(slots) = &db.command_slots {
         slots.close();
     }
-    let exit = exit?;
+    report::log_deferred(logger, db);
     // Stop the control listener (a signal-initiated drain must not leave
     // it accepting) and let any in-flight connection handler finish.
     if let Some(state) = &control_state {
@@ -597,7 +602,16 @@ async fn run_loop(
     if let Some(task) = control_task {
         let _ = task.await;
     }
-    let acknowledged = engine.shutdown(DEFAULT_ENGINE_STOP_TIMEOUT).await;
+    let report = engine
+        .shutdown_supervised(
+            DEFAULT_ENGINE_STOP_TIMEOUT,
+            runtime::ENGINE_CLEANUP_WARNING,
+            |phase| runtime::warn_overrun(logger, phase),
+        )
+        .await;
+    report.cleanup.log_failure(logger);
+
+    let acknowledged = report.ack.acknowledged();
     logger.log(
         if acknowledged {
             Level::Info
@@ -605,12 +619,12 @@ async fn run_loop(
             Level::Warn
         },
         "daemon.engine.stop",
-        &[(
-            "acknowledged",
-            FieldValue::Number(if acknowledged { 1 } else { 0 }),
-        )],
+        &[
+            ("acknowledged", FieldValue::Number(i64::from(acknowledged))),
+            ("ack_status", FieldValue::Text(report.ack.as_str())),
+        ],
     );
-    Ok(exit)
+    exit
 }
 
 enum TickOutcome {
@@ -632,6 +646,7 @@ async fn claim_loop(
 ) -> Result<DaemonExit, DaemonError> {
     let mut last_sweep = None;
     loop {
+        report::log_deferred(logger, db);
         let now = now_unix();
         if last_sweep != Some(now) {
             last_sweep = Some(now);
@@ -639,11 +654,21 @@ async fn claim_loop(
                 logger.log(Level::Error, "workflow.budget.error", &[]);
             }
         }
-        match tick_with_signals(config, dispatcher, logger, sigterm, sigint, control).await? {
+        match tick_with_signals(config, dispatcher, logger, sigterm, sigint, control)
+            .await
+            .inspect_err(|_| {
+                logger.log(Level::Error, "dispatch.tick_error", &[]);
+            })? {
             TickOutcome::Processed(report) => {
                 log_report(logger, &report);
-                if let Some(exit) =
-                    wait_poll_or_signal(config, logger, sigterm, sigint, control).await
+                if let Some(exit) = wait_poll_or_signal(
+                    report.poll_delay(config.dispatcher.poll_interval),
+                    logger,
+                    sigterm,
+                    sigint,
+                    control,
+                )
+                .await
                 {
                     return Ok(exit);
                 }
@@ -687,58 +712,39 @@ async fn tick_with_signals(
 ) -> Result<TickOutcome, DaemonError> {
     let tick = dispatcher.tick(now_unix());
     tokio::pin!(tick);
-    let mut drain_deadline: Option<tokio::time::Instant> = None;
-    loop {
-        let at =
-            drain_deadline.unwrap_or_else(|| tokio::time::Instant::now() + config.drain_timeout);
-        tokio::select! {
-            result = &mut tick => {
-                let report = result.map_err(DaemonError::Store)?;
-                return Ok(if drain_deadline.is_some() {
-                    TickOutcome::Drained(report)
-                } else {
-                    TickOutcome::Processed(report)
-                });
-            }
-            _ = sigterm.recv() => {
-                if drain_deadline.is_none() {
-                    drain_deadline = Some(at);
-                    log_signal(logger, "SIGTERM");
-                }
-            }
-            _ = sigint.recv() => {
-                if drain_deadline.is_none() {
-                    drain_deadline = Some(at);
-                    log_signal(logger, "SIGINT");
-                }
-            }
-            _ = control_shutdown(control) => {
-                if drain_deadline.is_none() {
-                    drain_deadline = Some(at);
-                    log_signal(logger, "control.shutdown");
-                }
-            }
-            _ = tokio::time::sleep_until(at), if drain_deadline.is_some() => {
-                return Ok(TickOutcome::DrainTimeout);
-            }
+    let signal = tokio::select! {
+        result = &mut tick => {
+            return result.map(TickOutcome::Processed).map_err(DaemonError::Store);
         }
+        _ = sigterm.recv() => "SIGTERM",
+        _ = sigint.recv() => "SIGINT",
+        _ = control_shutdown(control) => "control.shutdown",
+    };
+
+    // Start one budget at first receipt. Only the in-flight tick and timer
+    // remain eligible, even when the control shutdown flag stays set.
+    let deadline = tokio::time::Instant::now() + config.drain_timeout;
+    log_signal(logger, signal);
+    match tokio::time::timeout_at(deadline, tick).await {
+        Ok(result) => result.map(TickOutcome::Drained).map_err(DaemonError::Store),
+        Err(_) => Ok(TickOutcome::DrainTimeout),
     }
 }
 
 /// Between ticks: sleep out the poll interval, but stop immediately on
 /// a signal (nothing is in flight, so this is a clean drain).
 async fn wait_poll_or_signal(
-    config: &DaemonConfig,
+    delay: Duration,
     logger: &mut JsonLogger,
     sigterm: &mut Signal,
     sigint: &mut Signal,
     control: Option<&ControlState>,
 ) -> Option<DaemonExit> {
-    if config.dispatcher.poll_interval.is_zero() {
+    if delay.is_zero() {
         return None;
     }
     tokio::select! {
-        _ = tokio::time::sleep(config.dispatcher.poll_interval) => None,
+        _ = tokio::time::sleep(delay) => None,
         _ = sigterm.recv() => {
             log_signal(logger, "SIGTERM");
             Some(DaemonExit::Drained)
@@ -759,28 +765,6 @@ fn log_signal(logger: &mut JsonLogger, name: &str) {
         Level::Info,
         "daemon.signal",
         &[("signal", FieldValue::Text(name))],
-    );
-}
-
-fn log_report(logger: &mut JsonLogger, report: &DispatchReport) {
-    logger.log(
-        Level::Info,
-        "dispatch.tick",
-        &[
-            ("reclaimed", FieldValue::Number(report.reclaimed as i64)),
-            ("claimed", FieldValue::Number(report.claimed as i64)),
-            (
-                "skipped_paused",
-                FieldValue::Number(report.skipped_paused as i64),
-            ),
-            ("completed", FieldValue::Number(report.completed as i64)),
-            ("retried", FieldValue::Number(report.retried as i64)),
-            ("failed", FieldValue::Number(report.failed as i64)),
-            (
-                "dead_lettered",
-                FieldValue::Number(report.dead_lettered as i64),
-            ),
-        ],
     );
 }
 

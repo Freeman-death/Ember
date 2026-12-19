@@ -6,6 +6,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
+mod audit;
 mod outcome;
 pub use outcome::ApprovalDenial;
 use outcome::{approval_result, audit_decision};
@@ -96,10 +97,12 @@ fn fnv1a_hex(fields: &[&str]) -> String {
 
 /// Append one audit line: `ts tool=... decision=... hash=... args=...`.
 /// Args are capped so a huge payload cannot bloat (or secret-stuff) the log.
-pub(crate) fn write_audit(path: &Path, tool: &str, summary: &str, decision: Decision) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+pub(crate) fn write_audit(
+    path: &Path,
+    tool: &str,
+    summary: &str,
+    decision: Decision,
+) -> std::io::Result<()> {
     let squashed = squash(summary);
     let shown = if squashed.chars().count() > 2000 {
         format!(
@@ -121,7 +124,7 @@ pub(crate) fn write_audit(path: &Path, tool: &str, summary: &str, decision: Deci
         args_hash(tool, summary),
         shown
     );
-    append_audit_line(path, &line);
+    audit::append(path, &line)
 }
 
 /// Bound audit line (P1 T7): `ts tool=... thread=... call=... decision=...
@@ -133,7 +136,7 @@ pub(crate) fn write_audit_bound(
     thread_id: &str,
     tool_call_id: &str,
     decision: Decision,
-) {
+) -> std::io::Result<()> {
     let squashed = squash(summary);
     let shown = if squashed.chars().count() > 2000 {
         format!(
@@ -157,20 +160,7 @@ pub(crate) fn write_audit_bound(
         bound_args_hash(tool, summary, thread_id, tool_call_id),
         shown
     );
-    append_audit_line(path, &line);
-}
-
-fn append_audit_line(path: &Path, line: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = f.write_all(line.as_bytes());
-    }
+    audit::append(path, &line)
 }
 
 /// Mode-driven approver: "allow" auto-approves, "deny" denies mutating
@@ -186,23 +176,6 @@ impl PolicyApprover {
     }
     pub fn is_auto_deny(&self) -> bool {
         self.mode == "deny"
-    }
-    fn audit(&self, tool: &str, summary: &str, decision: Decision) {
-        if let Some(path) = &self.audit_path {
-            write_audit(path, tool, summary, decision);
-        }
-    }
-    fn audit_bound(
-        &self,
-        tool: &str,
-        summary: &str,
-        thread_id: &str,
-        tool_call_id: &str,
-        decision: Decision,
-    ) {
-        if let Some(path) = &self.audit_path {
-            write_audit_bound(path, tool, summary, thread_id, tool_call_id, decision);
-        }
     }
     fn decide(
         &self,
@@ -235,7 +208,11 @@ impl Approver for PolicyApprover {
         let decision = audit_decision(self.decide(summary, || {
             prompt_on_tty_with_text(&prompt_text(tool, summary))
         }));
-        self.audit(tool, summary, decision);
+        if let Some(path) = &self.audit_path {
+            if write_audit(path, tool, summary, decision).is_err() {
+                return Decision::Deny;
+            }
+        }
         decision
     }
 
@@ -259,13 +236,17 @@ impl Approver for PolicyApprover {
         let result = self.decide(summary, || {
             prompt_on_tty_with_text(&prompt_text_bound(tool, summary, thread_id, tool_call_id))
         });
-        self.audit_bound(
-            tool,
-            summary,
-            thread_id,
-            tool_call_id,
-            audit_decision(result),
-        );
+        if let Some(path) = &self.audit_path {
+            write_audit_bound(
+                path,
+                tool,
+                summary,
+                thread_id,
+                tool_call_id,
+                audit_decision(result),
+            )
+            .map_err(|_| ApprovalDenial::PromptFailed)?;
+        }
         result
     }
 }
@@ -293,7 +274,9 @@ pub struct AuditedFixedApprover {
 impl Approver for AuditedFixedApprover {
     fn approve(&self, tool: &str, summary: &str) -> Decision {
         if let Some(path) = &self.audit_path {
-            write_audit(path, tool, summary, self.decision);
+            if write_audit(path, tool, summary, self.decision).is_err() {
+                return Decision::Deny;
+            }
         }
         self.decision
     }
@@ -306,7 +289,11 @@ impl Approver for AuditedFixedApprover {
         tool_call_id: &str,
     ) -> Decision {
         if let Some(path) = &self.audit_path {
-            write_audit_bound(path, tool, summary, thread_id, tool_call_id, self.decision);
+            if write_audit_bound(path, tool, summary, thread_id, tool_call_id, self.decision)
+                .is_err()
+            {
+                return Decision::Deny;
+            }
         }
         self.decision
     }

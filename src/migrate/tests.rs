@@ -70,7 +70,7 @@ fn fresh_db_gets_final_shape_and_is_idempotent() {
     let applied: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("count");
-    assert_eq!(applied, 19);
+    assert_eq!(applied, 20);
     // Data + rerun: rows survive a second run (idempotence).
     conn.execute(
         "INSERT INTO threads (thread_id, root_thread_id) VALUES ('t1','t1')",
@@ -398,13 +398,13 @@ fn pre_0004_db_migrates_in_place_with_data_intact() {
     let applied: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("count");
-    assert_eq!(applied, 19);
+    assert_eq!(applied, 20);
     // Re-running open is idempotent.
     run(&mut conn).expect("rerun migrations");
     let applied2: i64 = conn
         .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
         .expect("count after rerun");
-    assert_eq!(applied2, 19);
+    assert_eq!(applied2, 20);
 }
 
 #[test]
@@ -494,3 +494,62 @@ fn dispatch_index_upgrade_clears_only_cancelled_queue_and_replays() {
 
 #[path = "legacy_run_tests.rs"]
 mod legacy_run_tests;
+
+#[test]
+fn claim_generation_upgrade_keeps_prior_checksums_and_replays_without_reset() {
+    let mut conn = mem();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    run_with_migrations(&mut conn, &MIGRATIONS[..19]).unwrap();
+    let history = |conn: &Connection| {
+        conn.prepare("SELECT version,applied_at,checksum FROM schema_migrations WHERE version<=19 ORDER BY version")
+        .unwrap().query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?))).unwrap()
+        .collect::<Result<Vec<_>,_>>().unwrap()
+    };
+    let before = history(&conn);
+    assert_eq!(before.len(), 19);
+    conn.execute_batch("INSERT INTO events(id,kind,payload_json,dedup_key,status,available_at,created_at,claimed_at,lease_until)
+        VALUES(1,'test','{}','before','claimed',50,50,100,105)").unwrap();
+    run(&mut conn).unwrap();
+    assert_eq!(history(&conn), before);
+    assert_eq!(
+        conn.query_row(
+            "SELECT lease_until FROM events WHERE id=1 AND status='claimed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        105
+    );
+    conn.execute_batch("INSERT INTO event_claim_generations VALUES(1,7)")
+        .unwrap();
+    conn.execute_batch(MIGRATIONS[19].sql).unwrap();
+    run(&mut conn).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT generation FROM event_claim_generations WHERE event_id=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        7
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    conn.execute_batch("UPDATE schema_migrations SET checksum='wrong' WHERE version=20")
+        .unwrap();
+    assert!(matches!(
+        run(&mut conn),
+        Err(MigrateError::ChecksumMismatch { version: 20, .. })
+    ));
+}

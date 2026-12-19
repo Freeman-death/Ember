@@ -33,6 +33,7 @@
 //! * `0017` projects legacy runs and binds evidence to graph attempts.
 //! * `0018` tracks snapshot generations without rewriting decision history.
 //! * `0019` persists thread, message, brief and artifact trust.
+//! * `0020` fences event acknowledgements by claim generation.
 //!
 //! Conditional `ADD COLUMN` handling is allowlisted to version 3
 //! only ([`CONDITIONAL_ADD_COLUMN_VERSIONS`]); see
@@ -157,6 +158,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 19,
         name: "context_trust",
         sql: include_str!("migrations/0019_context_trust.sql"),
+    },
+    Migration {
+        version: 20,
+        name: "event_claim_generations",
+        sql: include_str!("migrations/0020_event_claim_generations.sql"),
     },
 ];
 

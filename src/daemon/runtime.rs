@@ -28,8 +28,20 @@ use tokio::sync::{mpsc, oneshot};
 pub const ENGINE_THREAD_NAME: &str = "ember-daemon-engine";
 /// How long [`spawn_engine`] waits for `Session::start` to finish.
 pub const ENGINE_READY_TIMEOUT: Duration = Duration::from_secs(60);
-/// Default bound for a clean engine stop.
+/// Deadline for the reply, independent of the supervised thread join.
 pub const DEFAULT_ENGINE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Escalate a slow join without abandoning an engine that may still write.
+pub(super) const ENGINE_CLEANUP_WARNING: Duration = Duration::from_secs(5);
+
+pub(super) fn warn_overrun(logger: &mut super::logging::JsonLogger, phase: &'static str) {
+    use super::logging::{FieldValue, Level};
+    logger.log(
+        Level::Warn,
+        "daemon.engine.overrun",
+        &[("phase", FieldValue::Text(phase))],
+    );
+}
 
 /// What the engine reports about the session it owns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,6 +258,59 @@ pub struct EngineHandle {
     status: EngineStatus,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShutdownAck {
+    Delivered,
+    ReplyDropped,
+    SendFailed,
+    TimedOut,
+}
+
+impl ShutdownAck {
+    pub(super) fn acknowledged(self) -> bool {
+        self == Self::Delivered
+    }
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::ReplyDropped => "reply_dropped",
+            Self::SendFailed => "send_failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+pub(super) struct ShutdownReport {
+    pub(super) ack: ShutdownAck,
+    pub(super) cleanup: Cleanup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cleanup {
+    Clean,
+    Failed,
+    Panicked,
+    JoinFailed,
+}
+
+impl Cleanup {
+    pub(super) fn log_failure(self, logger: &mut super::logging::JsonLogger) {
+        use super::logging::{FieldValue, Level};
+        let outcome = match self {
+            Self::Clean => return,
+            Self::Failed => "failed",
+            Self::Panicked => "panicked",
+            Self::JoinFailed => "join_failed",
+        };
+        logger.log(
+            Level::Error,
+            "daemon.engine.cleanup",
+            &[("outcome", FieldValue::Text(outcome))],
+        );
+    }
+}
+
 impl EngineHandle {
     /// Root thread the engine's session owns (known since startup).
     pub fn status(&self) -> &EngineStatus {
@@ -265,29 +330,63 @@ impl EngineHandle {
     /// Send the shutdown command, wait at most `timeout` for the engine
     /// to wind the session down, then join the thread. Returns whether
     /// the engine acknowledged in time.
-    pub async fn shutdown(mut self, timeout: Duration) -> bool {
+    pub async fn shutdown(self, timeout: Duration) -> bool {
+        self.shutdown_report(timeout).await.ack.acknowledged()
+    }
+
+    pub(super) async fn shutdown_report(self, timeout: Duration) -> ShutdownReport {
+        self.shutdown_supervised(timeout, ENGINE_CLEANUP_WARNING, |_| {})
+            .await
+    }
+
+    pub(super) async fn shutdown_supervised(
+        mut self,
+        timeout: Duration,
+        cleanup_budget: Duration,
+        mut warn: impl FnMut(&'static str),
+    ) -> ShutdownReport {
         let (reply, rx) = oneshot::channel();
-        let acknowledged = if self
+        let ack = if self
             .control
             .tx
             .send(EngineCommand::Shutdown { reply })
             .is_err()
         {
-            false
+            ShutdownAck::SendFailed
         } else {
-            tokio::time::timeout(timeout, rx).await.is_ok()
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(())) => ShutdownAck::Delivered,
+                Ok(Err(_)) => ShutdownAck::ReplyDropped,
+                Err(_) => {
+                    warn("reply");
+                    ShutdownAck::TimedOut
+                }
+            }
         };
-        self.join_thread().await;
-        acknowledged
+
+        let task = self.join_thread();
+        tokio::pin!(task);
+        let cleanup = match tokio::time::timeout(cleanup_budget, &mut task).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn("cleanup");
+                task.await
+            }
+        };
+        ShutdownReport { ack, cleanup }
     }
 
-    async fn join_thread(&mut self) {
-        if let Some(join) = self.join.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = join.join();
-            })
-            .await;
-        }
+    async fn join_thread(&mut self) -> Cleanup {
+        let Some(join) = self.join.take() else {
+            return Cleanup::JoinFailed;
+        };
+        tokio::task::spawn_blocking(move || match join.join() {
+            Ok(Ok(())) => Cleanup::Clean,
+            Ok(Err(_)) => Cleanup::Failed,
+            Err(_) => Cleanup::Panicked,
+        })
+        .await
+        .unwrap_or(Cleanup::JoinFailed)
     }
 }
 
@@ -371,13 +470,38 @@ pub fn spawn_engine_with_hub(
     approver: Arc<dyn Approver>,
     hub: Arc<super::session::SessionHub>,
 ) -> Result<EngineHandle, EngineError> {
+    spawn_supervised(config, approver, hub, None, |_| {})
+}
+
+pub(super) fn spawn_supervised(
+    config: AppConfig,
+    approver: Arc<dyn Approver>,
+    hub: Arc<super::session::SessionHub>,
+    owner: Option<Arc<super::lock::InstanceLock>>,
+    warn: impl FnOnce(&'static str),
+) -> Result<EngineHandle, EngineError> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
     let join = std::thread::Builder::new()
         .name(ENGINE_THREAD_NAME.to_string())
-        .spawn(move || engine_main(config, approver, cmd_rx, ready_tx, hub))
+        .spawn(move || {
+            // Startup or listener errors may drop the daemon before the
+            // engine. Keep the instance lock through runtime teardown.
+            let _owner = owner;
+            engine_main(config, approver, cmd_rx, ready_tx, hub)
+        })
         .map_err(|_| EngineError::Spawn)?;
-    match ready_rx.recv_timeout(ENGINE_READY_TIMEOUT) {
+    await_ready(cmd_tx, &ready_rx, join, ENGINE_READY_TIMEOUT, warn)
+}
+
+fn await_ready(
+    cmd_tx: mpsc::UnboundedSender<EngineCommand>,
+    ready_rx: &std::sync::mpsc::Receiver<Result<String, String>>,
+    join: std::thread::JoinHandle<Result<(), String>>,
+    timeout: Duration,
+    warn: impl FnOnce(&'static str),
+) -> Result<EngineHandle, EngineError> {
+    match ready_rx.recv_timeout(timeout) {
         Ok(Ok(root_thread_id)) => Ok(EngineHandle {
             control: EngineControl { tx: cmd_tx },
             join: Some(join),
@@ -389,7 +513,10 @@ pub fn spawn_engine_with_hub(
             let _ = join.join();
             Err(EngineError::Startup(message))
         }
-        Err(_) => {
+        Err(reason) => {
+            if reason == std::sync::mpsc::RecvTimeoutError::Timeout {
+                warn("readiness");
+            }
             let _ = cmd_tx.send(EngineCommand::Shutdown {
                 reply: oneshot::channel().0,
             });
@@ -446,7 +573,7 @@ mod tests {
     use crate::approver::{Decision, PolicyApprover};
     use std::path::PathBuf;
 
-    fn test_config(dir: &std::path::Path) -> AppConfig {
+    pub(super) fn test_config(dir: &std::path::Path) -> AppConfig {
         AppConfig {
             data_dir: dir.to_path_buf(),
             db_path: dir.join("ember.db"),
@@ -520,3 +647,12 @@ mod tests {
         assert_eq!(approver.approve("write", "summary"), Decision::Deny);
     }
 }
+
+#[cfg(test)]
+mod supervision_tests;
+
+#[cfg(test)]
+mod cleanup_tests;
+#[cfg(test)]
+#[path = "shutdown_tests.rs"]
+mod shutdown_tests;

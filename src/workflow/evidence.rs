@@ -357,12 +357,7 @@ pub fn approve(
         });
     }
     gates_pass(db, &run)?;
-    let id = db.insert_current_approval(run_id, action, &revision, approver, generation)?;
-    if action == "staging_deploy" || action == "private_preview" {
-        db.set_workflow_stage_status(run_id, "approve", "done")?;
-        db.set_workflow_stage_status(run_id, action, "running")?;
-        db.set_workflow_run_status(run_id, "running", action)?;
-    }
+    let id = db.approve_workflow_action(run_id, action, &revision, approver, generation)?;
     Ok(id)
 }
 

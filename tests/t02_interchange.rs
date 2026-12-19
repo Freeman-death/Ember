@@ -200,3 +200,24 @@ fn exports_refuse_documents_with_unimportable_nesting() {
         assert!(encode_document(&snapshot, format).is_err(), "{format:?}");
     }
 }
+
+#[test]
+fn generated_scalar_imports_survive_reopen_and_canonical_reencoding() {
+    for name in [
+        "true", "1.0", "雪", "a: b", "quote \"", "x\\y", "01", "null",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let input = CANONICAL_JSON.replace("\"Round trip\"", &serde_json::to_string(name).unwrap());
+        let db = Db::open(&path).unwrap();
+        let doc = decode_document(input.as_bytes(), WorkflowFormat::Json).unwrap();
+        db.import_workflow_definition(&doc).unwrap();
+        drop(db);
+        let reopened = Db::open(&path).unwrap();
+        let snapshot = reopened.load_workflow_definition("precise", 2).unwrap();
+        assert_eq!(
+            encode_document(&snapshot, WorkflowFormat::Json).unwrap(),
+            input.as_bytes()
+        );
+    }
+}

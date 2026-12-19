@@ -16,6 +16,9 @@
 //! * `startup_reclaim_runs_before_new_claim`
 //! * `logs_rotate_without_secret_payloads`
 
+#[path = "t01_daemon/drain.rs"]
+mod drain;
+
 use ember::approver::{Approver, PolicyApprover};
 use ember::config::{AppConfig, BudgetConfig};
 use ember::daemon::{Daemon, DaemonConfig};
@@ -674,6 +677,7 @@ impl EventHandler for TestHandler {
         let effect_key = format!("effect:{}", ev.dedup_key);
         match self.mode {
             ChildMode::Slow => {
+                drain::wait_if_gated().await;
                 tokio::time::sleep(self.sleep).await;
                 Ok(HandlerOutcome::Done)
             }

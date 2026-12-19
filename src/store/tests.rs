@@ -943,16 +943,21 @@ fn event_retry_records_outcome_and_dead_letters_at_max_attempts() {
     let mut ev = new_test_event("retry-1", 100);
     ev.max_attempts = Some(2);
     let id = enqueue_inserted(&db, &ev);
+    let pending = db.get_event(id).unwrap().unwrap().claim();
     // Transitions out of pending are no-ops until the event is claimed.
-    assert!(!db.retry_event(id, "early", 500).expect("retry pending"));
-    assert!(!db.complete_event(id, 500).expect("complete pending"));
-    assert!(!db.fail_event(id, "early").expect("fail pending"));
+    assert!(!db
+        .retry_event(pending, "early", 500)
+        .expect("retry pending"));
+    assert!(!db.complete_event(pending, 500).expect("complete pending"));
+    assert!(!db.fail_event(pending, "early").expect("fail pending"));
     let row = db.get_event(id).expect("get").expect("row");
     assert_eq!(row.status, EVENT_STATUS_PENDING);
     assert_eq!(row.attempts, 0);
 
-    db.claim_batch(10, 100, 300).expect("claim");
-    assert!(db.retry_event(id, "boom-1", 500).expect("retry1"));
+    let first = db.claim_batch(10, 100, 300).expect("claim");
+    assert!(db
+        .retry_event(first[0].claim(), "boom-1", 500)
+        .expect("retry1"));
     let row = db.get_event(id).expect("get").expect("row");
     assert_eq!(row.status, EVENT_STATUS_PENDING);
     assert_eq!(row.attempts, 1);
@@ -967,7 +972,9 @@ fn event_retry_records_outcome_and_dead_letters_at_max_attempts() {
     let reclaimed = db.claim_batch(10, 500, 300).expect("claim at retry time");
     assert_eq!(reclaimed.len(), 1);
 
-    assert!(db.retry_event(id, "boom-2", 999).expect("retry2"));
+    assert!(db
+        .retry_event(reclaimed[0].claim(), "boom-2", 999)
+        .expect("retry2"));
     let row = db.get_event(id).expect("get").expect("row");
     assert_eq!(row.status, EVENT_STATUS_DEAD);
     assert_eq!(row.attempts, 2);
@@ -981,9 +988,15 @@ fn event_retry_records_outcome_and_dead_letters_at_max_attempts() {
         .claim_batch(10, 10_000, 300)
         .expect("claim dead")
         .is_empty());
-    assert!(!db.retry_event(id, "again", 10_000).expect("retry dead"));
-    assert!(!db.complete_event(id, 10_000).expect("complete dead"));
-    assert!(!db.fail_event(id, "again").expect("fail dead"));
+    assert!(!db
+        .retry_event(reclaimed[0].claim(), "again", 10_000)
+        .expect("retry dead"));
+    assert!(!db
+        .complete_event(reclaimed[0].claim(), 10_000)
+        .expect("complete dead"));
+    assert!(!db
+        .fail_event(reclaimed[0].claim(), "again")
+        .expect("fail dead"));
 }
 
 #[test]
@@ -994,23 +1007,31 @@ fn event_complete_and_fail_transitions_are_claimed_only() {
     let claimed = db.claim_batch(10, 100, 300).expect("claim");
     assert_eq!(claimed.len(), 2);
 
-    assert!(db.complete_event(done_id, 777).expect("complete"));
+    assert!(db
+        .complete_event(claimed[0].claim(), 777)
+        .expect("complete"));
     let row = db.get_event(done_id).expect("get done").expect("row");
     assert_eq!(row.status, EVENT_STATUS_DONE);
     assert_eq!(row.done_at, Some(777));
     assert_eq!(row.claimed_at, None);
     assert_eq!(row.lease_until, None);
-    assert!(!db.complete_event(done_id, 778).expect("complete again"));
+    assert!(!db
+        .complete_event(claimed[0].claim(), 778)
+        .expect("complete again"));
 
-    assert!(db.fail_event(fail_id, "permanent").expect("fail"));
+    assert!(db
+        .fail_event(claimed[1].claim(), "permanent")
+        .expect("fail"));
     let row = db.get_event(fail_id).expect("get fail").expect("row");
     assert_eq!(row.status, EVENT_STATUS_FAILED);
     assert_eq!(row.attempts, 1);
     assert_eq!(row.last_error.as_deref(), Some("permanent"));
     assert_eq!(row.done_at, None);
-    assert!(!db.fail_event(fail_id, "again").expect("fail again"));
     assert!(!db
-        .retry_event(fail_id, "again", 1000)
+        .fail_event(claimed[1].claim(), "again")
+        .expect("fail again"));
+    assert!(!db
+        .retry_event(claimed[1].claim(), "again", 1000)
         .expect("retry failed"));
 
     assert!(db
@@ -1085,9 +1106,13 @@ fn event_release_claimed_returns_row_untouched_and_reclaimable() {
     let mut ev = new_test_event("release-1", 100);
     ev.available_at = Some(90);
     let id = enqueue_inserted(&db, &ev);
-    assert!(!db.release_claimed_event(id).expect("release pending"));
-    db.claim_batch(10, 100, 300).expect("claim");
-    assert!(db.release_claimed_event(id).expect("release claimed"));
+    assert!(!db
+        .release_claimed_event(db.get_event(id).unwrap().unwrap().claim())
+        .expect("release pending"));
+    let first = db.claim_batch(10, 100, 300).expect("claim");
+    assert!(db
+        .release_claimed_event(first[0].claim())
+        .expect("release claimed"));
     let row = db.get_event(id).expect("get").expect("row");
     assert_eq!(row.status, EVENT_STATUS_PENDING);
     assert_eq!(row.attempts, 0, "release is not an attempt");
@@ -1097,7 +1122,9 @@ fn event_release_claimed_returns_row_untouched_and_reclaimable() {
     );
     assert_eq!(row.claimed_at, None);
     assert_eq!(row.lease_until, None);
-    assert!(!db.release_claimed_event(id).expect("release again"));
+    assert!(!db
+        .release_claimed_event(first[0].claim())
+        .expect("release again"));
     // Immediately re-claimable.
     let claimed = db.claim_batch(10, 100, 300).expect("reclaim");
     assert_eq!(claimed.len(), 1);
@@ -1246,9 +1273,12 @@ async fn workflow_pause_after_claim_preserves_ready_for_resume() {
         1,
     ))
     .unwrap();
-    let id = db.claim_batch(1, 2, 30).unwrap()[0].id;
+    let first = db.claim_batch(1, 2, 30).unwrap();
+    let id = first[0].id;
     db.set_run_paused("r", true).unwrap();
-    db.dispatch_workflow_ready(id, 3).await.unwrap();
+    db.dispatch_workflow_ready(first[0].claim(), 3)
+        .await
+        .unwrap();
     db.set_run_paused("r", false).unwrap();
     let claimed = db.claim_batch(1, 4, 30).unwrap();
     assert_eq!(claimed.len(), 1);
@@ -1323,3 +1353,5 @@ fn dispatcher_skips_busy_connection_and_defers_claim_errors() {
     assert!(!build().claim_prewarmed);
     assert!(db.claim_batch(8, 1, 60).is_err());
 }
+
+mod storage_faults;
