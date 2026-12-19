@@ -25,6 +25,11 @@ fn verify(db: &Db, id: i64, status: &str, count: i64) {
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .unwrap();
     assert_eq!(integrity, "ok");
+    assert!(!conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .exists([])
+        .unwrap());
 }
 
 #[test]
@@ -97,4 +102,54 @@ fn storage_faults_preserve_claim_and_atomic_effect() {
         EnqueueResult::Duplicate
     ));
     verify(&db, id, EVENT_STATUS_DONE, 1);
+}
+
+#[test]
+fn deferred_commit_failure_rolls_back_completion_and_effect_across_reopens() {
+    let (dir, db) = open_test_db();
+    let path = dir.path().join("t.db");
+    let id = enqueue_inserted(&db, &new_test_event("commit", 100));
+    assert_eq!(db.claim_batch(1, 100, 10).unwrap()[0].id, id);
+    {
+        let mut conn = db.lock().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE parents(id INTEGER PRIMARY KEY);
+             CREATE TABLE effects(parent INTEGER REFERENCES parents(id)
+                 DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER on_completion AFTER UPDATE OF status ON events
+             WHEN NEW.status='done' BEGIN INSERT INTO effects VALUES(1); END;",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(tx.execute(
+            "UPDATE events SET status='done', done_at=102, claimed_at=NULL, lease_until=NULL WHERE id=?1",
+            [id],
+        ).unwrap(), 1);
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM effects", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let err = tx.commit().unwrap_err();
+        assert_eq!(
+            err.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+        );
+        assert!(conn.is_autocommit());
+    }
+    verify(&db, id, EVENT_STATUS_CLAIMED, 0);
+    drop(db);
+    let db = Db::open(&path).unwrap();
+    verify(&db, id, EVENT_STATUS_CLAIMED, 0);
+    db.lock()
+        .unwrap()
+        .execute("INSERT INTO parents VALUES(1)", [])
+        .unwrap();
+    assert!(db.complete_event(id, 102).unwrap());
+    drop(db);
+    for _ in 0..2 {
+        let db = Db::open(&path).unwrap();
+        assert!(!db.complete_event(id, 103).unwrap());
+        verify(&db, id, EVENT_STATUS_DONE, 1);
+    }
 }
