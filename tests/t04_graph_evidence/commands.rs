@@ -681,3 +681,6 @@ printf '%s' "$T04_GLOBAL_MODE:$T04_EXACT:$T04_WORKFLOW_MODE:$T04_SAFE""#;
         "global:exact::\n--- stderr ---\n"
     );
 }
+
+#[path = "command_recovery.rs"]
+mod command_recovery;

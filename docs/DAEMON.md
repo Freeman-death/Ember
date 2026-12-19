@@ -54,9 +54,11 @@ thread boundary.
 
 ## Shutdown and recovery
 
-1. SIGTERM/SIGINT → stop claiming new events.
+1. SIGTERM, SIGINT or a control socket `shutdown` request stops new claims.
 2. Any tick already in flight gets up to `EMBER_DAEMON_DRAIN_SECS` (default
-   30 s) to finish; completed events are persisted as usual.
+   30 s) to finish. The budget begins when the dispatcher observes the first
+   shutdown request. Earlier work does not consume it, and later requests
+   cannot restart it. Completed events are persisted as usual.
 3. If the budget expires, the tick is abandoned: its claimed rows keep their
    `lease_until` and stay `claimed` — never marked `done`, never artificially
    retried. The log records `daemon.drain.timeout` and the process exits 0.
@@ -67,10 +69,43 @@ claim to `pending` **before** the first claim (`startup.reclaim` in the log),
 so at-least-once delivery plus idempotent handlers means one effect
 (`tests/t01_daemon.rs::sigkill_claim_is_reclaimed_and_effect_runs_once`).
 
+### Engine supervision
+
+The daemon gives engine startup 60 seconds to become ready. On a readiness
+timeout it records `daemon.engine.overrun` with phase `readiness`, requests
+shutdown and waits for the engine to exit before returning a startup error.
+
+After dispatch drain and control-server shutdown, the engine gets 5 seconds
+to reply. A reply timeout logs phase `reply`. Joining the thread then has
+a separate 5-second warning budget. If cleanup is still running, the daemon
+logs phase `cleanup` once and keeps waiting for the same thread. Thus an
+unresponsive engine raises a warning within 10 seconds of the engine stop
+request, subject to runtime scheduling. Neither timer is a forced exit.
+The drain budget and time spent stopping other services are separate.
+
+If the engine command channel closes during a turn, the session actor stops
+reading commands, waits for that turn to finish and rejects queued prompts.
+Closing the channel does not acknowledge shutdown or release the writer lock.
+
+On an overrun, alert the service supervisor and inspect the stalled process.
+Do not remove the instance lock or start another writer. Keep waiting for
+a delayed commit where possible. If supervised process termination is
+unavoidable, confirm the old process has exited before restart and reconcile
+interrupted work before retrying external effects. A stop deadline imposed by
+a service manager can interrupt cleanup. Allow for all shutdown phases.
+
 ## Logs
 
 JSON lines in `<data-dir>/logs/daemon.log`, one object per line:
 `{"ts":…,"level":"info","event":"dispatch.tick","claimed":3,…}`.
+
+For `daemon.engine.stop`, `acknowledged` is 1 only when the engine replies
+within five seconds. The `ack_status` field is `delivered` in that case.
+A dropped reply (including shutdown during an active turn), a failed command
+send or a timeout produces a warning with `acknowledged` set to 0 and
+`ack_status` set to `reply_dropped`, `send_failed` or `timed_out` respectively.
+The daemon still joins the engine thread. This field describes receipt of
+the reply and does not establish that cleanup succeeded.
 
 Rotation is bounded: when a line would exceed `EMBER_DAEMON_LOG_MAX_BYTES`
 (default 4 MiB) the file becomes `daemon.log.1`, older files shift, and at
@@ -80,6 +115,13 @@ most `EMBER_DAEMON_LOG_BACKUPS` (default 3) rotated files are kept.
 sites pass identifiers, counters and static outcome words only; values are
 reduced to a single JSON-safe line so a crafted value cannot forge a record.
 
+A shutdown reply and engine cleanup are separate outcomes. If cleanup fails,
+look for the error event `daemon.engine.cleanup` with outcome `failed`,
+`panicked` or `join_failed`. The daemon omits error and panic payloads from
+the event. The acknowledgement bit and process exit policy are unchanged.
+On restart the daemon marks interrupted agent attempts failed before admitting
+new work. Check the affected runs before retrying any external action.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -87,7 +129,7 @@ reduced to a single JSON-safe line so a crafted value cannot forge a record.
 | `EMBER_DATA_DIR` | `~/.ember` | data dir; lock, db, `logs/` live here |
 | `EMBER_DB` | `<data-dir>/ember.db` | database override |
 | `EMBER_DAEMON_SOCKET` | `<data-dir>/ember.sock` | control socket path override |
-| `EMBER_DAEMON_DRAIN_SECS` | `30` | SIGTERM drain budget |
+| `EMBER_DAEMON_DRAIN_SECS` | `30` | In-flight tick budget from the first shutdown request |
 | `EMBER_DAEMON_LOG_MAX_BYTES` | `4194304` | rotation threshold |
 | `EMBER_DAEMON_LOG_BACKUPS` | `3` | rotated files kept |
 | `EMBER_DISPATCH_CONCURRENCY` | `4` | handlers in flight per tick |

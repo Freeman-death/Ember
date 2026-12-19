@@ -62,6 +62,25 @@ spawn a detached `ember __job-worker` process, and deliver the
 ledger result back as a tool result with the tool-call id as dedup
 id — restart reconciles instead of rerunning (P0 proof).
 
+### One-shot SQLite contention
+
+For a previously initialized, idle database and a single scripted
+`--fake --once hello` turn, a continuous competing writer can consume
+three SQLite busy waits of 5 seconds each. Startup refreshes the skill
+registry once and Infinity 0.2 attempts to ensure the root thread twice.
+The history transaction then reads the message order and can fail its
+write immediately. The integration test bounds this scenario at 20 seconds
+including process overhead. This budget excludes provider calls, tools,
+pending jobs, and other turns.
+
+Infinity emits an informational error on a failed history sync and omits
+`CompletionFinished`. Non-TUI sessions observe the root commit directly,
+stop waiting on failure, and refuse additional prompts against that
+session's uncommitted history. The CLI exits with a sanitized diagnostic.
+A fresh invocation reloads committed history. Ember does not retry the
+turn automatically. Previously dispatched external effects may still
+require reconciliation.
+
 ## Where state lives
 
 All under the data dir (`EMBER_DATA_DIR`, else `$XDG_DATA_HOME/ember`,

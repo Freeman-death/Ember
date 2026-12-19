@@ -163,6 +163,21 @@ preview and logs why. Clear the file (`: > ...`) to revoke approval.
 
 ## Verification / evidence
 
+Before approving a release SHA, run both checks on that exact checkout.
+
+```sh
+EMBER_NO_SPLASH=1 EMBER_CI_MODE=native ./scripts/ci.sh --full &&
+  ./scripts/check-coverage.sh
+```
+
+Require both commands to succeed and record the coverage summary. The second
+command exits 127 if the Cargo coverage tool is unavailable and propagates
+a failed `cargo llvm-cov --locked --summary-only` exit code. A successful run
+records a measurement without imposing a percentage threshold. Keep
+`scripts/quality.sh` for informational reporting only. Its exit status cannot
+certify coverage. Run `./scripts/test-check-coverage.sh` to exercise all three
+outcomes offline.
+
 * `scripts/ci.sh` (native mode) runs `cargo fmt --all --check`,
   `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`.
 * `build.sh` writes `build-manifest.json` next to the archives with the SHA,
@@ -196,3 +211,18 @@ preview and logs why. Clear the file (`: > ...`) to revoke approval.
 | `deploy/releases/Dockerfile` | builder/publisher image (osxcross open SDK) |
 | `deploy/releases/docker-compose.yml` | Dokploy services wiring |
 | `deploy/releases/.env.example` | Dokploy env template |
+
+### Concurrent native verification (#171)
+
+Native CI builds under `$CARGO_TARGET_DIR/ci/{default,security,http-ingress}`
+(the parent defaults to the checkout's `target`). Keep ordinary stress jobs
+outside these directories. Use separate checkouts for concurrent full gates
+because the screenshot manifests also share paths. Leave `EMBER_BIN` unset
+so both screenshot modes use the default gate build. Run
+`bash scripts/test-ci-target.sh` to check screenshot selection.
+
+Record the commit, feature set and CLI SHA-256 before and after each test
+phase. The native gate rejects a digest change. Matching endpoints cannot
+exclude a temporary replacement, so each concurrent job still needs its own
+output directory. For example, use `CARGO_TARGET_DIR=target/stress-default
+cargo test --locked` alongside native CI. Retain failed runs separately.

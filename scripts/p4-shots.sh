@@ -103,7 +103,9 @@ if [ -z "$BIN" ]; then
   if ! "$CARGO" build --offline --locked >/dev/null 2>&1; then
     "$CARGO" build --locked || exit 2
   fi
-  BIN=$REPO/target/debug/ember
+  target=${CARGO_TARGET_DIR:-$REPO/target}
+  case "$target" in /*) ;; *) target="$REPO/$target" ;; esac
+  BIN="$target/debug/ember"
 fi
 [ -x "$BIN" ] || { echo "FAIL: binary not executable: $BIN" >&2; exit 2; }
 BIN_VERSION=$("$BIN" --version 2>/dev/null | head -1)
