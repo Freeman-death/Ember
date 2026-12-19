@@ -599,13 +599,16 @@ async fn run_loop(
     if let Some(task) = control_task {
         let _ = task.await;
     }
-    let acknowledged = engine
+    let report = engine
         .shutdown_supervised(
             DEFAULT_ENGINE_STOP_TIMEOUT,
             runtime::ENGINE_CLEANUP_WARNING,
             |phase| runtime::warn_overrun(logger, phase),
         )
         .await;
+    report.cleanup.log_failure(logger);
+
+    let acknowledged = report.ack.acknowledged();
     logger.log(
         if acknowledged {
             Level::Info
@@ -613,10 +616,10 @@ async fn run_loop(
             Level::Warn
         },
         "daemon.engine.stop",
-        &[(
-            "acknowledged",
-            FieldValue::Number(if acknowledged { 1 } else { 0 }),
-        )],
+        &[
+            ("acknowledged", FieldValue::Number(i64::from(acknowledged))),
+            ("ack_status", FieldValue::Text(report.ack.as_str())),
+        ],
     );
     exit
 }
@@ -695,41 +698,22 @@ async fn tick_with_signals(
 ) -> Result<TickOutcome, DaemonError> {
     let tick = dispatcher.tick(now_unix());
     tokio::pin!(tick);
-    let mut drain_deadline: Option<tokio::time::Instant> = None;
-    loop {
-        let at =
-            drain_deadline.unwrap_or_else(|| tokio::time::Instant::now() + config.drain_timeout);
-        tokio::select! {
-            result = &mut tick => {
-                let report = result.map_err(DaemonError::Store)?;
-                return Ok(if drain_deadline.is_some() {
-                    TickOutcome::Drained(report)
-                } else {
-                    TickOutcome::Processed(report)
-                });
-            }
-            _ = sigterm.recv() => {
-                if drain_deadline.is_none() {
-                    drain_deadline = Some(at);
-                    log_signal(logger, "SIGTERM");
-                }
-            }
-            _ = sigint.recv() => {
-                if drain_deadline.is_none() {
-                    drain_deadline = Some(at);
-                    log_signal(logger, "SIGINT");
-                }
-            }
-            _ = control_shutdown(control) => {
-                if drain_deadline.is_none() {
-                    drain_deadline = Some(at);
-                    log_signal(logger, "control.shutdown");
-                }
-            }
-            _ = tokio::time::sleep_until(at), if drain_deadline.is_some() => {
-                return Ok(TickOutcome::DrainTimeout);
-            }
+    let signal = tokio::select! {
+        result = &mut tick => {
+            return result.map(TickOutcome::Processed).map_err(DaemonError::Store);
         }
+        _ = sigterm.recv() => "SIGTERM",
+        _ = sigint.recv() => "SIGINT",
+        _ = control_shutdown(control) => "control.shutdown",
+    };
+
+    // Start one budget at first receipt. Only the in-flight tick and timer
+    // remain eligible, even when the control shutdown flag stays set.
+    let deadline = tokio::time::Instant::now() + config.drain_timeout;
+    log_signal(logger, signal);
+    match tokio::time::timeout_at(deadline, tick).await {
+        Ok(result) => result.map(TickOutcome::Drained).map_err(DaemonError::Store),
+        Err(_) => Ok(TickOutcome::DrainTimeout),
     }
 }
 

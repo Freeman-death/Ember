@@ -258,6 +258,59 @@ pub struct EngineHandle {
     status: EngineStatus,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShutdownAck {
+    Delivered,
+    ReplyDropped,
+    SendFailed,
+    TimedOut,
+}
+
+impl ShutdownAck {
+    pub(super) fn acknowledged(self) -> bool {
+        self == Self::Delivered
+    }
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::ReplyDropped => "reply_dropped",
+            Self::SendFailed => "send_failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+pub(super) struct ShutdownReport {
+    pub(super) ack: ShutdownAck,
+    pub(super) cleanup: Cleanup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cleanup {
+    Clean,
+    Failed,
+    Panicked,
+    JoinFailed,
+}
+
+impl Cleanup {
+    pub(super) fn log_failure(self, logger: &mut super::logging::JsonLogger) {
+        use super::logging::{FieldValue, Level};
+        let outcome = match self {
+            Self::Clean => return,
+            Self::Failed => "failed",
+            Self::Panicked => "panicked",
+            Self::JoinFailed => "join_failed",
+        };
+        logger.log(
+            Level::Error,
+            "daemon.engine.cleanup",
+            &[("outcome", FieldValue::Text(outcome))],
+        );
+    }
+}
+
 impl EngineHandle {
     /// Root thread the engine's session owns (known since startup).
     pub fn status(&self) -> &EngineStatus {
@@ -278,6 +331,10 @@ impl EngineHandle {
     /// to wind the session down, then join the thread. Returns whether
     /// the engine acknowledged in time.
     pub async fn shutdown(self, timeout: Duration) -> bool {
+        self.shutdown_report(timeout).await.ack.acknowledged()
+    }
+
+    pub(super) async fn shutdown_report(self, timeout: Duration) -> ShutdownReport {
         self.shutdown_supervised(timeout, ENGINE_CLEANUP_WARNING, |_| {})
             .await
     }
@@ -287,45 +344,49 @@ impl EngineHandle {
         timeout: Duration,
         cleanup_budget: Duration,
         mut warn: impl FnMut(&'static str),
-    ) -> bool {
+    ) -> ShutdownReport {
         let (reply, rx) = oneshot::channel();
-        let acknowledged = if self
+        let ack = if self
             .control
             .tx
             .send(EngineCommand::Shutdown { reply })
             .is_err()
         {
-            false
+            ShutdownAck::SendFailed
         } else {
             match tokio::time::timeout(timeout, rx).await {
-                Ok(reply) => reply.is_ok(),
+                Ok(Ok(())) => ShutdownAck::Delivered,
+                Ok(Err(_)) => ShutdownAck::ReplyDropped,
                 Err(_) => {
                     warn("reply");
-                    false
+                    ShutdownAck::TimedOut
                 }
             }
         };
-        let cleanup = self.join_thread();
-        tokio::pin!(cleanup);
-        if tokio::time::timeout(cleanup_budget, &mut cleanup)
-            .await
-            .is_err()
-        {
-            warn("cleanup");
-            // Keep polling the same join. Neither restart the budget nor
-            // release ownership while a final transaction may be pending.
-            cleanup.await;
-        }
-        acknowledged
+
+        let task = self.join_thread();
+        tokio::pin!(task);
+        let cleanup = match tokio::time::timeout(cleanup_budget, &mut task).await {
+            Ok(result) => result,
+            Err(_) => {
+                warn("cleanup");
+                task.await
+            }
+        };
+        ShutdownReport { ack, cleanup }
     }
 
-    async fn join_thread(&mut self) {
-        if let Some(join) = self.join.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = join.join();
-            })
-            .await;
-        }
+    async fn join_thread(&mut self) -> Cleanup {
+        let Some(join) = self.join.take() else {
+            return Cleanup::JoinFailed;
+        };
+        tokio::task::spawn_blocking(move || match join.join() {
+            Ok(Ok(())) => Cleanup::Clean,
+            Ok(Err(_)) => Cleanup::Failed,
+            Err(_) => Cleanup::Panicked,
+        })
+        .await
+        .unwrap_or(Cleanup::JoinFailed)
     }
 }
 
@@ -589,3 +650,9 @@ mod tests {
 
 #[cfg(test)]
 mod supervision_tests;
+
+#[cfg(test)]
+mod cleanup_tests;
+#[cfg(test)]
+#[path = "shutdown_tests.rs"]
+mod shutdown_tests;

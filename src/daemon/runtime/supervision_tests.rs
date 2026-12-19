@@ -34,11 +34,11 @@ async fn late_commit_warns_before_unlock_and_survives_restart() {
         ));
         release.send(()).unwrap();
     };
-    assert!(
-        engine
-            .shutdown_supervised(Duration::from_secs(1), Duration::from_millis(20), &mut warn)
-            .await
-    );
+    assert!(engine
+        .shutdown_supervised(Duration::from_secs(1), Duration::from_millis(20), &mut warn)
+        .await
+        .ack
+        .acknowledged());
     assert_eq!(phases, ["cleanup"]);
     drop(lock);
     let _next = InstanceLock::acquire(dir.path(), std::process::id()).unwrap();
@@ -105,7 +105,7 @@ async fn slow_reply_and_cleanup_emit_distinct_warnings_once() {
             }
         })
         .await;
-    assert!(!ack);
+    assert!(!ack.ack.acknowledged());
     let log = std::fs::read_to_string(logger.path()).unwrap();
     let records: Vec<serde_json::Value> = log
         .lines()
