@@ -128,7 +128,10 @@ fn t1_empty_state_matches_goldens() {
     }
     // 200×50: same logo, hairlines full width, bottom model+ctx only.
     let got = rows(&render(&app, 200, 50));
-    assert_eq!(got[0], " ______  __  __  ____   _____  ____");
+    assert_eq!(
+        got[0],
+        " ______ __  __  ____   ______ _____               _____ ______ _   _ _______"
+    );
     assert_eq!(got[46], "─".repeat(200));
     assert_eq!(got[47], "›");
     assert_eq!(got[48], "─".repeat(200));
@@ -1285,4 +1288,104 @@ fn profile_picker_highlights_current_and_confirms_or_cancels() {
             assert!(app.update_key(key(KeyCode::Esc)).is_empty());
         }
     }
+}
+
+#[test]
+fn compact_start_and_help_fit_short_or_narrow_terminals() {
+    let (mut app, _) = fixture_app(false);
+    for (w, h) in [(28, 9), (80, 9), (28, 24)] {
+        let screen = rows(&render(&app, w, h));
+        assert_eq!(screen[0], "EMBER AGENT");
+        assert!(screen.iter().any(|row| row.contains("? help")));
+    }
+    app.set_viewport(28, 9);
+    app.update_key(key(KeyCode::Char('?')));
+    let screen = rows(&render(&app, 28, 9));
+    assert!(screen[8].contains("esc close"));
+    assert!(screen[8].contains("scroll"));
+}
+
+#[test]
+fn overlay_paging_stops_at_last_page_and_reverses_immediately() {
+    for command in ["/tools", "/context", "/usage", "/help"] {
+        let (mut app, _) = fixture_app(false);
+        app.set_context_snapshot(golden_context_snapshot());
+        let lines: Vec<_> = (0..19).map(|i| format!("item {i}")).collect();
+        app.set_tools_lines(lines.clone());
+        app.set_usage_lines(lines);
+        app.set_viewport(36, 9);
+        submit(&mut app, command);
+        if command == "/tools" {
+            app.update_key(key(KeyCode::PageDown));
+            assert_eq!(rows(&render(&app, 36, 9))[2], "item 6");
+            app.update_key(key(KeyCode::PageUp));
+            assert_eq!(rows(&render(&app, 36, 9))[2], "item 0");
+        }
+        for _ in 0..10 {
+            app.update_key(key(KeyCode::PageDown));
+        }
+        let last = rows(&render(&app, 36, 9));
+        assert!(!last[7].is_empty(), "{command} {last:?}");
+        if matches!(command, "/tools" | "/usage") {
+            assert_eq!(last[7], "item 18");
+        }
+        app.update_key(key(KeyCode::Up));
+        assert_ne!(rows(&render(&app, 36, 9)), last, "{command}");
+        app.set_viewport(120, 40);
+        let resized = rows(&render(&app, 120, 40));
+        assert!(resized[0].contains(command), "{command} {resized:?}");
+        if command == "/tools" {
+            assert_eq!(resized[2], "item 0");
+        }
+    }
+}
+
+#[test]
+fn tools_wraps_policy_without_losing_the_last_row() {
+    let (mut app, _) = fixture_app(false);
+    app.set_viewport(36, 9);
+    app.set_tools_lines(vec![
+        "run_delayed_job  ·  approval unless allow".into(),
+        "two".into(),
+        "three".into(),
+        "four".into(),
+        "five".into(),
+        "six".into(),
+    ]);
+    submit(&mut app, "/tools");
+    let first = rows(&render(&app, 36, 9));
+    assert_eq!(first[3], "allow");
+    assert!(first[8].contains("scroll"));
+    app.update_key(key(KeyCode::PageDown));
+    assert_eq!(rows(&render(&app, 36, 9))[7], "six");
+}
+
+#[test]
+fn standard_terminal_shows_command_descriptions_and_shortcuts_together() {
+    let (mut app, _) = fixture_app(false);
+    app.set_viewport(80, 24);
+    app.update_key(key(KeyCode::Char('?')));
+    let help = rows(&render(&app, 80, 24));
+    assert!(help[2].contains("commands") && help[2].contains("shortcuts"));
+    assert!(help[4].contains("pick model") && help[4].contains("enter send"));
+    assert!(help
+        .iter()
+        .any(|row| row.contains("alt+m/c/u/s/r overlays")));
+    assert!(help.iter().any(|row| row.contains("/skill <name>")));
+    assert!(!help[23].contains("scroll"));
+    app.update_key(key(KeyCode::Esc));
+    type_str(&mut app, "/");
+    let menu = rows(&render(&app, 80, 24));
+    let model = menu.iter().find(|row| row.contains("pick model")).unwrap();
+    let context = menu
+        .iter()
+        .find(|row| row.contains("context analysis"))
+        .unwrap();
+    let column = |line: &str, text: &str| line.split(text).next().unwrap().chars().count();
+    assert_eq!(
+        column(model, "pick model"),
+        column(context, "context analysis")
+    );
+    assert_eq!(column(model, "alt+m"), column(context, "alt+c"));
+    assert!(model.contains("alt+m"));
 }

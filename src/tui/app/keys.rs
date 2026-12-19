@@ -24,8 +24,8 @@ enum MemoryKeyOutcome {
 
 /// Shared scroll-overlay keys (Help/Context/Usage/Lines had identical
 /// arms): Esc / ctrl+c close, arrows/`j`/`k` scroll by one, PgUp/PgDn
-/// by ten. Returns true when the overlay should close.
-fn scroll_overlay_key(scroll: &mut u16, key: KeyEvent, ctrl: bool) -> bool {
+/// by up to ten visible rows. Returns true when the overlay should close.
+fn scroll_overlay_key(scroll: &mut u16, key: KeyEvent, ctrl: bool, page: u16) -> bool {
     match key.code {
         KeyCode::Esc => true,
         KeyCode::Up | KeyCode::Char('k') => {
@@ -37,11 +37,11 @@ fn scroll_overlay_key(scroll: &mut u16, key: KeyEvent, ctrl: bool) -> bool {
             false
         }
         KeyCode::PageUp => {
-            *scroll = scroll.saturating_sub(10);
+            *scroll = scroll.saturating_sub(page);
             false
         }
         KeyCode::PageDown => {
-            *scroll = scroll.saturating_add(10);
+            *scroll = scroll.saturating_add(page);
             false
         }
         KeyCode::Char('c') if ctrl => true,
@@ -424,20 +424,17 @@ impl super::App {
 
     fn update_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let (limit, page) = crate::tui::render::overlay_scroll_bounds(self);
         match &mut self.overlay {
-            Some(Overlay::Help { scroll }) => {
-                if scroll_overlay_key(scroll, key, ctrl) {
-                    self.overlay = None;
-                } else {
-                    let (width, height) = self.viewport;
-                    *scroll = (*scroll).min(crate::tui::render::help_scroll_limit(width, height));
-                }
-            }
-            Some(Overlay::Context { scroll })
+            Some(Overlay::Help { scroll })
+            | Some(Overlay::Context { scroll })
             | Some(Overlay::Usage { scroll })
             | Some(Overlay::Lines { scroll, .. }) => {
-                if scroll_overlay_key(scroll, key, ctrl) {
+                *scroll = (*scroll).min(limit);
+                if scroll_overlay_key(scroll, key, ctrl, page) {
                     self.overlay = None;
+                } else {
+                    *scroll = (*scroll).min(limit);
                 }
             }
             Some(Overlay::Model(picker)) => match model_picker_key(picker, key, ctrl) {

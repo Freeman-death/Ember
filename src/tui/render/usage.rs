@@ -8,10 +8,7 @@ use super::palette::Palette;
 use super::prompt::{fmt_dur, fmt_num, fmt_tps};
 use super::put_line;
 
-pub(super) fn render_usage(buf: &mut Buffer, area: Rect, pal: Palette, app: &App, scroll: u16) {
-    if area.height == 0 {
-        return;
-    }
+pub(super) fn usage_rows(app: &App, width: u16, pal: Palette) -> Vec<Line<'static>> {
     let mut content: Vec<Line<'static>> = Vec::new();
     content.push(Line::from(Span::styled(
         "/usage".to_string(),
@@ -58,13 +55,21 @@ pub(super) fn render_usage(buf: &mut Buffer, area: Rect, pal: Palette, app: &App
         content.push(Line::raw(""));
         for l in &app.usage_lines {
             let line = calendar_usage_line(l);
-            for row in super::wrap::wrap_plain(&line, usize::from(area.width)) {
+            for row in super::wrap::wrap_plain(&line, usize::from(width)) {
                 content.push(Line::from(Span::styled(row, pal.muted())));
             }
         }
     }
+    content
+}
+
+pub(super) fn render_usage(buf: &mut Buffer, area: Rect, pal: Palette, app: &App, scroll: u16) {
+    if area.height == 0 {
+        return;
+    }
+    let content = usage_rows(app, area.width, pal);
     let body_h = (area.height.saturating_sub(1)) as usize;
-    let start = (scroll as usize).min(content.len());
+    let start = (scroll as usize).min(content.len().saturating_sub(body_h));
     for (i, line) in content.into_iter().skip(start).take(body_h).enumerate() {
         put_line(buf, area.x, area.y + i as u16, area.width, &line);
     }

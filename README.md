@@ -336,6 +336,13 @@ Recorded as implemented and exercised during the P0 build (re-run
   models. The transitional `--classic` flag was removed in P4 M4 —
   there is no flag-selected REPL; non-TTY stdin/stdout still uses the
   legacy REPL/`PlainSink` paths byte-for-byte (T7 parity).
+- On small terminals the TUI uses a one-line EMBER AGENT wordmark when the
+  full logo does not fit. Press `?` at an empty prompt for help. In help,
+  context, usage, tools and skills, arrows and PgUp/PgDn scroll up to
+  the last page. Tool and skill descriptions wrap to fit the terminal.
+  At 80×24, help pairs command descriptions with a shortcut guide.
+  The slash menu aligns descriptions and highlights the selected row.
+  Esc returns to the prompt.
 - `/model` overlay inside the TUI is the interactive picker; the
   numbered-list fallback remains only for non-TTY/pipe use.
 

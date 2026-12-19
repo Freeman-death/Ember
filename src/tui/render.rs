@@ -32,7 +32,7 @@ pub use wrap::wrap_plain;
 
 use approval::render_approval;
 use context::render_context;
-pub(crate) use help::help_scroll_limit;
+
 use help::render_help;
 use lines::render_lines_overlay;
 use memory::render_memory;
@@ -45,12 +45,12 @@ use usage::render_usage;
 
 /// r3 golden wordmark (exact rows, top-left col 0, nothing under it).
 pub const LOGO_ROWS: [&str; 6] = [
-    " ______  __  __  ____   _____  ____",
-    "|  ____||  \\/  |/ __ \\ |  __ \\|  _ \\",
-    "| |__   | \\  / | |  | || |__) | |_) |",
-    "|  __|  | |\\/| | |  | ||  _  /|  _ <",
-    "| |____ | |  | | |__| || | \\ \\| |_) |",
-    "|______||_|  |_|\\____/ |_|  \\_\\____/",
+    r" ______ __  __  ____   ______ _____               _____ ______ _   _ _______",
+    r"|  ____|  \/  ||  _ \ |  ____|  __ \        /\   / ____|  ____| \ | |__   __|",
+    r"| |__  | \  / || |_) || |__  | |__) |      /  \ | |  __| |__  |  \| |  | |",
+    r"|  __| | |\/| ||  _ < |  __| |  _  /      / /\ \| | |_ |  __| | . ` |  | |",
+    r"| |____| |  | || |_) || |____| | \ \     / ____ \ |__| | |____| |\  |  | |",
+    r"|______|_|  |_||____/ |______|_|  \_\   /_/    \_\_____|______|_| \_|  |_|",
 ];
 
 fn put_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: &Line<'static>) {
@@ -58,6 +58,31 @@ fn put_line(buf: &mut Buffer, x: u16, y: u16, width: u16, line: &Line<'static>) 
         return;
     }
     buf.set_line(x, y, line, width);
+}
+
+/// Use the same wrapped rows as the renderer, including after a resize.
+pub(crate) fn overlay_scroll_bounds(app: &App) -> (u16, u16) {
+    let (width, height) = app.viewport;
+    let pal = Palette {
+        no_color: app.no_color,
+    };
+    let (rows, reserved) = match &app.overlay {
+        Some(Overlay::Help { .. }) => (help::help_row_count(width), 1),
+        Some(Overlay::Lines { lines, .. }) => (lines::line_rows(lines, width).len(), 3),
+        Some(Overlay::Usage { .. }) => (usage::usage_rows(app, width, pal).len(), 1),
+        Some(Overlay::Context { .. }) => {
+            let Some(snapshot) = &app.context_snapshot else {
+                return (0, 0);
+            };
+            (context::context_rows(app, snapshot, width, pal).len(), 1)
+        }
+        _ => return (0, 0),
+    };
+    let visible = height.saturating_sub(reserved);
+    let limit = rows
+        .saturating_sub(usize::from(visible))
+        .min(usize::from(u16::MAX)) as u16;
+    (limit, visible.min(10))
 }
 
 fn render_active_overlay(buf: &mut Buffer, app: &App, area: Rect, pal: Palette) -> bool {
@@ -104,7 +129,18 @@ fn render_transcript_pane(
         .any(|l| !l.spans.iter().all(|s| s.content.trim().is_empty()));
     if !visible_nonblank {
         // Empty state: ASCII logo only, top-left, nothing under it.
-        for (i, row) in LOGO_ROWS.iter().enumerate() {
+        let fits = usize::from(transcript_h) >= LOGO_ROWS.len()
+            && LOGO_ROWS
+                .iter()
+                .all(|row| row.len() <= usize::from(area.width));
+        let logo: &[&str] = if fits {
+            &LOGO_ROWS
+        } else if area.width >= 11 {
+            &["EMBER AGENT"]
+        } else {
+            &["EMBER"]
+        };
+        for (i, row) in logo.iter().enumerate() {
             if (i as u16) < transcript_h {
                 put_line(
                     buf,
@@ -126,26 +162,37 @@ fn render_transcript_pane(
     }
 }
 
-fn command_menu_line(cmd: &str, is_selected: bool, pal: Palette) -> Line<'static> {
+fn command_menu_line(cmd: &str, is_selected: bool, pal: Palette, width: u16) -> Line<'static> {
     let (desc, shortcut) = super::app::COMMANDS
         .iter()
         .find(|(n, _, _)| *n == cmd)
         .map(|(_, d, s)| (*d, *s))
         .unwrap_or(("", ""));
-    let tail = if shortcut.is_empty() {
-        format!("  {desc}")
+    let marker = if is_selected { "› " } else { "  " };
+    let label = if width >= 44 {
+        format!("{marker}{cmd:<15}")
     } else {
-        format!("  {desc}   {shortcut}")
+        format!("{marker}{cmd}  ")
+    };
+    let room = usize::from(width).saturating_sub(wrap::width_of(&label));
+    let detail = if room >= 35 {
+        format!("{desc:<26}{shortcut}")
+    } else if desc.len() <= room {
+        desc.to_string()
+    } else if !shortcut.is_empty() && shortcut.len() <= room {
+        shortcut.to_string()
+    } else {
+        String::new()
     };
     if is_selected {
-        Line::from(vec![
-            Span::styled(format!("› {cmd}"), pal.reversed()),
-            Span::styled(tail, pal.muted()),
-        ])
+        // Keep the pointer in NO_COLOR, where inversion is disabled.
+        let text = format!("{label}{detail}");
+        let pad = usize::from(width.min(54)).saturating_sub(wrap::width_of(&text));
+        Line::styled(format!("{text}{}", " ".repeat(pad)), pal.reversed())
     } else {
         Line::from(vec![
-            Span::styled(format!("  {cmd}"), pal.white()),
-            Span::styled(tail, pal.muted()),
+            Span::styled(label, pal.white()),
+            Span::styled(detail, pal.muted()),
         ])
     }
 }
@@ -174,7 +221,7 @@ fn render_command_menu(buf: &mut Buffer, app: &App, area: Rect, pal: Palette, me
         .take(usize::from(area.height))
         .enumerate()
     {
-        let line = command_menu_line(cmd, start + row == app.menu_selected, pal);
+        let line = command_menu_line(cmd, start + row == app.menu_selected, pal, area.width);
         put_line(buf, area.x, area.y + row as u16, area.width, &line);
     }
 }
@@ -282,18 +329,23 @@ pub fn render_with_waiting_label(app: &App, area: Rect, waiting: Option<&str>) -
         render_command_menu(&mut buf, app, menu_area, pal, &menu_rows);
     }
     if hint {
-        let text = if area.width >= 38 {
-            "Type a message · / commands · ? help"
+        let hint = if area.width >= 38 {
+            Line::from(vec![
+                Span::styled("Type a message ·", pal.muted()),
+                Span::styled(" /", pal.white_bold()),
+                Span::styled(" commands ·", pal.muted()),
+                Span::styled(" ?", pal.white_bold()),
+                Span::styled(" help", pal.muted()),
+            ])
         } else {
-            "Type a message · / · ? help"
+            let text = if area.width >= 27 {
+                "Type a message · / · ? help"
+            } else {
+                "/ · ? help"
+            };
+            Line::styled(text, pal.muted())
         };
-        put_line(
-            &mut buf,
-            area.x,
-            area.y + transcript_h,
-            area.width,
-            &Line::from(Span::styled(text, pal.muted())),
-        );
+        put_line(&mut buf, area.x, area.y + transcript_h, area.width, &hint);
     }
     if app.approval.is_some() {
         if transcript_h == 0 {

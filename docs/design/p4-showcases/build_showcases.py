@@ -33,16 +33,26 @@ FONT = "DejaVu Sans Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospa
 
 # --- ASCII-art EMBER logo (r3): small, top-left, monochrome, nothing under it ---
 ASCII_LOGO_RAW = [
-    " ______  __  __  ____   _____  ____  ",
-    "|  ____||  \\/  |/ __ \\ |  __ \\|  _ \\ ",
-    "| |__   | \\  / | |  | || |__) | |_) |",
-    "|  __|  | |\\/| | |  | ||  _  /|  _ < ",
-    "| |____ | |  | | |__| || | \\ \\| |_) |",
-    "|______||_|  |_|\\____/ |_|  \\_\\____/",
+    " ______ __  __  ____   ______ _____",
+    "|  ____|  \\/  ||  _ \\ |  ____|  __ \\",
+    "| |__  | \\  / || |_) || |__  | |__) |",
+    "|  __| | |\\/| ||  _ < |  __| |  _  /",
+    "| |____| |  | || |_) || |____| | \\ \\",
+    "|______|_|  |_||____/ |______|_|  \\_\\"
 ]
-ASCII_LOGO = [r.rstrip() for r in ASCII_LOGO_RAW]
+AGENT_ROWS = [
+    "          _____ ______ _   _ _______",
+    "    /\\   / ____|  ____| \\ | |__   __|",
+    "   /  \\ | |  __| |__  |  \\| |  | |",
+    "  / /\\ \\| | |_ |  __| | . ` |  | |",
+    " / ____ \\ |__| | |____| |\\  |  | |",
+    "/_/    \\_\\_____|______|_| \\_|  |_|"
+]
+assert len(ASCII_LOGO_RAW) == len(AGENT_ROWS) == 6
+assert all(len(x) <= 40 for x in ASCII_LOGO_RAW + AGENT_ROWS)
+ASCII_LOGO = [f"{e:<37}   {a}" for e, a in zip(ASCII_LOGO_RAW, AGENT_ROWS)]
 WORDMARK = ASCII_LOGO
-assert len(ASCII_LOGO) == 6 and all(len(x) <= 40 for x in ASCII_LOGO), ASCII_LOGO
+assert max(map(len, ASCII_LOGO)) == 77
 
 MODEL = "deepseek/deepseek-chat"          # fixture id (illustrative)
 
@@ -80,6 +90,11 @@ def bottom(cols, left_spans, right=""):
 def empty_block():
     return [L(("w", r)) for r in ASCII_LOGO]
 
+def startup(cols, rows):
+    lines = frame(cols, rows, empty_block(), PROMPT_EMPTY, IDLE_BOTTOM(cols))
+    lines[-5] = L(("m", "Type a message ·"), ("w", " /"), ("m", " commands ·"), ("w", " ?"), ("m", " help"))
+    return lines
+
 PROMPT_EMPTY = L(("m", "\u203a "))  # r3: glyph + empty input only
 def idle_bottom(c):  # D2: known-limit fixture shows ctx 0% from session start
     return bottom(c, L(("w", MODEL), ("m", " \u00b7 ctx "), ("w", "\u2591\u2591\u2591\u2591"), ("m", " 0%")), "")  # r3: right side empty
@@ -94,15 +109,15 @@ def add(fid, scen, title, cols, rows, lines, note):
 # S1 cold start, wide (120x40): T1 golden at desktop size is 200x50 in P4 sec.7;
 # 120x40 is the board's wide size -- SHOWCASES.md maps both.
 add("s1-cold-start-120x40", "S1 (\u00a71.1, T1)", "Cold start / empty state \u2014 wide", 120, 40,
-    frame(120, 40, empty_block(), PROMPT_EMPTY, IDLE_BOTTOM(120)),
+    startup(120, 40),
     "r3: ASCII EMBER logo only, top-left, nothing under it; transcript otherwise empty. Prompt is glyph + empty input. Bottom (D2): model + ctx \u2591\u2591\u2591\u2591 0% from session start; right side empty.")
 add("s1-cold-start-80x24", "S1/S7 (\u00a71.1-1.3, T1/T6)", "Cold start / empty state \u2014 narrow 80\u00d724", 80, 24,
-    frame(80, 24, empty_block(), PROMPT_EMPTY, IDLE_BOTTOM(80)),
+    startup(80, 24),
     "Same logo-only block at narrow; nothing clipped; hairlines full 80; prompt glyph + empty input; bottom right side empty.")
 
 # S1 NO_COLOR (T9): same text, zero styling differentiation in product buffer.
 add("s1-nocolor-80x24", "S1/NO_COLOR (\u00a71.4, T9)", "Cold start with NO_COLOR=1", 80, 24,
-    frame(80, 24, empty_block(), PROMPT_EMPTY, IDLE_BOTTOM(80)),
+    startup(80, 24),
     "Rendered identically here (monochrome file); product contract: NO_COLOR => fg/bg attributes all cleared (T9), layout/glyphs unchanged.")
 
 # S2 streaming
