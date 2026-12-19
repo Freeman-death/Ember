@@ -307,7 +307,13 @@ impl Db {
             };
         }
         let application = match event.input {
-            RunnerInput::CancelAttempt(a) => cancel::acknowledge(&tx, &run, &a, now)?,
+            RunnerInput::CancelAttempt(a) => {
+                if execution::defer_live_cancel(self, &tx, &run.run_id, &a, claim, now)? {
+                    WorkflowEventApplication::Unchanged
+                } else {
+                    cancel::acknowledge(&tx, &run, &a, now)?
+                }
+            }
             RunnerInput::Command(command) => controls::apply(&tx, &run, event_id, &command, now)?,
             RunnerInput::RunStarted => apply_start(&tx, &run, now)?,
             RunnerInput::Attempt(attempt, input) => {

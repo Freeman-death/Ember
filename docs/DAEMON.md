@@ -371,3 +371,11 @@ stable across claims. No CLI or event payload migration is necessary.
 Stop older writers and back up the database before upgrading. In-flight
 0019 claims are recovered on lease reclaim. Rollback requires restoring the
 pre-upgrade backup before using the old binary.
+
+### Cancelling a running command
+
+The daemon waits for its local command worker to exit before acknowledging
+cancellation. While the attempt is live, its cancellation event returns to
+the queue for one second without spending the retry budget. A cancelled
+worker discards unpublished output. Cancellation cannot undo external
+effects. After process death reconcile those effects against durable intent.
