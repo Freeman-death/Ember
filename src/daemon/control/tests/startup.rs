@@ -15,7 +15,8 @@ async fn shutdown_survives_a_gap_between_receivers() {
 }
 
 #[tokio::test]
-async fn shutdown_pending_before_the_first_tick_leaves_work_unclaimed() {
+async fn shutdown_pending_before_the_first_tick_leaves_work_unclaimed() -> Result<(), &'static str>
+{
     let (dir, db) = test_db();
     let config =
         DaemonConfig::from_lookup(dir.path().to_owned(), DispatcherConfig::default(), |_| None);
@@ -33,7 +34,7 @@ async fn shutdown_pending_before_the_first_tick_leaves_work_unclaimed() {
     );
     let event = NewEvent::new(None, "startup", "{}", "early", now_unix());
     let EnqueueResult::Inserted(id) = db.enqueue_event(&event).unwrap() else {
-        panic!("fresh fixture unexpectedly contained the event")
+        return Err("fresh fixture unexpectedly contained the event");
     };
     let mut term = signal(SignalKind::terminate()).unwrap();
     let mut int = signal(SignalKind::interrupt()).unwrap();
@@ -60,4 +61,5 @@ async fn shutdown_pending_before_the_first_tick_leaves_work_unclaimed() {
     assert!(logs.contains("daemon.signal"));
     assert!(logs.contains("control.shutdown"));
     assert!(!logs.contains("dispatch.tick"));
+    Ok(())
 }
