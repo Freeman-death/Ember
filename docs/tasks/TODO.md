@@ -6,9 +6,9 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-At `ffa41db` the [audit register](../perf/AUDIT-v0.3.0.md) records the
-merged changes and outstanding verification. #139 still blocks release
-after a signal during startup reclaim allowed another claim. Source test
+At `a9f674b` the [audit register](../perf/AUDIT-v0.3.0.md) records the
+merged changes and outstanding verification. [#190](https://github.com/Freeman-death/Ember/pull/190) corrected a startup claim after shutdown.
+Synchronous SQLite operations can delay signal observation. Source test
 annotations reached 954 from 888 at `25a6d16`.
 
 Historical checkpoint at `17d7045` on 2026-12-17.
