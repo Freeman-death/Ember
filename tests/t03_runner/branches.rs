@@ -672,3 +672,79 @@ fn step_continue_releases_one_branch_and_join_any_cancels_held_siblings() {
     );
     assert_eq!(held()[0].node_key, "finish");
 }
+
+#[test]
+fn generated_join_replays_release_once_after_reopen() {
+    for count in 1..=5 {
+        for failure in 0..=count {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("db");
+            let mut db = before_fan(
+                &path,
+                &foreach("{{nodes.original.output.tasks}}"),
+                &json!({}),
+                &json!({"tasks":vec![1;count]}),
+                &json!({}),
+            );
+            begin_attempt(&db, "fan", 1, 50);
+            for i in 0..count {
+                assert!(ready(&db, "join").is_empty());
+                let id = ready(&db, "work")[i];
+                let now = 60 + 10 * i as i64;
+                apply(&db, id, now);
+                let outcome = settle_event(&db, id, i == failure);
+                apply(&db, outcome, now + 1);
+                drop(db);
+                db = Db::open(&path).unwrap();
+                replay(&db, outcome, now + 2);
+            }
+            if failure == count {
+                assert_join(&db, "ok", "finish")
+            } else {
+                assert_join(&db, "fail", "failure")
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_rework_caps_survive_duplicate_failures() {
+    for limit in 1..=4 {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let mut db = Db::open(&path).unwrap();
+        let mut flow = rework_draft();
+        flow.graph
+            .edges
+            .iter_mut()
+            .find(|edge| edge.edge_id == "rework")
+            .unwrap()
+            .max_traversals = Some(limit);
+        db.create_workflow_definition(DEF_ID, "Rework", "", &flow)
+            .unwrap();
+        db.publish_workflow_definition(DEF_ID, 1, &BTreeSet::new())
+            .unwrap();
+        apply(&db, start(&db, RUN_ID, 1).unwrap(), 20);
+        begin_attempt(&db, "original", 1, 30);
+        apply(&db, completion(&db, "original", 1, "ok"), 40);
+        for attempt in 1..=limit + 1 {
+            let now = 50 + attempt * 10;
+            begin_attempt(&db, "engineer", attempt, now);
+            apply(&db, completion(&db, "engineer", attempt, "ok"), now + 1);
+            begin_attempt(&db, "qa", attempt, now + 2);
+            let failed = enqueue(
+                &db,
+                "node.failed",
+                &format!("case:{attempt}"),
+                &json!({"node_key":"qa","branch_id":"main","attempt":attempt,"error":"rework"}),
+            );
+            apply(&db, failed, now + 3);
+            drop(db);
+            db = Db::open(&path).unwrap();
+            replay(&db, failed, now + 4);
+            let edges = db.list_edge_traversals(RUN_ID).unwrap();
+            let edge = edges.iter().find(|edge| edge.edge_id == "rework").unwrap();
+            assert_eq!(edge.count, attempt.min(limit));
+        }
+    }
+}
