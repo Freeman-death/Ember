@@ -190,7 +190,8 @@ impl ControlState {
     /// Ask the daemon to stop: the accept loop and any `follow` stream
     /// end, and the daemon's claim loop drains like a SIGTERM.
     pub fn shutdown(&self) {
-        let _ = self.shutdown.send(true);
+        // Retain the request even between accept-loop and dispatcher waits.
+        self.shutdown.send_replace(true);
     }
 }
 
@@ -710,6 +711,7 @@ fn internal_msg(message: String) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    mod startup;
     use super::*;
 
     struct FakeRunner;
