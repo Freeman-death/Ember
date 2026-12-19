@@ -41,7 +41,7 @@ pub(super) fn dispatch(
              WHERE id=?1 AND status='claimed' AND EXISTS(SELECT 1 FROM event_claim_generations WHERE event_id=?1 AND generation=?3)",
             params![event_id, now.saturating_add(1),claim.generation],
         )?;
-        record_settlement(db, Ok(changed == 1));
+        record_settlement(db, &Ok(changed == 1));
         return Ok(HandlerOutcome::Deferred);
     };
     let db = db.clone();
@@ -49,12 +49,12 @@ pub(super) fn dispatch(
     tokio::spawn(async move {
         let _permit = permit;
         let result = db.execute_attempt(&id, a, now, Some(claim)).await;
-        record_settlement(&db, settle_delivery(&db, claim, &key, result));
+        record_settlement(&db, &settle_delivery(&db, claim, &key, result));
     });
     Ok(HandlerOutcome::Deferred)
 }
 
-fn record_settlement(db: &Db, outcome: ResultOf<bool>) {
+fn record_settlement(db: &Db, outcome: &ResultOf<bool>) {
     let counter = match outcome {
         Ok(true) => return,
         Ok(false) => &db.deferred_unsettled,
@@ -297,7 +297,7 @@ mod tests {
             .unwrap();
         record_settlement(
             &b,
-            settle_delivery(&b, fresh, &key, Ok(WorkflowEventApplication::Applied)),
+            &settle_delivery(&b, fresh, &key, Ok(WorkflowEventApplication::Applied)),
         );
         assert_eq!(
             b.deferred_errors.load(std::sync::atomic::Ordering::Relaxed),
