@@ -49,7 +49,7 @@ impl Db {
             now,
         );
         ev.max_attempts = Some(1);
-        let (id, command) = {
+        let (claim, command) = {
             let mut conn = self.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let EnqueueResult::Inserted(id) = enqueue_event_on(&tx, &ev)? else {
@@ -62,14 +62,15 @@ impl Db {
                 params![id, now, now.saturating_add(86400), run, ev.payload_json],
                 |r| r.get(0),
             )?;
+            let claim = super::EventClaim::issue(&tx, id)?;
             tx.commit()?;
-            (id, command)
+            (claim, command)
         };
         let result = handle(&command, &run);
         let settled = if result.is_ok() {
-            self.complete_event(id, now_unix())?
+            self.complete_event(claim, now_unix())?
         } else {
-            self.fail_event(id, "legacy_workflow_failed")?
+            self.fail_event(claim, "legacy_workflow_failed")?
         };
         if !settled {
             return Err(INVALID);

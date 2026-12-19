@@ -41,18 +41,18 @@ impl EventHandler for WorkflowHandler {
             | "node.notify_audit"
             | "run.escalated"
             | "run.budget_paused" => return Ok(HandlerOutcome::Done),
-            "node.ready" => ctx.db.dispatch_workflow_ready(ev.id, now).await,
+            "node.ready" => ctx.db.dispatch_workflow_ready(ev.claim(), now).await,
             "node.completed" if ctx.db.command_workspace.is_some() => {
                 // Copying a declared snapshot can include Git and large files.
                 let db = ctx.db.clone();
-                let id = ev.id;
-                tokio::task::spawn_blocking(move || db.apply_workflow_event(id, now))
+                let claim = ev.claim();
+                tokio::task::spawn_blocking(move || db.apply_claimed_workflow_event(claim, now))
                     .await?
                     .map(|_| HandlerOutcome::Done)
             }
             _ => ctx
                 .db
-                .apply_workflow_event(ev.id, now)
+                .apply_claimed_workflow_event(ev.claim(), now)
                 .map(|_| HandlerOutcome::Done),
         };
         match result {

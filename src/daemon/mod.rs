@@ -593,6 +593,7 @@ async fn run_loop(
     if let Some(slots) = &db.command_slots {
         slots.close();
     }
+    report::log_deferred(logger, db);
     // Stop the control listener (a signal-initiated drain must not leave
     // it accepting) and let any in-flight connection handler finish.
     if let Some(state) = &control_state {
@@ -645,6 +646,7 @@ async fn claim_loop(
 ) -> Result<DaemonExit, DaemonError> {
     let mut last_sweep = None;
     loop {
+        report::log_deferred(logger, db);
         let now = now_unix();
         if last_sweep != Some(now) {
             last_sweep = Some(now);

@@ -53,8 +53,8 @@ fn reclaim_does_not_consume_retry_budget_and_dead_rows_remain_deduplicated() {
             assert_eq!(db.reclaim_expired_leases(now + 2).unwrap(), 1);
             let row = db.claim_batch(1, now + 2, 3).unwrap().remove(0);
             assert_eq!(row.attempts, attempt - 1);
-            assert!(db.retry_event(id, "fixture", now + 10).unwrap());
-            assert!(!db.retry_event(id, "duplicate", now + 10).unwrap());
+            assert!(db.retry_event(row.claim(), "fixture", now + 10).unwrap());
+            assert!(!db.retry_event(row.claim(), "duplicate", now + 10).unwrap());
             drop(db);
             db = Db::open(&path).unwrap();
             let row = db.get_event(id).unwrap().unwrap();
