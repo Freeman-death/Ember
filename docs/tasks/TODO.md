@@ -1,5 +1,7 @@
 # Ember — autonomous execution ledger
 
+[Release review and remaining audit gates](../releases/v0.3.0-review.md) · #31 and #136 remain open.
+
 Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.

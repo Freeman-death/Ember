@@ -1,5 +1,7 @@
 # Ember task roadmap — index
 
+[Release review and remaining audit gates](../releases/v0.3.0-review.md) · #31 and #136 remain open.
+
 The T-card roadmap (T00 quality hardening, then T01–T20 feature
 work) is tracked here. This index is the entry point referenced by
 the frozen P5–P7 design docs. Work happens on the `development`
