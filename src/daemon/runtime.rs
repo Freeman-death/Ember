@@ -237,6 +237,36 @@ impl EngineControl {
     }
 }
 
+pub(super) struct ShutdownReport {
+    pub(super) ack: bool,
+    pub(super) cleanup: Cleanup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cleanup {
+    Clean,
+    Failed,
+    Panicked,
+    JoinFailed,
+}
+
+impl Cleanup {
+    pub(super) fn log_failure(self, logger: &mut super::logging::JsonLogger) {
+        use super::logging::{FieldValue, Level};
+        let outcome = match self {
+            Self::Clean => return,
+            Self::Failed => "failed",
+            Self::Panicked => "panicked",
+            Self::JoinFailed => "join_failed",
+        };
+        logger.log(
+            Level::Error,
+            "daemon.engine.cleanup",
+            &[("outcome", FieldValue::Text(outcome))],
+        );
+    }
+}
+
 /// Handle to the dedicated engine thread. Dropping it (without
 /// [`EngineHandle::shutdown`]) still asks the engine to stop; the thread
 /// is detached rather than joined in that case.
@@ -265,7 +295,11 @@ impl EngineHandle {
     /// Send the shutdown command, wait at most `timeout` for the engine
     /// to wind the session down, then join the thread. Returns whether
     /// the engine acknowledged in time.
-    pub async fn shutdown(mut self, timeout: Duration) -> bool {
+    pub async fn shutdown(self, timeout: Duration) -> bool {
+        self.shutdown_report(timeout).await.ack
+    }
+
+    pub(super) async fn shutdown_report(mut self, timeout: Duration) -> ShutdownReport {
         let (reply, rx) = oneshot::channel();
         let acknowledged = if self
             .control
@@ -277,17 +311,23 @@ impl EngineHandle {
         } else {
             tokio::time::timeout(timeout, rx).await.is_ok()
         };
-        self.join_thread().await;
-        acknowledged
+        ShutdownReport {
+            ack: acknowledged,
+            cleanup: self.join_thread().await,
+        }
     }
 
-    async fn join_thread(&mut self) {
-        if let Some(join) = self.join.take() {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = join.join();
-            })
-            .await;
-        }
+    async fn join_thread(&mut self) -> Cleanup {
+        let Some(join) = self.join.take() else {
+            return Cleanup::JoinFailed;
+        };
+        tokio::task::spawn_blocking(move || match join.join() {
+            Ok(Ok(())) => Cleanup::Clean,
+            Ok(Err(_)) => Cleanup::Failed,
+            Err(_) => Cleanup::Panicked,
+        })
+        .await
+        .unwrap_or(Cleanup::JoinFailed)
     }
 }
 
@@ -520,3 +560,6 @@ mod tests {
         assert_eq!(approver.approve("write", "summary"), Decision::Deny);
     }
 }
+
+#[cfg(test)]
+mod cleanup_tests;

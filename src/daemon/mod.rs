@@ -597,7 +597,9 @@ async fn run_loop(
     if let Some(task) = control_task {
         let _ = task.await;
     }
-    let acknowledged = engine.shutdown(DEFAULT_ENGINE_STOP_TIMEOUT).await;
+    let report = engine.shutdown_report(DEFAULT_ENGINE_STOP_TIMEOUT).await;
+    report.cleanup.log_failure(logger);
+    let acknowledged = report.ack;
     logger.log(
         if acknowledged {
             Level::Info

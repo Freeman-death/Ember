@@ -80,6 +80,13 @@ most `EMBER_DAEMON_LOG_BACKUPS` (default 3) rotated files are kept.
 sites pass identifiers, counters and static outcome words only; values are
 reduced to a single JSON-safe line so a crafted value cannot forge a record.
 
+A shutdown reply and engine cleanup are separate outcomes. If cleanup fails,
+look for the error event `daemon.engine.cleanup` with outcome `failed`,
+`panicked` or `join_failed`. The daemon omits error and panic payloads from
+the event. The acknowledgement bit and process exit policy are unchanged.
+On restart the daemon marks interrupted agent attempts failed before admitting
+new work. Check the affected runs before retrying any external action.
+
 ## Configuration
 
 | Variable | Default | Meaning |
