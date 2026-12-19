@@ -54,9 +54,11 @@ thread boundary.
 
 ## Shutdown and recovery
 
-1. SIGTERM/SIGINT → stop claiming new events.
+1. SIGTERM, SIGINT or a control socket `shutdown` request stops new claims.
 2. Any tick already in flight gets up to `EMBER_DAEMON_DRAIN_SECS` (default
-   30 s) to finish; completed events are persisted as usual.
+   30 s) to finish. The budget begins when the dispatcher observes the first
+   shutdown request. Earlier work does not consume it, and later requests
+   cannot restart it. Completed events are persisted as usual.
 3. If the budget expires, the tick is abandoned: its claimed rows keep their
    `lease_until` and stay `claimed` — never marked `done`, never artificially
    retried. The log records `daemon.drain.timeout` and the process exits 0.
@@ -87,7 +89,7 @@ reduced to a single JSON-safe line so a crafted value cannot forge a record.
 | `EMBER_DATA_DIR` | `~/.ember` | data dir; lock, db, `logs/` live here |
 | `EMBER_DB` | `<data-dir>/ember.db` | database override |
 | `EMBER_DAEMON_SOCKET` | `<data-dir>/ember.sock` | control socket path override |
-| `EMBER_DAEMON_DRAIN_SECS` | `30` | SIGTERM drain budget |
+| `EMBER_DAEMON_DRAIN_SECS` | `30` | In-flight tick budget from the first shutdown request |
 | `EMBER_DAEMON_LOG_MAX_BYTES` | `4194304` | rotation threshold |
 | `EMBER_DAEMON_LOG_BACKUPS` | `3` | rotated files kept |
 | `EMBER_DISPATCH_CONCURRENCY` | `4` | handlers in flight per tick |
