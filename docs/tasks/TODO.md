@@ -6,7 +6,12 @@ Single progress ledger for coding agents. Scope and acceptance live in the
 T-cards and GitHub issues; this file records **where the work actually is**.
 Read [`agent.md`](../../agent.md) before changing it or claiming work.
 
-Verified against `development` at `17d7045` on 2026-12-17.
+At `ffa41db` the [audit register](../perf/AUDIT-v0.3.0.md) records the
+merged changes and outstanding verification. #139 still blocks release
+after a signal during startup reclaim allowed another claim. Source test
+annotations reached 954 from 888 at `25a6d16`.
+
+Historical checkpoint at `17d7045` on 2026-12-17.
 The source inventory grew from 353 test annotations at `v0.2.0` to 824.
 Count each revision with `git grep -E '^ *#\[(tokio::)?test' <rev> -- '*.rs' | wc -l`.
 Runtime counts vary by feature and platform. The #122 native gate passed
