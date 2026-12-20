@@ -142,6 +142,7 @@ new work. Check the affected runs before retrying any external action.
 | `EMBER_DB` | `<data-dir>/ember.db` | database override |
 | `EMBER_DAEMON_SOCKET` | `<data-dir>/ember.sock` | control socket path override |
 | `EMBER_DAEMON_DRAIN_SECS` | `30` | In-flight tick budget from the first shutdown request |
+| `EMBER_WRITE_TIMEOUT_MS` | `10000` | Bound on publishing one control-socket frame (clamped 1 ms..=60 s). A timed-out or failed write shuts the connection down and releases its slot rather than leaving a truncated frame on the wire |
 | `EMBER_DAEMON_LOG_MAX_BYTES` | `4194304` | rotation threshold |
 | `EMBER_DAEMON_LOG_BACKUPS` | `3` | rotated files kept |
 | `EMBER_DISPATCH_CONCURRENCY` | `4` | handlers in flight per tick |

@@ -400,6 +400,7 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS` | P2 bounded-rework cap (default 3; exceeding it escalates the run to the operator) |
 | `EMBER_WORKFLOW_TEST_TIMEOUT_SECS` | Wall-clock limit for one P2 workflow test command (default 1800; on timeout Ember attempts group termination (up to 0.5 s for PID publication and 2 s TERM grace), waits up to 2 s for output, then records failed evidence with exit `-1`. A blocked worker retains cleanup ownership and late output is discarded) |
 | `EMBER_INGRESS_TOKEN` / `EMBER_INGRESS_TENANT` / `EMBER_INGRESS_DB` / `EMBER_INGRESS_ADDR` | P3 ingress service and the T01 slice-7 daemon listener (`ember daemon --http`, `--features http-ingress` builds): bearer token (required, ≥16 chars), tenant (default `staging`), legacy ledger DB path (imported as events at daemon startup), listen address — see [docs/P3.md](docs/P3.md) and [docs/DAEMON.md](docs/DAEMON.md) |
+| `EMBER_WRITE_TIMEOUT_MS` / `EMBER_TURN_DEADLINE_SECS` | Bound on publishing one control-socket frame (default 10000 ms, clamped 1 ms..=60 s) and the TUI client's bound on an accepted turn that never reports how it ended (default 960 s, clamped 5 s..=24 h) — see [docs/DAEMON.md](docs/DAEMON.md) |
 
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.
