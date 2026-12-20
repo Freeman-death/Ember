@@ -156,6 +156,7 @@ impl Db {
             return Ok(false);
         }
         for sql in [
+            "DELETE FROM message_trust WHERE thread_id=?1",
             "DELETE FROM messages WHERE thread_id=?1",
             "DELETE FROM message_usage WHERE thread_id=?1",
             "DELETE FROM processed_ids WHERE thread_id=?1",

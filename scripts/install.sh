@@ -15,9 +15,7 @@
 #   EMBER_INSTALL_DIR=/some/dir     install somewhere else
 #   EMBER_REPO=owner/repo           install from a different fork
 #
-# The repo and its releases are private, so downloads are authenticated:
-# an authenticated `gh` CLI is used when present, otherwise GH_TOKEN /
-# GITHUB_TOKEN is passed to curl.
+# Public releases support anonymous curl downloads. gh and tokens are optional.
 set -euo pipefail
 
 REPO="${EMBER_REPO:-Freeman-death/Ember}"
@@ -38,10 +36,9 @@ usage() {
 Usage: install.sh [vVERSION]
 
 Install or update Ember from the latest GitHub release (or vVERSION if given).
-One-line form (private repo — requires an authenticated gh CLI):
+Public installation:
 
-  gh api repos/Freeman-death/Ember/contents/scripts/install.sh \
-    -H "Accept: application/vnd.github.raw+json" | bash
+  curl -fsSL https://raw.githubusercontent.com/Freeman-death/Ember/main/scripts/install.sh | bash
 
 Pin a version in the piped form with:  ... | EMBER_VERSION=v0.1.0 bash
 
@@ -103,6 +100,29 @@ github_token() {
   fi
 }
 
+fetch_release_file() {
+  local url="$1" destination="$2" token status result=0
+  local -a options=(-fsSL -o "$destination" -w '%{http_code}')
+  token="$(github_token)"
+  if [ -n "$token" ]; then
+    options+=(-H "Authorization: Bearer $token")
+  fi
+  status="$(curl "${options[@]}" "$url")" || result=$?
+  case "$result" in
+    0) return 0 ;;
+    5|6) fail "DNS lookup failed for GitHub. Check your network and proxy settings." ;;
+    22)
+      case "$status" in
+        401) fail "GitHub rejected the credentials. Check GH_TOKEN or gh auth status." ;;
+        403) fail "GitHub denied access. Check permissions and API rate limits." ;;
+        404) fail "Release or asset unavailable at $url. Check the tag, platform and access." ;;
+        *) fail "GitHub returned HTTP $status for $url" ;;
+      esac ;;
+    7|28) fail "GitHub network connection failed. Check connectivity and retry." ;;
+    *) fail "Could not download $url (curl exit $result)." ;;
+  esac
+}
+
 resolve_latest_tag() {
   if command -v gh >/dev/null 2>&1; then
     local tag
@@ -112,31 +132,10 @@ resolve_latest_tag() {
       return 0
     fi
   fi
-  local token api_out
-  token="$(github_token)"
-  if [ -n "$token" ]; then
-    api_out="$(curl -fsSL -H "Authorization: Bearer $token" \
-      -H "Accept: application/vnd.github+json" \
-      "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || true)"
-  else
-    api_out="$(curl -fsSL -H "Accept: application/vnd.github+json" \
-      "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null || true)"
-  fi
-  printf '%s' "$api_out" \
-    | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' \
-    | head -n 1
+  fetch_release_file "https://api.github.com/repos/${REPO}/releases/latest" "$WORK_DIR/latest.json" || return 1
+  sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' "$WORK_DIR/latest.json" | head -n 1
 }
 
-if [ -n "$VERSION_INPUT" ]; then
-  TAG="v${VERSION_INPUT#v}"
-else
-  TAG="$(resolve_latest_tag)"
-  [ -n "$TAG" ] || fail "could not determine the latest Ember release for ${REPO}. The repo is private — authenticate first: gh auth login (or set GH_TOKEN)."
-fi
-VERSION="${TAG#v}"
-ASSET="ember-${VERSION}-${PLATFORM}.tar.gz"
-
-# --- Download -----------------------------------------------------------------
 WORK_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$WORK_DIR"
@@ -146,6 +145,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [ -n "$VERSION_INPUT" ]; then
+  TAG="v${VERSION_INPUT#v}"
+else
+  TAG="$(resolve_latest_tag)"
+  [ -n "$TAG" ] || fail "could not determine the latest Ember release for ${REPO}. Check the latest published release."
+fi
+VERSION="${TAG#v}"
+ASSET="ember-${VERSION}-${PLATFORM}.tar.gz"
+
+# --- Download -----------------------------------------------------------------
 info "Downloading ${ASSET} (${TAG})..."
 
 downloaded=0
@@ -159,21 +168,9 @@ if command -v gh >/dev/null 2>&1; then
 fi
 
 if [ "$downloaded" -eq 0 ]; then
-  token="$(github_token)"
   base_url="https://github.com/${REPO}/releases/download/${TAG}"
-  if [ -n "$token" ]; then
-    curl -fsSL -H "Authorization: Bearer $token" \
-      -o "${WORK_DIR}/${ASSET}" "${base_url}/${ASSET}" \
-      || fail "download failed: ${base_url}/${ASSET} (check the release/tag exists; the repo is private — run 'gh auth login' or set GH_TOKEN)"
-    curl -fsSL -H "Authorization: Bearer $token" \
-      -o "${WORK_DIR}/${ASSET}.sha256" "${base_url}/${ASSET}.sha256" \
-      || fail "download failed: ${base_url}/${ASSET}.sha256 (check the release/tag exists; the repo is private — run 'gh auth login' or set GH_TOKEN)"
-  else
-    curl -fsSL -o "${WORK_DIR}/${ASSET}" "${base_url}/${ASSET}" \
-      || fail "download failed: ${base_url}/${ASSET} (check the release/tag exists; the repo is private — run 'gh auth login' or set GH_TOKEN)"
-    curl -fsSL -o "${WORK_DIR}/${ASSET}.sha256" "${base_url}/${ASSET}.sha256" \
-      || fail "download failed: ${base_url}/${ASSET}.sha256 (check the release/tag exists; the repo is private — run 'gh auth login' or set GH_TOKEN)"
-  fi
+  fetch_release_file "${base_url}/${ASSET}" "${WORK_DIR}/${ASSET}"
+  fetch_release_file "${base_url}/${ASSET}.sha256" "${WORK_DIR}/${ASSET}.sha256"
 fi
 
 [ -f "${WORK_DIR}/${ASSET}" ] \

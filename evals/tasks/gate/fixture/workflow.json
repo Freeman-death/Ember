@@ -1,0 +1,41 @@
+{
+  "def_id": "gate",
+  "name": "Fail closed at an unsupported gate",
+  "version": 1,
+  "settings": {},
+  "nodes": [
+    {
+      "node_key": "start",
+      "kind": "start",
+      "config": {}
+    },
+    {
+      "node_key": "approval",
+      "kind": "gate",
+      "config": {
+        "prompt": "Approve this fixture?"
+      }
+    },
+    {
+      "node_key": "finish",
+      "kind": "end",
+      "config": {
+        "outcome": "succeeded"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "edge_id": "start-ok",
+      "from_node": "start",
+      "from_port": "ok",
+      "to_node": "approval"
+    },
+    {
+      "edge_id": "approval-default",
+      "from_node": "approval",
+      "from_port": "default",
+      "to_node": "finish"
+    }
+  ]
+}

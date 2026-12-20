@@ -31,34 +31,49 @@ pub fn build_registry(
     (Arc::new(registry), scripted)
 }
 
+/// Resolve provider precedence without looking up a model catalog.
+pub fn initial_provider_id<'a>(
+    fake_model: bool,
+    cli_provider: Option<&'a str>,
+    saved_provider: Option<&'a str>,
+) -> &'a str {
+    cli_provider.or(saved_provider).unwrap_or(if fake_model {
+        FAKE_PROVIDER_ID
+    } else {
+        OPENROUTER_PROVIDER_ID
+    })
+}
+
 pub async fn initial_selection(
     config: &AppConfig,
     registry: &ProviderRegistry,
     cli_provider: Option<String>,
     cli_model: Option<String>,
 ) -> ModelSelection {
+    select_model(config, registry, cli_provider, cli_model, true).await
+}
+
+pub(super) async fn select_model(
+    config: &AppConfig,
+    registry: &ProviderRegistry,
+    cli_provider: Option<String>,
+    cli_model: Option<String>,
+    resolve_catalog: bool,
+) -> ModelSelection {
     let settings = config.current_settings();
-    let has_cli_provider = cli_provider.is_some();
-    let mut provider_id = cli_provider
-        .clone()
-        .or_else(|| settings.provider_id.clone())
-        .unwrap_or_else(|| {
-            if config.fake_model {
-                FAKE_PROVIDER_ID.to_string()
-            } else {
-                OPENROUTER_PROVIDER_ID.to_string()
-            }
-        });
-    if config.fake_model && !has_cli_provider && settings.provider_id.is_none() {
-        provider_id = FAKE_PROVIDER_ID.to_string();
-    }
+    let provider_id = initial_provider_id(
+        config.fake_model,
+        cli_provider.as_deref(),
+        settings.provider_id.as_deref(),
+    )
+    .to_string();
     let mut model_id = cli_model
         .or_else(|| settings.model_id.clone())
         .or_else(|| std::env::var("EMBER_MODEL").ok().filter(|v| !v.is_empty()));
     if model_id.is_none() && provider_id == FAKE_PROVIDER_ID {
         model_id = Some(SCRIPTED_MODEL_ID.to_string());
     }
-    if model_id.is_none() {
+    if resolve_catalog && model_id.is_none() {
         if let Some(provider) = registry.get(&provider_id) {
             if let Ok(Ok(models)) =
                 tokio::time::timeout(Duration::from_secs(20), provider.list_models()).await

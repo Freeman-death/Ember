@@ -10,6 +10,55 @@ use infinity_agent_core::ThreadId;
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashSet;
 
+// Infinity reports a failed history sync as Info and keeps its channel open.
+// Keep the typed cause separate from untrusted event text. A failed root
+// commit invalidates this session's in-memory history until restart.
+pub(super) struct RootHistory {
+    thread_id: String,
+    failure: std::sync::OnceLock<SqliteStoreError>,
+    changed: tokio::sync::Notify,
+}
+
+impl Db {
+    pub(crate) fn observe_root_history(&self, thread_id: &str) {
+        self.root_history.get_or_init(|| RootHistory {
+            thread_id: thread_id.to_owned(),
+            failure: Default::default(),
+            changed: Default::default(),
+        });
+    }
+
+    fn observed_history(&self, thread_id: &str) -> Option<&RootHistory> {
+        self.root_history
+            .get()
+            .filter(|root| root.thread_id == thread_id)
+    }
+
+    pub(crate) fn check_root_history(&self, thread_id: &str) -> Result<(), SqliteStoreError> {
+        if let Some(error) = self
+            .observed_history(thread_id)
+            .and_then(|root| root.failure.get())
+        {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn history_failure(&self, thread_id: &str) -> SqliteStoreError {
+        let Some(root) = self.observed_history(thread_id) else {
+            return std::future::pending().await;
+        };
+        // Only the session driver waits. notify_one retains a permit if the
+        // append failed before this future began waiting.
+        loop {
+            if let Some(error) = root.failure.get() {
+                return error.clone();
+            }
+            root.changed.notified().await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SqliteConversationStore {
     pub db: Db,
@@ -18,6 +67,54 @@ pub struct SqliteConversationStore {
 }
 
 impl SqliteConversationStore {
+    fn persist_messages(
+        &self,
+        session_id: &ThreadId<str>,
+        messages: &[(InfinityMessage, String)],
+    ) -> Result<(), SqliteStoreError> {
+        // Peek (do NOT pop) pending provider usage for this thread — up to
+        // the number of assistant/tool-call rows in this batch. Entries are
+        // consumed from the queue only after the transaction below commits,
+        // so any failure before commit leaves them queued for a retry.
+        let assistant_count = messages.iter().filter(|(m, _)| usage_bearing(m)).count();
+        let pending = self
+            .db
+            .peek_pending_usage(session_id.as_str(), assistant_count);
+        let mut consumed = 0usize;
+        let mut conn = self.db.lock()?;
+        let tx = conn.transaction()?;
+        let start: i64 = tx
+            .prepare_cached("SELECT COALESCE(MAX(ord)+1,0) FROM messages WHERE thread_id=?1")?
+            .query_row(params![session_id.as_str()], |r| r.get(0))?;
+        for (offset, (msg, dedup_id)) in messages.iter().enumerate() {
+            let next = start + offset as i64;
+            let json = serde_json::to_string(msg)?;
+            tx.prepare_cached("INSERT INTO messages (thread_id, ord, dedup_id, message_json) VALUES (?1,?2,?3,?4)")?.execute(
+                params![session_id.as_str(), next, dedup_id, json],
+            )
+            ?;
+            crate::safety::trust::message(&tx, session_id.as_str(), next, msg)?;
+            // Persist queued provider usage for this assistant/tool-call
+            // message in the SAME transaction. INSERT OR IGNORE: a usage
+            // conflict must never lose the message. A non-conflict usage
+            // insert error is likewise logged and skipped — the message
+            // still commits (usage is best-effort accounting; messages are
+            // the record). The peeked entry counts as consumed either way
+            // so later pairings stay aligned. User/tool-result rows never
+            // consume usage; unconsumed pending entries (completions that
+            // appended no message) stay queued for the next row.
+            if usage_bearing(msg) {
+                if let Some(u) = pending.get(consumed) {
+                    insert_usage_row(&tx, session_id.as_str(), next, u);
+                    consumed += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        self.db.consume_pending_usage(session_id.as_str(), consumed);
+        Ok(())
+    }
+
     pub fn new(db: Db) -> Self {
         Self::with_limits(db, 1, 4)
     }
@@ -70,7 +167,7 @@ impl ConversationStore for SqliteConversationStore {
         };
         let conn = self.db.lock()?;
         let mut stmt = conn
-            .prepare("SELECT message_json FROM messages WHERE thread_id=?1 ORDER BY ord ASC LIMIT ?2 OFFSET ?3")
+            .prepare_cached("SELECT message_json FROM messages WHERE thread_id=?1 ORDER BY ord ASC LIMIT ?2 OFFSET ?3")
             ?;
         let rows = stmt.query_map(params![session_id.as_str(), limit, start], |r| {
             r.get::<_, String>(0)
@@ -89,49 +186,13 @@ impl ConversationStore for SqliteConversationStore {
         session_id: &ThreadId<str>,
         messages: Vec<(InfinityMessage, String)>,
     ) -> Result<(), Self::Error> {
-        // Peek (do NOT pop) pending provider usage for this thread — up to
-        // the number of assistant/tool-call rows in this batch. Entries are
-        // consumed from the queue only after the transaction below commits,
-        // so any failure before commit leaves them queued for a retry.
-        let assistant_count = messages.iter().filter(|(m, _)| usage_bearing(m)).count();
-        let pending = self
-            .db
-            .peek_pending_usage(session_id.as_str(), assistant_count);
-        let mut consumed = 0usize;
-        let mut conn = self.db.lock()?;
-        let tx = conn.transaction()?;
-        let start: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(ord)+1,0) FROM messages WHERE thread_id=?1",
-            params![session_id.as_str()],
-            |r| r.get(0),
-        )?;
-        for (offset, (msg, dedup_id)) in messages.iter().enumerate() {
-            let next = start + offset as i64;
-            let json = serde_json::to_string(msg)?;
-            tx.execute(
-                "INSERT INTO messages (thread_id, ord, dedup_id, message_json) VALUES (?1,?2,?3,?4)",
-                params![session_id.as_str(), next, dedup_id, json],
-            )
-            ?;
-            // Persist queued provider usage for this assistant/tool-call
-            // message in the SAME transaction. INSERT OR IGNORE: a usage
-            // conflict must never lose the message. A non-conflict usage
-            // insert error is likewise logged and skipped — the message
-            // still commits (usage is best-effort accounting; messages are
-            // the record). The peeked entry counts as consumed either way
-            // so later pairings stay aligned. User/tool-result rows never
-            // consume usage; unconsumed pending entries (completions that
-            // appended no message) stay queued for the next row.
-            if usage_bearing(msg) {
-                if let Some(u) = pending.get(consumed) {
-                    insert_usage_row(&tx, session_id.as_str(), next, u);
-                    consumed += 1;
+        self.persist_messages(session_id, &messages)
+            .inspect_err(|error| {
+                if let Some(root) = self.db.observed_history(session_id.as_str()) {
+                    root.failure.get_or_init(|| error.clone());
+                    root.changed.notify_one();
                 }
-            }
-        }
-        tx.commit()?;
-        self.db.consume_pending_usage(session_id.as_str(), consumed);
-        Ok(())
+            })
     }
 
     async fn spawn_thread(
@@ -201,6 +262,7 @@ impl ConversationStore for SqliteConversationStore {
             params![new_id.as_str(), parent_thread_id.as_str(), root, child_depth, now_unix()],
         )
         ?;
+        crate::safety::trust::inherit(&tx, parent_thread_id.as_str(), new_id.as_str())?;
         tx.commit()?;
         Ok(new_id)
     }
@@ -564,8 +626,7 @@ fn insert_usage_row(
     fn tok(v: Option<u64>) -> Option<i64> {
         v.map(|n| i64::try_from(n).unwrap_or(i64::MAX))
     }
-    let inserted = tx.execute(
-        "INSERT OR IGNORE INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+    let inserted = tx.prepare_cached("INSERT OR IGNORE INTO message_usage (thread_id, ord, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost_usd, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)").and_then(|mut stmt| stmt.execute(
         params![
             thread_id,
             ord,
@@ -578,7 +639,7 @@ fn insert_usage_row(
             u.cost_usd,
             u.created_at,
         ],
-    );
+    ));
     if let Err(e) = inserted {
         eprintln!(
             "ember: usage insert failed for thread {thread_id} ord {ord} \

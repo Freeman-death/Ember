@@ -17,10 +17,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("/status", "context analysis (alias)", ""),
     ("/stop <id>", "stop child thread", ""),
     ("/purge <id>", "tombstone thread", ""),
-    ("/new", "new thread (restart-required)", ""),
+    ("/new", "start a new thread", ""),
     ("/clear", "clear visible transcript", "ctrl+l"),
     ("/help", "commands + shortcuts", ""),
     ("/quit", "exit", "ctrl+c x2"),
+    ("/profile", "switch agent profile", ""),
+    ("/exit", "quit", ""),
 ];
 
 /// Commands taking an argument (menu completion leaves a trailing
@@ -47,11 +49,11 @@ pub enum Effect {
     /// Answer the pending approval dialog (`true` = allow). Esc/`n`
     /// produce `false` (fail-closed, D3).
     ApprovalDecision(bool),
-    /// Persist `thread_id` as the saved thread; the host reports the
-    /// restart-required honesty rule (§5 `/sessions`).
+    ListProfiles,
+    SwitchProfile(String),
+    /// Select and reopen the saved thread.
     ResumeSession(String),
-    /// `/new`: clear the saved thread id (restart-required, as the
-    /// classic REPL has always stated).
+    /// Start a clean conversation.
     NewThread,
     /// `/stop <id>`: stop a child thread via the session.
     StopChild(String),
@@ -68,6 +70,7 @@ pub enum Effect {
 #[derive(Clone, Debug)]
 pub enum AppInput {
     Key(KeyEvent),
+    Paste(String),
     Ui(UiEvent),
 }
 
@@ -83,6 +86,11 @@ pub enum Overlay {
     },
     Usage {
         scroll: u16,
+    },
+    Profiles {
+        ids: Vec<String>,
+        active: String,
+        selected: usize,
     },
     Sessions {
         selected: usize,
@@ -112,6 +120,7 @@ pub const HELP_COMMANDS: &[&str] = &[
     "/purge <id>",
     "/new",
     "/clear",
+    "/profile",
     "/help",
     "/quit, /exit",
 ];
@@ -119,6 +128,9 @@ pub const HELP_COMMANDS: &[&str] = &[
 pub const HELP_SHORTCUTS: &[&str] = &[
     "enter send",
     "shift+enter newline",
+    "up/down prompt history",
+    "pgup/pgdn scroll transcript",
+    "tab complete slash command",
     "ctrl+c stop/exit",
     "ctrl+g thinking",
     "ctrl+o tool detail",

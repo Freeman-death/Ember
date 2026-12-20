@@ -21,6 +21,7 @@ FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
     "/System/Library/Fonts/Supplemental/DejaVuSansMono.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
 ]
 FONT_SIZE = 15
 PAD = 10
@@ -40,6 +41,9 @@ def load_font(bold=False):
     for path in FONT_CANDIDATES:
         p = Path(path)
         if p.exists():
+            if p.name == "Menlo.ttc":
+                # macOS ships regular and bold as faces in one collection.
+                return ImageFont.truetype(str(p), FONT_SIZE, index=1 if bold else 0)
             if bold:
                 b = p.with_name(p.name.replace("SansMono.ttf", "SansMono-Bold.ttf"))
                 if b.exists():

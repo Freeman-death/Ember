@@ -4,7 +4,7 @@
 
 use super::{
     axum_handler, header_timeout_from_env, max_connections_from_env, rejection_log_due, AppState,
-    CallbackStore, IngressConfig, ServeLimits, DEFAULT_HEADER_TIMEOUT_SECS, MAX_BODY_LEN,
+    CallbackRecorder, IngressConfig, ServeLimits, DEFAULT_HEADER_TIMEOUT_SECS, MAX_BODY_LEN,
 };
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,9 +25,9 @@ use std::time::Duration;
 /// cut off before headers are even parsed, and a concurrent-connection
 /// cap ([`DEFAULT_MAX_CONNECTIONS`], `EMBER_INGRESS_MAX_CONNECTIONS`)
 /// enforced with a semaphore in the accept loop.
-pub fn serve(
+pub fn serve<R: CallbackRecorder + 'static>(
     listener: TcpListener,
-    store: Arc<CallbackStore>,
+    store: Arc<R>,
     config: Arc<IngressConfig>,
     stop: Arc<AtomicBool>,
 ) {
@@ -45,9 +45,9 @@ pub fn serve(
 /// The header-read timeout falls back to `timeout` unless
 /// `EMBER_INGRESS_HEADER_TIMEOUT_SECS` is set; the connection cap
 /// comes from `EMBER_INGRESS_MAX_CONNECTIONS` or its default.
-pub fn serve_with_request_timeout(
+pub fn serve_with_request_timeout<R: CallbackRecorder + 'static>(
     listener: TcpListener,
-    store: Arc<CallbackStore>,
+    store: Arc<R>,
     config: Arc<IngressConfig>,
     stop: Arc<AtomicBool>,
     timeout: Duration,
@@ -67,9 +67,9 @@ pub fn serve_with_request_timeout(
 /// Graceful shutdown mirrors `axum::serve`: flipping `stop` stops
 /// accepting, asks in-flight connections to shut down gracefully,
 /// and returns once they have finished.
-pub fn serve_with_limits(
+pub fn serve_with_limits<R: CallbackRecorder + 'static>(
     listener: TcpListener,
-    store: Arc<CallbackStore>,
+    store: Arc<R>,
     config: Arc<IngressConfig>,
     stop: Arc<AtomicBool>,
     limits: ServeLimits,
@@ -105,14 +105,18 @@ pub fn serve_with_limits(
 /// The axum router: fallback handler, body limit, per-request
 /// timeout layer, ledger state. Extracted verbatim from
 /// `serve_with_limits`.
-fn build_ingress_app(
-    store: Arc<CallbackStore>,
+fn build_ingress_app<R: CallbackRecorder + 'static>(
+    store: Arc<R>,
     config: Arc<IngressConfig>,
     request_timeout: Duration,
 ) -> axum::Router<()> {
     use axum::extract::DefaultBodyLimit;
     use tower_http::timeout::TimeoutLayer;
 
+    let state = AppState {
+        store: store as Arc<dyn CallbackRecorder>,
+        config,
+    };
     axum::Router::new()
         .fallback(axum_handler)
         .layer(DefaultBodyLimit::max(MAX_BODY_LEN))
@@ -120,7 +124,7 @@ fn build_ingress_app(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             request_timeout,
         ))
-        .with_state(AppState { store, config })
+        .with_state(state)
 }
 
 /// Accept loop + graceful drain. Extracted verbatim from

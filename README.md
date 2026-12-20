@@ -20,19 +20,36 @@ Hermes-style `/model` picker.
 > [SECURITY.md](SECURITY.md). The P5–P7 security mode is **FROZEN**
 > behind the `security` cargo feature (default off).
 >
-> **Next:** the orchestration roadmap (T01–T17), which turns Ember into an
-> always-on, event-driven workflow engine; see [Roadmap](#roadmap) and
-> [docs/tasks/00-INDEX.md](docs/tasks/00-INDEX.md). All work branches from
-> and targets `development`; `main` only moves forward from `development`
-> after CI passes.
+## Daemon and workflows in v0.3.0
+
+Start `ember daemon --foreground` in one terminal. In another, use
+`ember status` and `ember events --follow` with the same data directory.
+The interactive TUI attaches to the daemon or runs locally without a socket.
+Use `ember pause --all` to block new claims and
+`ember resume --all` to resume. For a legacy turn, `ember pause ID`
+lets the current tool finish. Use `ember pause ID --now` to interrupt it
+immediately.
+
+Inspect workflows with `ember workflow defs list`, `ember run list` and
+`ember run graph ID`. Step mode pauses for inspection. Reruns preserve
+earlier attempts. Workflow agents pin their role version and permissions.
+Gates recheck the reviewed revision before local promotion.
+
+Published settings such as `{"env_allow":["CARGO_HOME","BUILD_*"]}`
+extend the operator allowlist for trusted command nodes. Workflow commands
+strip credential-like names even when explicitly granted. Keep secrets
+out of build variables. Tainted contexts require fresh human approval
+for sensitive calls and cannot authorize them unattended.
+
+See [daemon controls](docs/DAEMON.md), [workflow agents](docs/WORKFLOW-AGENTS.md)
+and [acceptance evidence](docs/releases/v0.3.0-evidence.md).
 
 ## Install / update
 
-One line — requires an authenticated `gh` CLI (the repo and its releases
-are private):
+Install the public release with curl.
 
 ```sh
-gh api repos/Freeman-death/Ember/contents/scripts/install.sh -H "Accept: application/vnd.github.raw+json" | bash
+curl -fsSL https://raw.githubusercontent.com/Freeman-death/Ember/main/scripts/install.sh | bash
 ```
 
 This downloads the latest GitHub release for your platform (macOS arm64
@@ -42,7 +59,7 @@ update. Pin a version by appending the env to the pipe — `... |
 EMBER_VERSION=v0.1.0 bash` — or install elsewhere with
 `EMBER_INSTALL_DIR=/some/dir`. Then smoke-test with `ember --doctor`.
 
-No `gh` handy? Build from source instead (see Quick start below), or
+You can also build from source instead (see Quick start below), or
 run `./scripts/install.sh` from a checkout.
 
 ## Quick start
@@ -51,7 +68,7 @@ run `./scripts/install.sh` from a checkout.
 cargo build
 # Offline deterministic model (no API key needed):
 ./target/debug/ember --fake --permission-mode allow --once "hello"
-# Live OpenRouter (key from OPENROUTER_API_KEY or ~/.hermes/profiles/software-builder/.env):
+# Live OpenRouter (key from OPENROUTER_API_KEY or ~/.config/ember/.env):
 ./target/debug/ember --once "read file Cargo.toml and tell me the package name"
 # Interactive TUI (TTY; falls back to the legacy REPL off-TTY):
 ./target/debug/ember
@@ -59,10 +76,85 @@ cargo build
 ./target/debug/ember --models     # live tool-capable model catalog
 ```
 
-In the TUI: just type to chat. Slash commands: `/model` (fuzzy picker
+When starting the TUI locally with OpenRouter selected, Ember checks for
+credentials before loading the model catalog. If the key is missing, set
+`OPENROUTER_API_KEY` and restart, or run `ember --fake --provider scripted` to
+work offline. When the TUI attaches to a daemon, the daemon owns provider
+configuration.
+
+In terminals that support bracketed paste, pasting inserts text at the TUI
+cursor. The prompt scrolls to keep the cursor visible across line breaks and
+wrapped words. Sent messages retain their muted color across rows.
+Press Enter to send the draft once. Multiline drafts are sent as
+chat text even when they start with `/`. Ember preserves indentation and
+line breaks, normalizes CRLF and CR to LF, and strips other control
+characters except tabs. Paste is ignored during turns, overlays and approvals.
+
+Slash commands include `/model` (fuzzy picker
 overlay), `/context`, `/usage`, `/sessions`, `/memory`, `/status`,
 `/tools`, `/skills`, `/skill
 <name>`, `/stop <id>`, `/purge <id>`, `/new`, `/help`, `/exit`.
+
+Use Up and Down for prompt history, including from an empty draft. Page Up
+and Page Down scroll the transcript. Slash suggestions rank exact names,
+prefixes, fuzzy names and then descriptions. Tab completes a command and
+Enter runs the selected match. In an approval, arrows and page keys scroll
+the request. Esc denies it even after a resize. Enlarge the terminal if
+the controls cannot fit.
+
+Use `/sessions` to switch conversations while idle and `/new` to start a clean
+thread. Ember restores recent conversation text when reopening a thread.
+`ember --resume` delivers pending job results for the saved thread and exits.
+
+CLI parsing errors exit 2 and write short diagnostics to stderr. Use
+`ember --help` for the full usage. Choose an existing workspace directory and
+a permission mode of `ask`, `allow`, or `deny`. An unavailable terminal,
+a policy denial and an interactive refusal have distinct explanations.
+A completed chat turn can still exit successfully after a tool fails.
+The offline scripted provider preserves filename case and limits tool-result
+continuations to the triggering turn.
+
+### Agent prompt profiles
+
+In the TUI, enter `/profile`, move with ↑ or ↓ and press Enter to switch.
+Esc cancels. The current conversation stays open. The next turn uses the
+chosen prompt and the selection persists across restarts. The picker also
+works with a running daemon that supports this command. Finish the current
+turn and any worker activity before switching.
+
+The picker supports up to 1,024 IDs of 4 KiB each, totaling at most 1 MiB.
+
+Run `ember profile list` to see prompt profile IDs. The asterisk marks the
+profile selected for the next agent session. Run `ember profile use <id>` to
+select an existing profile in the same database Ember uses for conversations
+(`EMBER_DB` or the database in `EMBER_DATA_DIR`). Use `ember profile use default`
+to select the default profile again.
+
+A CLI selection applies when you next start Ember in-process or restart
+its daemon. An already running agent keeps its loaded profile across thread
+switches and uses it for new workers in that session. Profile selection
+changes the root prompt and worker preamble. Tool permissions and
+workflow role definitions follow their existing rules.
+
+Write your root prompt in `root.txt`, then create and select a profile.
+Use `edit` to update individual fields, such as the worker instructions in
+`worker.txt`.
+
+```sh
+ember profile create focused --prompt-file root.txt --name "Focused work"
+ember profile use focused
+ember profile edit focused --worker-preamble-file worker.txt
+ember profile edit focused --prompt-file revised-root.txt
+```
+
+Creation requires a unique ID and `--prompt-file`. The name defaults to the ID.
+Omit `--worker-preamble-file` to copy the current default profile's worker
+preamble. Both commands accept the same three flags. An edit requires at
+least one field and preserves all omitted fields. Neither command switches
+profiles. Supply nonblank UTF-8 text files up to 64 KiB each. Newlines are
+preserved. When you edit a profile in use, newly loaded workers can pick up
+the new text while running threads still use cached prompts. Restart Ember
+or its daemon to apply the edits consistently.
 
 ## How it works
 
@@ -125,14 +217,33 @@ Design points that matter:
 - **Tools are typed and gated.** Read-only tools run automatically.
   Write/edit/shell/background-job require approval, bound to the exact
   tool + arguments, prompted on `/dev/tty`, fail-closed without a terminal,
-  and audit-logged to `<data-dir>/approvals.log`. All paths are confined to
+  and audit-logged to `<data-dir>/approvals.log`. CLI, TUI and daemon approvals
+  require a successful append and data sync before execution. If recording
+  fails, the tool is denied and a warning omitting the arguments and file
+  path is written to stderr. The log must be a readable, appendable regular
+  file. Lock contention has a 250 ms budget. An incomplete last line blocks
+  further grants until the operator preserves and repairs the log. A log entry records a decision, not completion
+  of the action. Plain CLI transcripts show `[redacted]` for tool arguments
+  unless the registry classifies the tool as a local read. This applies
+  even when the call is denied. Approval prompts, audit records and tool
+  results retain their original format. Workflow agents use a separate
+  SQLite approval broker. A live worker can act only after the transaction
+  marks exactly one matching decision consumed and commits. A skipped update
+  denies the call. All paths are confined to
   the workspace root (symlink-aware), and shell children inherit only an
   allowlisted environment (`PATH, HOME, USER, LOGNAME, SHELL, LANG, LC_*,
   TERM, TMPDIR, TZ, PWD`, plus anything named in `EMBER_SHELL_ENV_ALLOW`).
+- OpenRouter streams require complete UTF-8 lines of at most 1 MiB before LF.
+  Invalid encoding, oversize lines or a partial last line abort tool assembly.
+- OpenRouter tool arguments are assembled across deltas before dispatch. An
+  absent or empty argument string denotes `{}`. Malformed nonempty JSON
+  rejects the whole call batch without displaying argument contents.
 - **Credentials never enter the repo.** The OpenRouter key is resolved from
-  `OPENROUTER_API_KEY`, `EMBER_ENV_FILE`, the existing Hermes profile `.env`
-  (`~/.hermes/profiles/software-builder/.env`), `~/.hermes/.env`,
-  `~/.config/ember/.env`, or `./.env` — in that order — and is never logged.
+  `OPENROUTER_API_KEY`, `EMBER_ENV_FILE`, `~/.config/ember/.env`, or `./.env`
+  — in that order — and is never logged. Ember never reads `~/.hermes` at
+  runtime; `ember import hermes [--skills] [--env]` is the explicit,
+  one-time copy-in path, and `ember --doctor` warns (without printing any
+  key) when a key/skills exist only under `~/.hermes`.
 
 Data lives in `<data-dir>` (`EMBER_DATA_DIR`, else `$XDG_DATA_HOME/ember`,
 else `~/.ember`): `ember.db` (conversations, state, jobs), `settings.json`
@@ -202,9 +313,10 @@ Recorded as implemented and exercised during the P0 build (re-run
   parent's spawn-call resolution still works. Covered by `tests/p1_memory.rs`.
 - P1 on-demand skill import (slice 6): discovery scans
   `<workspace>/.ember/skills` and the user skills dir (default
-  `~/.hermes/skills`, override `EMBER_USER_SKILLS_DIR`) reading frontmatter
-  `name`/`description` only — bodies are never copied or stored (only a
-  body hash). Activation is explicit only (`load_skill` tool or `/skill
+  `~/.config/ember/skills`, override `EMBER_USER_SKILLS_DIR`) reading frontmatter
+  `name`/`description` only — discovery never copies or stores bodies (only a
+  body hash); the explicit `ember import hermes --skills` command is the one
+  path that copies `SKILL.md` files into the Ember skills dir. Activation is explicit only (`load_skill` tool or `/skill
   <name>`) and per-thread; the root prompt lists the catalogue without
   bodies, an activated skill's body is injected from the next resolve, and
   sibling/worker threads stay unactivated (no auto-activation). Covered by
@@ -251,9 +363,6 @@ Recorded as implemented and exercised during the P0 build (re-run
 
 ## Known limitations (v1)
 
-- `/new` clears the saved thread and takes effect on restart;
-  mid-process thread swap is not yet wired (`/sessions` states
-  restart-required honestly rather than faking an in-process switch).
 - The TUI needs a TTY on stdin+stdout; piped/non-TTY runs use the
   legacy REPL and `--once` paths (byte-identical, T7 parity). The
   numbered-list model fallback likewise only applies off-TTY.
@@ -266,10 +375,8 @@ Recorded as implemented and exercised during the P0 build (re-run
   real staging/VPS targets are P3. External send/publish/dns actions are
   authorization records only — P2 performs no such effect.
 
-- No orchestration yet: the P2 workflow engine is passive (each stage is
-  advanced by a CLI call or tool call), templates are hardcoded in Rust,
-  subagents are read-only generic workers, and Ember only runs while a
-  terminal session is open. These are exactly what T01–T05 address.
+- Legacy workflow commands remain available for one release. The native
+  runner uses published definitions. Per-agent worktrees remain deferred.
 - No outbound channels: Telegram updates are recorded by `ember-ingress`
   but never read by the agent, and nothing is sent back (T12–T13).
 
@@ -288,14 +395,34 @@ Recorded as implemented and exercised during the P0 build (re-run
 | `EMBER_TURN_TIMEOUT_SECS` | Per-turn deadline (default 900) |
 | `EMBER_MAX_ROUNDS_PER_TURN` / `EMBER_MAX_TOKENS_PER_TURN` | Root-turn budget caps (0 = unlimited) |
 | `EMBER_MAX_SUBAGENT_DEPTH` / `EMBER_MAX_CONCURRENT_SUBAGENTS` | Subagent spawn caps enforced at the store seam (defaults 1 / 4) |
-| `EMBER_USER_SKILLS_DIR` | User skills dir for slice-6 discovery (default `~/.hermes/skills`, read-only) |
+| `EMBER_USER_SKILLS_DIR` | User skills dir for slice-6 discovery (default `~/.config/ember/skills`) |
 | `EMBER_CHILD_MAX_ROUNDS` / `EMBER_CHILD_MAX_TOKENS` / `EMBER_CHILD_MAX_TOOL_CALLS` / `EMBER_CHILD_TIMEOUT_SECS` | Per-worker budgets (defaults 20 / 200000 / 40 / 600; supervisor stops over-budget workers) |
 | `EMBER_WORKFLOW_MAX_REWORK_ATTEMPTS` | P2 bounded-rework cap (default 3; exceeding it escalates the run to the operator) |
-| `EMBER_WORKFLOW_TEST_TIMEOUT_SECS` | Wall-clock limit for one P2 workflow test command (default 1800; on timeout the whole process group is killed and failed evidence with exit `-1` is recorded) |
-| `EMBER_INGRESS_TOKEN` / `EMBER_INGRESS_TENANT` / `EMBER_INGRESS_DB` / `EMBER_INGRESS_ADDR` | P3 `ember-ingress` service: bearer token (required, ≥16 chars), tenant (default `staging`), ledger DB path, listen address — see [docs/P3.md](docs/P3.md) |
+| `EMBER_WORKFLOW_TEST_TIMEOUT_SECS` | Wall-clock limit for one P2 workflow test command (default 1800; on timeout Ember attempts group termination (up to 0.5 s for PID publication and 2 s TERM grace), waits up to 2 s for output, then records failed evidence with exit `-1`. A blocked worker retains cleanup ownership and late output is discarded) |
+| `EMBER_INGRESS_TOKEN` / `EMBER_INGRESS_TENANT` / `EMBER_INGRESS_DB` / `EMBER_INGRESS_ADDR` | P3 ingress service and the T01 slice-7 daemon listener (`ember daemon --http`, `--features http-ingress` builds): bearer token (required, ≥16 chars), tenant (default `staging`), legacy ledger DB path (imported as events at daemon startup), listen address — see [docs/P3.md](docs/P3.md) and [docs/DAEMON.md](docs/DAEMON.md) |
+| `EMBER_WRITE_TIMEOUT_MS` / `EMBER_TURN_DEADLINE_SECS` | Bound on publishing one control-socket frame (default 10000 ms, clamped 1 ms..=60 s) and the TUI client's bound on an accepted turn that never reports how it ended (default 960 s, clamped 5 s..=24 h) — see [docs/DAEMON.md](docs/DAEMON.md) |
 
 CLI flags `--workspace`, `--provider`, `--model`, `--permission-mode`,
 `--fake`, `--once`, `--resume`, `--doctor`, `--models` override the above.
+
+### Tool output and workflow logs
+
+`read` validates UTF-8 and counts omitted lines while streaming. It retains
+up to 60,000 characters of formatted output before its truncation notice.
+`search` takes at most 1,000,001 bytes from each file and skips files that
+exceed the 1,000,000-byte limit. `shell` consumes both streams concurrently
+and retains up to 30,000 characters per stream with exact truncation counts.
+
+Workflow test logs keep complete stdout and stderr on disk, in that order,
+with the existing separator. Ember appends stderr to the staged stdout file,
+then syncs the finished file and its directory ancestry before recording the
+revision-bound evidence. Allow enough disk space for the full output and the
+temporary stderr spool. On timeout, Ember drops the spool paths and publishes
+a diagnostic in a fresh file.
+
+The Rust helper `sys::process::output_with_timeout` was removed. Ember's
+internal runners now stream output to a sink and keep the existing timeout
+and process-group cleanup behavior.
 
 ### Child-process environment (allowlist)
 
@@ -388,7 +515,7 @@ Aggregates (per-thread / global / per-model / per-day) live in `src/store/usage.
 No GitHub Actions — the pipeline runs locally with Docker:
 DESIGN (bump the version in `Cargo.toml`, tag `vVERSION`, push) →
 LOCAL BUILD/TEST (`./scripts/ci.sh` runs `docker build --target test`
-on `rust:1-slim`: fmt, clippy, and the full test suite including the P0
+on `rust:1-slim-bookworm`: fmt, clippy, and the full test suite including the P0
 restart test) → SHIP LOCALLY (`./scripts/release.sh vVERSION`: Docker
 cross-builds Linux x86_64, host cargo builds macOS arm64 — Docker cannot
 emit macOS binaries — tarballs + SHA-256 checksums land in `dist/`, and
@@ -402,3 +529,10 @@ non-zero on any missing/blank shot (T11), and `--verify` re-checks
 an existing capture set.
 
 License: Apache-2.0 (matching upstream Infinity).
+
+### Interactive startup
+
+The TUI plays a brief monochrome coal animation. Press any key to skip
+or set `EMBER_NO_SPLASH=1` to disable it. Fake sessions, `NO_COLOR`,
+`--once` and non-terminal output skip it. Brand glyphs use ASCII in
+non-UTF-8 locales.

@@ -22,13 +22,17 @@
 
 pub mod agent;
 pub mod approver;
+pub mod ascii;
 pub mod backup;
 pub mod config;
+pub mod daemon;
 pub mod dispatcher;
+pub mod import_hermes;
 pub mod ingress;
 pub mod migrate;
 pub mod picker;
 pub mod provider;
+pub mod safety;
 #[cfg(feature = "security")]
 pub mod security;
 #[cfg(feature = "security")]
@@ -40,6 +44,7 @@ pub mod security_skills;
 pub mod skills;
 pub mod store;
 pub mod sys;
+pub mod theme;
 pub mod tools;
 pub mod tui;
 pub mod update;

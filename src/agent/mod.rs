@@ -5,10 +5,14 @@
 pub mod budget;
 pub mod children;
 pub mod context;
+mod interactive;
 pub mod model;
 pub mod prompt;
+pub mod roles;
 pub mod session;
 pub mod supervisor;
+mod workflow;
+pub(crate) use workflow::WorkflowSession;
 
 use crate::store::{SqliteConversationStore, SqliteStateStore};
 use infinity_agent_core::system::local::LaunchingSystem;
@@ -29,10 +33,7 @@ pub type SystemSlot = Arc<Mutex<Option<EmberSystem>>>;
 pub use budget::{check_budget, child_budget_exceeded};
 pub use children::{reconcile_children_on_startup, stop_child_on_system};
 pub use model::{build_registry, initial_selection};
-pub use prompt::{
-    assemble_prompt, is_worker_thread, EmberThreadConfigSource, PromptSectionBytes, SYSTEM_PROMPT,
-    WORKER_PREAMBLE,
-};
+pub use prompt::{assemble_prompt, is_worker_thread, EmberThreadConfigSource, PromptSectionBytes};
 pub use session::{Session, SessionError, TurnStats};
 
 #[cfg(test)]

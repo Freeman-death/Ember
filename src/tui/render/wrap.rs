@@ -10,17 +10,30 @@ pub(super) fn width_of(s: &str) -> usize {
 
 /// Hard-truncate / wrap helper for plain text (explicit `\n` splits).
 pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
+    wrap_plain_rows(text, width, |_, _| {})
+}
+
+/// Report each visual row and its byte offset before trimming display spaces.
+pub(super) fn wrap_plain_rows(
+    text: &str,
+    width: usize,
+    mut row_start: impl FnMut(usize, usize),
+) -> Vec<String> {
     if width == 0 {
         return vec![String::new()];
     }
     let mut out = Vec::new();
+    let mut start = 0;
     for raw in text.split('\n') {
+        row_start(out.len(), start);
         let mut line = String::new();
         let mut line_w = 0usize;
         for word in raw.split_inclusive(' ') {
             let ww = width_of(word);
             if line_w + ww > width && !line.is_empty() {
                 out.push(line.trim_end().to_string());
+                start += line.len();
+                row_start(out.len(), start);
                 line = String::new();
                 line_w = 0;
             }
@@ -31,7 +44,9 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
                 for ch in word.chars() {
                     let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
                     if cur_w + cw > width && !cur.is_empty() {
+                        start += cur.len();
                         out.push(cur);
+                        row_start(out.len(), start);
                         cur = String::new();
                         cur_w = 0;
                     }
@@ -46,6 +61,7 @@ pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
             }
         }
         out.push(line.trim_end().to_string());
+        start += line.len() + 1; // explicit newline
     }
     out
 }

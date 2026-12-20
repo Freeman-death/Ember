@@ -51,7 +51,11 @@ async fn fetch_bytes(client: &reqwest::Client, url: &str, what: &str) -> Result<
 
 /// Real `ember update` entry point. Returns a process exit code.
 pub async fn run_update_cli(check: bool, force: bool) -> i32 {
-    match run_update(check, force).await {
+    report_update(run_update(check, force).await)
+}
+
+fn report_update(result: Result<String, String>) -> i32 {
+    match result {
         Ok(message) => {
             println!("{message}");
             0
@@ -92,9 +96,34 @@ fn build_http_client(current_version: &str) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("cannot build HTTP client: {e}"))
 }
 
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )
+))]
+#[path = "http_tests.rs"]
+mod http_tests;
+
+#[cfg(test)]
+fn test_latest_url() -> String {
+    match std::env::var("EMBER_TEST_API_BASE") {
+        Ok(base) => format!(
+            "{}/repos/{REPO_SLUG}/releases/latest",
+            base.trim_end_matches('/')
+        ),
+        Err(_) => RELEASE_LATEST_URL.into(),
+    }
+}
+
 async fn fetch_latest_release_json(client: &reqwest::Client) -> Result<String, String> {
+    #[cfg(test)]
+    let url = test_latest_url();
+    #[cfg(not(test))]
+    let url = RELEASE_LATEST_URL;
     let resp = client
-        .get(RELEASE_LATEST_URL)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -147,6 +176,7 @@ async fn install_plan(
     latest: String,
     forced: bool,
     assets: SelectedAssets,
+    smoke: &dyn Fn(&Path, &str) -> Result<(), String>,
 ) -> Result<String, String> {
     let checksum_text = fetch_bytes(client, &assets.checksum_url, &assets.checksum_name).await?;
     let tarball = fetch_bytes(client, &assets.tarball_url, &assets.tarball_name).await?;
@@ -156,7 +186,7 @@ async fn install_plan(
         &assets.tarball_name,
         &tarball,
         &checksum_text,
-        &smoke_check,
+        smoke,
     )?;
     let bak = sibling_with_suffix(exe, ".bak");
     Ok(format!(
@@ -170,6 +200,16 @@ async fn install_plan(
 async fn run_update(check: bool, force: bool) -> Result<String, String> {
     let current_version = env!("CARGO_PKG_VERSION");
     let exe = current_exe_path()?;
+    run_update_at(current_version, &exe, check, force, &smoke_check).await
+}
+
+async fn run_update_at(
+    current_version: &str,
+    exe: &Path,
+    check: bool,
+    force: bool,
+    smoke: &dyn Fn(&Path, &str) -> Result<(), String>,
+) -> Result<String, String> {
     let client = build_http_client(current_version)?;
     let release_json = fetch_latest_release_json(&client).await?;
     let plan = plan_update(
@@ -204,6 +244,6 @@ async fn run_update(check: bool, force: bool) -> Result<String, String> {
             forced,
             assets,
             ..
-        } => install_plan(&client, &exe, current, latest, forced, assets).await,
+        } => install_plan(&client, exe, current, latest, forced, assets, smoke).await,
     }
 }

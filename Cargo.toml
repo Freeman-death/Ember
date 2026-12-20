@@ -1,6 +1,6 @@
 [package]
 name = "ember"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Ember — a local-first personal coding agent built on the Hydro Infinity runtime"
@@ -11,6 +11,11 @@ default = []
 # Default builds exclude src/security*.rs and the
 # ember-security-service binary entirely.
 security = []
+# T01 slice 7 (D7): daemon-hosted HTTP ingress listener. Enabling the
+# feature never opens a port by itself: `ember daemon --http <addr>`
+# binds only in a build with this feature, and `--http` in a build
+# without it fails closed with a clear error.
+http-ingress = []
 
 [[bin]]
 name = "ember-security-service"
@@ -21,7 +26,11 @@ required-features = ["security"]
 infinity-agent-core = "0.2"
 infinity-provider-protocol = "0.2"
 rap-protocol = "0.2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util", "net"] }
+# T01 slice 4: the daemon installs SIGTERM/SIGINT handlers with tokio's own
+# `signal` feature (card step 5 prefers it over a new signal crate). It also
+# needs `rt` for the D2 engine thread's current-thread runtime + LocalSet,
+# which `rt-multi-thread` already pulls in.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "fs", "io-util", "net", "signal"] }
 # P3 ingress HTTP stack (T00 Q8): replaces the hand-written HTTP/1.1 parser.
 axum = "0.8"
 # T00b B2: direct hyper/hyper-util/tower so ingress owns its accept loop
@@ -33,7 +42,8 @@ tower-http = { version = "0.6", features = ["timeout"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde-saphyr = { version = "=3.1.0", default-features = false, features = ["serialize", "deserialize"] }
+serde_json = { version = "1", features = ["raw_value"] }
 async-trait = "0.1"
 futures-util = "0.3"
 async-stream = "0.3"
@@ -52,14 +62,16 @@ tar = "0.4"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # T00b B3: capability-style confined file I/O for the local tools
 # (`cap_std::fs::Dir`, opened on the workspace root once at construction).
+tempfile = "3"
 cap-std = "4.0.3"
+jsonschema = { version = "0.33", default-features = false }
+cap-fs-ext = "4.0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 rusqlite = { version = "0.41", features = ["bundled"] }
-tempfile = "3"
 # T00 Q10 property tests.
 proptest = "1"
 

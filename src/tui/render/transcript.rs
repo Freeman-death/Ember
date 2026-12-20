@@ -16,11 +16,11 @@ pub(super) fn transcript_display_lines(
     for entry in &app.transcript {
         match entry {
             TranscriptLine::User(text) => {
-                let line = Line::from(vec![
-                    Span::styled("› ".to_string(), pal.muted()),
-                    Span::styled(text.clone(), pal.muted()),
-                ]);
-                out.extend(wrap_styled(vec![line], width));
+                let lines = text.split('\n').enumerate().map(|(i, line)| {
+                    let prefix = if i == 0 { "› " } else { "  " };
+                    Line::from(Span::styled(format!("{prefix}{line}"), pal.muted()))
+                });
+                out.extend(wrap_styled(lines.collect(), width));
                 prev_was_user = true;
             }
             TranscriptLine::Assistant(raw) => {
@@ -41,7 +41,15 @@ pub(super) fn transcript_display_lines(
                     Some(false) => "✗",
                     None => "·",
                 };
-                let body = format!("{glyph} {name} {summary}").trim_end().to_string();
+                let body = if name == "run_delayed_job" && ok.is_none() {
+                    if summary.is_empty() {
+                        "Waiting for job".to_string()
+                    } else {
+                        format!("Waiting for job: {summary}")
+                    }
+                } else {
+                    format!("{glyph} {name} {summary}").trim_end().to_string()
+                };
                 out.extend(wrap_styled(
                     vec![Line::from(Span::styled(body, pal.muted()))],
                     width,

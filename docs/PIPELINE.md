@@ -10,7 +10,7 @@ DESIGN -> BUILD+TEST LOCALLY (Docker) -> SHIP LOCALLY (Docker + host + gh)
 - **DESIGN** — plan the change and, for a release, bump the version and tag.
 - **BUILD+TEST LOCALLY** — `scripts/ci.sh` runs `docker build --target test`:
   formatting, lint, and the full test suite (including the P0 restart test)
-  inside a `rust:1-slim` container. This is the quality gate.
+  inside a `rust:1-slim-bookworm` container. This is the quality gate.
 - **SHIP LOCALLY** — `scripts/release.sh` cross-builds the Linux x86_64
   binary in Docker, builds the macOS arm64 binary with host cargo (Docker
   cannot emit macOS binaries), packages tarballs with SHA-256 checksums
@@ -62,7 +62,7 @@ For example, version `0.1.1` is tagged `v0.1.1`. A hyphenated tag such as
 ./scripts/ci.sh
 ```
 
-This runs `docker build --target test .`. Inside the `rust:1-slim`
+This runs `docker build --target test .`. Inside the `rust:1-slim-bookworm`
 container it runs, in order:
 
 ```sh

@@ -4,41 +4,69 @@ use ratatui::text::{Line, Span};
 use crate::tui::app::App;
 
 use super::palette::Palette;
-use super::wrap::width_of;
-use super::wrap::wrap_plain;
+use super::wrap::{width_of, wrap_plain_rows};
 
 /// Input wrapped height (1..=5) for a given inner width.
 pub fn input_line_count(app: &App, width: u16) -> usize {
-    let inner = (width as usize).saturating_sub(2).max(1);
-    wrap_plain(&app.input, inner).len().clamp(1, 5)
+    PromptLayout::new(app, width).height()
+}
+
+pub(super) struct PromptLayout {
+    pub(super) rows: Vec<String>,
+    pub(super) first: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+}
+
+impl PromptLayout {
+    pub(super) fn new(app: &App, width: u16) -> Self {
+        let inner = (width as usize).saturating_sub(2).max(1);
+        let cursor = app.cursor.min(app.input.len());
+        // Wrapping only the prefix can leave a partially typed word on
+        // the previous row even though the full word wraps to the next.
+        let (mut cursor_row, mut start) = (0, 0);
+        let rows = wrap_plain_rows(&app.input, inner, |row, offset| {
+            if offset <= cursor {
+                cursor_row = row;
+                start = offset;
+            }
+        });
+        Self {
+            rows,
+            first: (cursor_row + 1).saturating_sub(Self::MAX_ROWS),
+            cursor_row,
+            cursor_col: width_of(&app.input[start..cursor]),
+        }
+    }
+
+    const MAX_ROWS: usize = 5;
+
+    pub(super) fn height(&self) -> usize {
+        self.rows.len().min(Self::MAX_ROWS)
+    }
 }
 
 /// Cursor cell for the host terminal (frame coordinates), if visible.
 pub fn cursor_position(app: &App, area: Rect) -> Option<(u16, u16)> {
-    if app.overlay.is_some() || area.width == 0 || area.height == 0 {
+    if app.overlay.is_some() || app.approval.is_some() || area.width == 0 || area.height < 4 {
         return None;
     }
-    let input_rows = input_line_count(app, area.width) as u16;
-    let block_top = area
-        .y
-        .saturating_add(area.height.saturating_sub(input_rows + 3));
-    // Cursor line/col within the (possibly internally scrolled) input.
-    let inner = (area.width as usize).saturating_sub(2).max(1);
-    let before = &app.input[..app.cursor.min(app.input.len())];
-    let logical_line = before.matches('\n').count();
-    let col_in_line = width_of(before.rsplit('\n').next().unwrap_or(""));
-    let wrapped_before = wrap_plain(before, inner).len().saturating_sub(1);
-    let row_off = logical_line + wrapped_before;
-    let total = wrap_plain(&app.input, inner);
-    let shown = (input_rows as usize).min(total.len());
-    let start_row = if total.len() > shown {
-        (row_off + 1).saturating_sub(shown).min(total.len() - shown)
-    } else {
-        0
-    };
-    let y = block_top + 1 + (row_off.saturating_sub(start_row) as u16);
-    let x = area.x + 2 + (col_in_line % inner) as u16;
-    Some((x.min(area.x + area.width.saturating_sub(1)), y))
+    let layout = PromptLayout::new(app, area.width);
+    let block_top = area.y + area.height.saturating_sub(layout.height() as u16 + 3);
+    let y = block_top + 1 + (layout.cursor_row - layout.first) as u16;
+    let x = area.x + (2 + layout.cursor_col).min(usize::from(area.width - 1)) as u16;
+    Some((x, y))
+}
+
+/// Displayed clock-dependent text used to invalidate an otherwise unchanged frame.
+pub fn waiting_label(app: &App) -> Option<String> {
+    app.waiting_elapsed().map(|d| {
+        format!(
+            "{} thinking {}",
+            crate::ascii::Glyph::thinking_at(d, app.unicode),
+            fmt_waiting(d)
+        )
+    })
 }
 
 pub(super) fn fmt_waiting(d: std::time::Duration) -> String {
@@ -79,7 +107,18 @@ pub(super) fn fmt_num(n: usize) -> String {
     out
 }
 
-pub(super) fn bottom_line(app: &App, pal: Palette) -> Line<'static> {
+pub(super) fn bottom_line(
+    app: &App,
+    pal: Palette,
+    waiting: Option<&str>,
+    width: u16,
+) -> Line<'static> {
+    if app.cancelling {
+        return Line::from(Span::styled("Cancelling…", pal.white_bold()));
+    }
+    if width < 60 {
+        return compact_bottom_line(app, pal, waiting, width);
+    }
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if !app.model_label.is_empty() {
         segments.push(vec![Span::styled(
@@ -87,12 +126,12 @@ pub(super) fn bottom_line(app: &App, pal: Palette) -> Line<'static> {
             pal.white_bold(),
         )]);
     }
+    if let Some(state) = app.state_segment() {
+        segments.push(vec![Span::styled(state, pal.white())]);
+    }
     // §4 waiting TTFT timer (absent once first content arrives).
-    if let Some(wait) = app.waiting_elapsed() {
-        segments.push(vec![Span::styled(
-            format!("thinking {}", fmt_waiting(wait)),
-            pal.muted(),
-        )]);
+    if let Some(wait) = waiting {
+        segments.push(vec![Span::styled(wait.to_owned(), pal.muted())]);
     }
     // §4 TPS: provider-reported only; absent otherwise (never filler).
     if let Some(tps) = app.last_tps {
@@ -134,6 +173,40 @@ pub(super) fn bottom_line(app: &App, pal: Palette) -> Line<'static> {
             spans.push(Span::styled(" · ".to_string(), pal.muted()));
         }
         spans.extend(seg);
+    }
+    Line::from(spans)
+}
+
+fn compact_bottom_line(
+    app: &App,
+    pal: Palette,
+    waiting: Option<&str>,
+    width: u16,
+) -> Line<'static> {
+    let status = if let Some(wait) = waiting {
+        wait.to_owned()
+    } else if let Some(limit) = app.context_limit {
+        format!(
+            "ctx {}%",
+            app.ctx_used_tokens.saturating_mul(100) / limit as u64
+        )
+    } else {
+        String::new()
+    };
+    let width = usize::from(width);
+    if app.model_label.is_empty() || width <= width_of(&status) + 4 {
+        return Line::from(Span::styled(status, pal.muted()));
+    }
+    let reserved = if status.is_empty() {
+        0
+    } else {
+        width_of(&status) + 3
+    };
+    let model = super::wrap::wrap_plain(&app.model_label, width - reserved);
+    let label = model.first().cloned().unwrap_or_default();
+    let mut spans = vec![Span::styled(label, pal.white_bold())];
+    if !status.is_empty() {
+        spans.push(Span::styled(format!(" · {status}"), pal.muted()));
     }
     Line::from(spans)
 }

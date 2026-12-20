@@ -6,7 +6,8 @@
 //! each public function is exercised by a test below that would
 //! fail if the invariant broke (e.g. signalling the wrong group).
 
-use std::process::Command;
+use std::io;
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
 
 /// Signal sent to a process group by [`kill_group`].
 #[cfg(unix)]
@@ -211,40 +212,27 @@ pub fn terminate_process_group(pid_shared: &std::sync::Arc<std::sync::Mutex<Opti
     }
 }
 
-/// Run `cmd` in its own process group with a wall-clock deadline,
-/// capturing stdout/stderr. Returns `Ok(None)` when the deadline fired:
-/// the group is then terminated (TERM, poll, KILL) and the child
-/// reaped; `Ok(Some(output))` otherwise. Stdin is `/dev/null` so a
-/// command waiting on input cannot hang the capture (T00b A4).
-pub fn output_with_timeout(
-    mut cmd: Command,
+/// Run an already configured spawn and its capture worker with a wall-clock
+/// deadline. The spawn closure must create a process group on Unix.
+pub(crate) fn capture_with_timeout<T: Send + 'static>(
+    spawn: impl FnOnce() -> io::Result<Child> + Send + 'static,
+    capture: impl FnOnce(Child) -> io::Result<T> + Send + 'static,
     timeout: std::time::Duration,
-) -> std::io::Result<Option<std::process::Output>> {
-    use std::process::Stdio;
+) -> io::Result<Option<T>> {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    detach(&mut cmd);
     let (tx, rx) = mpsc::channel();
     let pid_shared = Arc::new(Mutex::new(None::<i32>));
     let pid_for_thread = Arc::clone(&pid_shared);
     let handle = std::thread::spawn(move || {
-        let child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                let _ = tx.send(Err(e));
-                return;
+        let result = spawn().and_then(|child| {
+            match pid_for_thread.lock() {
+                Ok(mut slot) => *slot = Some(child.id() as i32),
+                Err(poisoned) => *poisoned.into_inner() = Some(child.id() as i32),
             }
-        };
-        match pid_for_thread.lock() {
-            Ok(mut slot) => *slot = Some(child.id() as i32),
-            Err(poisoned) => *poisoned.into_inner() = Some(child.id() as i32),
-        }
-        let out = child.wait_with_output();
-        let _ = tx.send(out);
+            capture(child)
+        });
+        let _ = tx.send(result);
     });
     match rx.recv_timeout(timeout) {
         Ok(result) => {
@@ -254,19 +242,118 @@ pub fn output_with_timeout(
         Err(mpsc::RecvTimeoutError::Timeout) => {
             #[cfg(unix)]
             terminate_process_group(&pid_shared);
-            // Reap with a bounded wait; if the kill could not be
-            // delivered, drop the worker rather than block past the
-            // deadline (same contract as the shell tool).
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
-            let _ = handle.join();
+            reap_after_timeout(&rx, handle, std::time::Duration::from_secs(2));
             Ok(None)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = handle.join();
-            Err(std::io::Error::other(
+            Err(io::Error::other(
                 "command worker exited without reporting a result",
             ))
         }
+    }
+}
+
+/// Drain both piped streams concurrently, then always reap the child,
+/// even if a sink encountered an error.
+pub(crate) fn drain_output<T: Send, U>(
+    mut child: Child,
+    stdout: impl FnOnce(ChildStdout) -> io::Result<T> + Send,
+    stderr: impl FnOnce(ChildStderr) -> io::Result<U>,
+) -> io::Result<(ExitStatus, T, U)> {
+    let out = child.stdout.take();
+    let err = child.stderr.take();
+    let (out, err) = std::thread::scope(|scope| {
+        let stdout = scope.spawn(move || stdout(out.ok_or_else(missing_pipe)?));
+        let stderr = err.ok_or_else(missing_pipe).and_then(stderr);
+        let stdout = stdout
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stdout capture worker exited")));
+        (stdout, stderr)
+    });
+    let status = child.wait()?;
+    Ok((status, out?, err?))
+}
+
+fn missing_pipe() -> io::Error {
+    io::Error::other("command output pipe missing")
+}
+
+fn reap_after_timeout<T>(
+    rx: &std::sync::mpsc::Receiver<T>,
+    handle: std::thread::JoinHandle<()>,
+    budget: std::time::Duration,
+) {
+    // The worker owns the child and both pipes. Dropping its handle lets
+    // it finish reaping even when a descendant holds a pipe past cleanup.
+    // Late output cannot reach the caller.
+    let _ = rx.recv_timeout(budget);
+    if handle.is_finished() {
+        let _ = handle.join();
+    }
+}
+
+/// Advisory exclusive lock held on an open file for this guard's
+/// lifetime (`flock(2)` with `LOCK_EX | LOCK_NB`, T01 slice 4).
+///
+/// Flock — not the existence of a lock file — is what decides
+/// liveness (T01 D1): the kernel drops the lock when the last
+/// descriptor closes, including on `SIGKILL`, so a stale
+/// `<data-dir>/ember.lock` file left behind by a crashed daemon never
+/// blocks a restart.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct FileLock {
+    /// The locked descriptor; dropping it releases the lock.
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl FileLock {
+    /// Open (create if missing) `path` and try to take the exclusive
+    /// lock without blocking. `Ok(None)` means another process holds
+    /// it; `Err` means the file could not be opened or a real
+    /// `flock` error occurred.
+    pub fn try_acquire(path: &std::path::Path) -> std::io::Result<Option<FileLock>> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        // SAFETY: `flock` only acts on the valid fd owned by `file`
+        // for this call; it dereferences no pointers and takes no
+        // borrowed memory. `file` stays alive (moved into the guard
+        // below) so the fd cannot be closed and reused while the
+        // lock is held.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(FileLock { _file: file }));
+        }
+        let err = std::io::Error::last_os_error();
+        // EWOULDBLOCK/EAGAIN is the documented "held elsewhere" answer;
+        // anything else (EBADF, EINTR, …) is a real error the caller
+        // must not mistake for "another instance is running".
+        match err.raw_os_error() {
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(None),
+            _ => Err(err),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub struct FileLock;
+
+#[cfg(not(unix))]
+impl FileLock {
+    /// No portable equivalent without a platform crate; the daemon
+    /// refuses to start rather than pretend it holds a lock.
+    pub fn try_acquire(_path: &std::path::Path) -> std::io::Result<Option<FileLock>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "single-instance flock is only implemented on unix",
+        ))
     }
 }
 
@@ -275,15 +362,40 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn stalled_capture_cannot_extend_cleanup_budget() {
+        use std::sync::mpsc::channel;
+        let (release, latch) = channel();
+        let (output, rx) = channel();
+        let (done, completed) = channel();
+        let worker = std::thread::spawn(move || {
+            latch.recv().unwrap();
+            let _ = output.send(());
+            done.send(()).unwrap();
+        });
+        let (returned, observed) = channel();
+        let caller = std::thread::spawn(move || {
+            reap_after_timeout(&rx, worker, Duration::from_millis(10));
+            returned.send(()).unwrap();
+        });
+        let result = observed.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(1)).unwrap();
+        caller.join().unwrap();
+        result.expect("cleanup must return while output is held open");
+    }
+
+    // On macOS the reaped PID may disappear before its process group.
+    // Synchronize on both kernel observations within the original deadline.
     fn wait_dead(pid: i32) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if !probe_pid(pid) {
+            if !probe_pid(pid) && !process_group_alive(pid) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        !probe_pid(pid)
+        !probe_pid(pid) && !process_group_alive(pid)
     }
 
     #[test]
@@ -368,10 +480,14 @@ mod tests {
     #[test]
     fn detach_at_dir_dup_fd_not_inherited_by_child() {
         use std::collections::HashSet;
-        fn parent_fds() -> HashSet<String> {
+        // Descriptor numbers are reused while other tests run. Match only
+        // handles to our unique directory, excluding the /proc iterator.
+        fn parent_fds(target: &std::path::Path) -> HashSet<String> {
             std::fs::read_dir("/proc/self/fd")
                 .expect("read /proc/self/fd")
-                .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+                .flatten()
+                .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|path| path == target))
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .collect()
         }
         let dir = tempfile::tempdir().expect("td");
@@ -383,13 +499,15 @@ mod tests {
         for _ in 0..20 {
             keep_alive.push(std::fs::File::open("/dev/null").expect("open /dev/null"));
         }
-        let before = parent_fds();
+        let target = dir.path().canonicalize().expect("canonical temp dir");
+        let before = parent_fds(&target);
+        assert_eq!(before.len(), 1, "expected the original directory handle");
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
             .arg("ls /proc/self/fd")
             .stdin(std::process::Stdio::null());
         detach_at_dir(&mut cmd, &handle).expect("detach_at_dir");
-        let after = parent_fds();
+        let after = parent_fds(&target);
         let new_fds: Vec<&String> = after.difference(&before).collect();
         assert!(
             !new_fds.is_empty(),
@@ -406,5 +524,45 @@ mod tests {
             );
         }
         assert_eq!(keep_alive.len(), 20);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod file_lock_tests {
+    use super::FileLock;
+
+    /// A second descriptor is refused while the first guard lives,
+    /// and dropping the guard releases the lock even though the
+    /// lock *file* still exists (T01 D1: flock, not file presence).
+    #[test]
+    fn flock_excludes_second_open_and_releases_on_drop() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let path = td.path().join("ember.lock");
+        let first = FileLock::try_acquire(&path)
+            .expect("first acquire")
+            .expect("first acquire must lock");
+        assert!(
+            FileLock::try_acquire(&path)
+                .expect("second acquire")
+                .is_none(),
+            "a second open must be refused while the lock is held"
+        );
+        drop(first);
+        assert!(
+            FileLock::try_acquire(&path)
+                .expect("third acquire")
+                .is_some(),
+            "a persistent lock file must not block after the guard is dropped"
+        );
+    }
+
+    #[test]
+    fn flock_reports_real_errors_not_contention() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let missing_parent = td.path().join("no-such-dir").join("ember.lock");
+        assert!(
+            FileLock::try_acquire(&missing_parent).is_err(),
+            "an unopenable path is an error, never 'another instance is running'"
+        );
     }
 }

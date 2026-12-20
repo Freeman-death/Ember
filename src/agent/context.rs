@@ -6,7 +6,7 @@ use infinity_agent_core::traits::ConversationStore as _;
 use infinity_agent_core::ThreadId;
 use std::sync::Arc;
 
-use super::prompt::{assemble_prompt, is_worker_thread};
+use super::prompt::{assemble_profile_prompt, is_worker_thread};
 use super::Session;
 
 /// Serialized schema bytes for one resolved tool (name + description +
@@ -81,8 +81,102 @@ async fn measure_history_bytes(session: &Session, tid: &ThreadId<String>) -> (us
 }
 
 impl Session {
+    fn prompt_sections_from_snapshot(
+        sources: &crate::store::SnapshotDbSources,
+    ) -> Result<super::prompt::PromptSectionBytes, crate::store::SqliteStoreError> {
+        let mut sections = super::prompt::PromptSectionBytes::default();
+        let mut prompt_bytes = if sources.worker_thread {
+            format!(
+                "{}\n\n{}",
+                sources.agent_profile.system_prompt, sources.agent_profile.worker_preamble
+            )
+            .len()
+        } else {
+            sources.agent_profile.system_prompt.len()
+        };
+        sections.system = prompt_bytes;
+        if !sources.worker_thread && !sources.skills.is_empty() {
+            let start = prompt_bytes;
+            prompt_bytes += "\n\nAvailable skills (activate explicitly with load_skill; bodies are not included until activated):".len();
+            for skill in &sources.skills {
+                prompt_bytes += format!("\n- {}: {}", skill.name, skill.description).len();
+            }
+            sections.catalogue = prompt_bytes - start;
+        }
+        let start = prompt_bytes;
+        let mut available_skill_bytes = sources.activated_skill_budget;
+        for record in &sources.activations {
+            let (verified, bytes_read) = crate::skills::verified_skill_body_bounded(
+                std::path::Path::new(&record.path),
+                &record.body_hash,
+                available_skill_bytes,
+            )
+            .map_err(|_| crate::store::SqliteStoreError::ResponseTooLarge)?;
+            available_skill_bytes = available_skill_bytes
+                .checked_sub(bytes_read)
+                .ok_or(crate::store::SqliteStoreError::ResponseTooLarge)?;
+            if let Some((name, body)) = verified {
+                sections.activated_names.push(name.clone());
+                prompt_bytes += format!(
+                    "\n\n<activated_skill name=\"{name}\">\n{}\n</activated_skill>",
+                    body.trim()
+                )
+                .len();
+            }
+        }
+        sections.activated_skills = prompt_bytes - start;
+        if !sources.memory.is_empty() {
+            let start = prompt_bytes;
+            sections.memory_rows = sources.memory.len();
+            prompt_bytes += "\n\n[scoped memory]".len();
+            for row in &sources.memory {
+                prompt_bytes += format!("\n- {}: {}", row.key, row.value).len();
+            }
+            sections.memory = prompt_bytes - start;
+        }
+        Ok(sections)
+    }
+
+    pub(crate) fn context_breakdown_from_sources(
+        &self,
+        sources: &crate::store::SnapshotDbSources,
+    ) -> Result<crate::tui::app::ContextSnapshot, crate::store::SqliteStoreError> {
+        use crate::tui::app::{ContextSegment, ContextSnapshot};
+        let sections = Self::prompt_sections_from_snapshot(sources)?;
+        let tool_bytes = measure_tool_schema_bytes(self, sources.worker_thread);
+        Ok(ContextSnapshot {
+            segments: vec![
+                ContextSegment {
+                    label: "System prompt".into(),
+                    bytes: sections.system,
+                },
+                ContextSegment {
+                    label: format!("Scoped memory ({} rows)", sections.memory_rows),
+                    bytes: sections.memory,
+                },
+                ContextSegment {
+                    label: "Activated skills".into(),
+                    bytes: sections.activated_skills,
+                },
+                ContextSegment {
+                    label: "Skill catalogue".into(),
+                    bytes: sections.catalogue,
+                },
+                ContextSegment {
+                    label: "Tool definitions".into(),
+                    bytes: tool_bytes,
+                },
+                ContextSegment {
+                    label: format!("Conversation history ({} msgs)", sources.history_messages),
+                    bytes: sources.history_bytes,
+                },
+            ],
+            compacted_away_bytes: sources.compacted_away_bytes,
+        })
+    }
+
     /// Measured `/context` breakdown (P4 §3) from the actual
-    /// resolve-time sections: prompt sections via [`assemble_prompt`]
+    /// resolve-time sections: prompt sections via [`assemble_profile_prompt`]
     /// (the same strings `resolve` injects), tool definitions from the
     /// tool objects this thread resolves to (name/description/
     /// parameters JSON — the schemas upstream serializes; upstream
@@ -95,7 +189,23 @@ impl Session {
         let thread_id = self.thread_id();
         let tid = ThreadId::from(thread_id.clone());
         let is_worker = is_worker_thread(&self.db, &thread_id);
-        let (_prompt, sections) = assemble_prompt(&self.db, &thread_id, is_worker);
+        let sections = match assemble_profile_prompt(
+            &self.db,
+            &self.profile_id.borrow(),
+            &thread_id,
+            is_worker,
+        ) {
+            Ok((_, sections)) => sections,
+            Err(_) => {
+                return ContextSnapshot {
+                    segments: vec![ContextSegment {
+                        label: "System prompt unavailable".into(),
+                        bytes: 0,
+                    }],
+                    compacted_away_bytes: 0,
+                };
+            }
+        };
         let tool_bytes = measure_tool_schema_bytes(self, is_worker);
         let (history_len, history_bytes, compacted_away) = measure_history_bytes(self, &tid).await;
         ContextSnapshot {

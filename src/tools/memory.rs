@@ -12,6 +12,7 @@ use infinity_agent_core::tools::{Tool, ToolContext};
 use rap_protocol::{ProviderCallId, ToolCallId};
 
 pub struct RememberTool {
+    pub approver: std::sync::Arc<dyn crate::approver::Approver>,
     pub db: Db,
 }
 
@@ -76,6 +77,17 @@ impl Tool<ChannelSender> for RememberTool {
                 "Error: remember requires non-empty string args 'key' and 'value'".into(),
             )
             .await?;
+            return Ok(());
+        }
+        if let Err(denial) = crate::safety::authorize(
+            &self.db,
+            self.approver.as_ref(),
+            "remember",
+            &args.to_string(),
+            &caller,
+            id.as_str(),
+        ) {
+            send_tool_result(context, &id, call_id, denial.tool_error("remember")).await?;
             return Ok(());
         }
         let root = self

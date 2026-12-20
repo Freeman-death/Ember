@@ -10,7 +10,7 @@
 //! call id as the stable dedup id. Killing Ember mid-job therefore does not
 //! kill or rerun the job.
 
-use crate::approver::{Approver, Decision};
+use crate::approver::Approver;
 use crate::store::{now_unix, Db, JobRecord};
 use crate::tools::errors::JobSpawnError;
 use crate::tools::send_tool_result;
@@ -268,18 +268,15 @@ impl Tool<ChannelSender> for DelayedJobTool {
             "run_delayed_job {}",
             serde_json::to_string(&args).unwrap_or_default()
         );
-        if !matches!(
-            self.approver
-                .approve_bound("run_delayed_job", &summary, &thread_id, &tool_call_id),
-            Decision::Allow
+        if let Err(denial) = crate::safety::authorize(
+            &self.db,
+            self.approver.as_ref(),
+            "run_delayed_job",
+            &summary,
+            &thread_id,
+            &tool_call_id,
         ) {
-            send_tool_result(
-                context,
-                &id,
-                call_id,
-                "Error: user denied run_delayed_job tool execution".into(),
-            )
-            .await?;
+            send_tool_result(context, &id, call_id, denial.tool_error("run_delayed_job")).await?;
             return Ok(());
         }
 

@@ -169,12 +169,29 @@ impl super::App {
     }
 
     /// Approval dialog is modal over the transcript (D3): `y`
-    /// approves; `n`, Esc, and ctrl+c deny fail-closed. Any other
-    /// key is inert while a decision is pending.
+    /// approves when the request can be reviewed. Esc, n and ctrl+c deny.
     fn handle_approval_key(&mut self, key: KeyEvent, ctrl: bool) -> Option<Vec<Effect>> {
         self.approval.as_ref()?;
+        let delta = match key.code {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::PageUp => -5,
+            KeyCode::PageDown => 5,
+            _ => 0,
+        };
+        if delta != 0 {
+            self.approval_scroll = self
+                .approval_scroll
+                .saturating_add_signed(delta)
+                .min(crate::tui::render::approval_scroll_limit(self));
+            return Some(Vec::new());
+        }
         let allow = match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') if !ctrl => Some(true),
+            KeyCode::Char('y') | KeyCode::Char('Y')
+                if !ctrl && crate::tui::render::approval_fits(self) =>
+            {
+                Some(true)
+            }
             KeyCode::Char('n') | KeyCode::Char('N') if !ctrl => Some(false),
             KeyCode::Esc => Some(false),
             KeyCode::Char('c') if ctrl => Some(false),
@@ -194,7 +211,10 @@ impl super::App {
             return None;
         }
         Some(match key.code {
-            KeyCode::Char('c') if ctrl => vec![Effect::Interrupt],
+            KeyCode::Char('c') if ctrl && !self.cancelling => {
+                self.cancelling = true;
+                vec![Effect::Interrupt]
+            }
             KeyCode::Char('g') if ctrl => {
                 self.show_thinking = !self.show_thinking;
                 Vec::new()
@@ -248,6 +268,7 @@ impl super::App {
         }
         match key.code {
             KeyCode::Enter => self.handle_enter_key(key),
+            KeyCode::Tab if self.menu_active() => self.menu_confirm(false),
             KeyCode::Esc => {
                 self.menu_dismissed = true;
                 Vec::new()
@@ -257,7 +278,13 @@ impl super::App {
             | KeyCode::Left
             | KeyCode::Right
             | KeyCode::Home
-            | KeyCode::End => self.handle_editing_key(key.code),
+            | KeyCode::End => {
+                if matches!(key.code, KeyCode::Backspace | KeyCode::Delete) {
+                    self.menu_selected = 0;
+                    self.menu_dismissed = false;
+                }
+                self.handle_editing_key(key.code)
+            }
             KeyCode::PageUp | KeyCode::PageDown => self.handle_scroll_key(key.code),
             KeyCode::Up | KeyCode::Down => self.handle_navigation_key(key.code),
             KeyCode::Char(c) if !ctrl => {
@@ -291,7 +318,7 @@ impl super::App {
             return Vec::new();
         }
         if self.menu_active() {
-            return self.menu_confirm();
+            return self.menu_confirm(true);
         }
         self.submit()
     }
@@ -363,7 +390,7 @@ impl super::App {
     }
 
     /// Up/Down outside the picker: menu navigation first, then
-    /// transcript scroll on an empty input, then input history.
+    /// input history. PageUp/PageDown scroll the transcript.
     fn handle_navigation_key(&mut self, code: KeyCode) -> Vec<Effect> {
         match code {
             KeyCode::Up => {
@@ -374,8 +401,6 @@ impl super::App {
                     } else {
                         self.menu_selected = n.saturating_sub(1);
                     }
-                } else if self.input.is_empty() {
-                    self.scroll = self.scroll.saturating_add(1);
                 } else {
                     self.history_move(-1);
                 }
@@ -388,8 +413,6 @@ impl super::App {
                     } else {
                         0
                     };
-                } else if self.input.is_empty() {
-                    self.scroll = self.scroll.saturating_sub(1);
                 } else {
                     self.history_move(1);
                 }
@@ -402,8 +425,15 @@ impl super::App {
     fn update_overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match &mut self.overlay {
-            Some(Overlay::Help { scroll })
-            | Some(Overlay::Context { scroll })
+            Some(Overlay::Help { scroll }) => {
+                if scroll_overlay_key(scroll, key, ctrl) {
+                    self.overlay = None;
+                } else {
+                    let (width, height) = self.viewport;
+                    *scroll = (*scroll).min(crate::tui::render::help_scroll_limit(width, height));
+                }
+            }
+            Some(Overlay::Context { scroll })
             | Some(Overlay::Usage { scroll })
             | Some(Overlay::Lines { scroll, .. }) => {
                 if scroll_overlay_key(scroll, key, ctrl) {
@@ -424,6 +454,18 @@ impl super::App {
                 }
                 PickerKeyOutcome::Continue => {}
             },
+            Some(Overlay::Profiles { ids, selected, .. }) => {
+                match sessions_overlay_key(selected, ids.len(), key, ctrl) {
+                    ListKeyOutcome::Closed => self.overlay = None,
+                    ListKeyOutcome::Enter => {
+                        if let Some(id) = ids.get(*selected).cloned() {
+                            self.overlay = None;
+                            return vec![Effect::SwitchProfile(id)];
+                        }
+                    }
+                    ListKeyOutcome::Continue => {}
+                }
+            }
             Some(Overlay::Sessions { selected }) => {
                 match sessions_overlay_key(selected, self.sessions.len(), key, ctrl) {
                     ListKeyOutcome::Closed => self.overlay = None,

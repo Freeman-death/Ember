@@ -1,0 +1,17 @@
+{
+  "status": "failed",
+  "nodes": [
+    {
+      "node_key": "approval",
+      "attempt": 1,
+      "status": "failed",
+      "port": "fail"
+    },
+    {
+      "node_key": "start",
+      "attempt": 1,
+      "status": "succeeded",
+      "port": "ok"
+    }
+  ]
+}

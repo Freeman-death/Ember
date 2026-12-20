@@ -11,12 +11,15 @@ fn lines_or_fallback(supplied: &[String], fallback: &str) -> Vec<String> {
 impl super::App {
     /// Confirm the selected menu row: arg-taking commands complete
     /// the input (`/stop `); others replace input and submit.
-    pub(super) fn menu_confirm(&mut self) -> Vec<Effect> {
+    pub(super) fn menu_confirm(&mut self, execute: bool) -> Vec<Effect> {
         let matches = self.menu_matches();
         let Some(cmd) = matches.get(self.menu_selected).copied() else {
             return Vec::new();
         };
         let bare = cmd.split(' ').next().unwrap_or(cmd);
+        if !(execute && bare == self.input || crate::tui::render::command_menu_can_display(self)) {
+            return Vec::new();
+        }
         self.menu_dismissed = true;
         if COMMANDS_WITH_ARGS.contains(&bare) {
             self.input = format!("{bare} ");
@@ -25,21 +28,36 @@ impl super::App {
         } else {
             self.input = bare.to_string();
             self.cursor = self.input.len();
-            self.submit()
+            if execute {
+                self.submit()
+            } else {
+                Vec::new()
+            }
         }
     }
 
     pub(super) fn submit(&mut self) -> Vec<Effect> {
-        let text = self.input.trim().to_string();
-        if text.is_empty() {
+        if self.input.trim().is_empty() {
             return Vec::new();
         }
+        // Multiline drafts may be code, including leading // comments.
+        let multiline = self.input.contains('\n');
+        let text = if multiline {
+            std::mem::take(&mut self.input)
+        } else {
+            self.input.trim().to_string()
+        };
         self.history.push(text.clone());
         self.history_idx = None;
+        self.history_draft.clear();
         self.input.clear();
         self.cursor = 0;
         self.scroll = 0;
-        self.dispatch_submitted_text(text)
+        if multiline {
+            self.send_prompt(text)
+        } else {
+            self.dispatch_submitted_text(text)
+        }
     }
 
     fn dispatch_submitted_text(&mut self, text: String) -> Vec<Effect> {
@@ -119,6 +137,18 @@ impl super::App {
     /// Commands answered with a host effect (or a transcript clear).
     fn effect_command(&mut self, text: &str) -> Option<Vec<Effect>> {
         match text {
+            "/profile" => {
+                if self.busy {
+                    self.push_notice("Wait for the current turn to finish.".into());
+                    return Some(Vec::new());
+                }
+                self.overlay = Some(super::Overlay::Profiles {
+                    ids: Vec::new(),
+                    active: String::new(),
+                    selected: 0,
+                });
+                Some(vec![Effect::ListProfiles])
+            }
             "/new" => Some(vec![Effect::NewThread]),
             "/quit" | "/exit" => Some(vec![Effect::Quit]),
             "/clear" => {
@@ -163,6 +193,10 @@ impl super::App {
     fn send_prompt(&mut self, text: String) -> Vec<Effect> {
         self.transcript.push(TranscriptLine::User(text.clone()));
         self.busy = true;
+        self.done_at = None;
+        self.error_at = None;
+        self.cancelling = false;
+        self.submitted_prompt = Some(text.clone());
         self.thinking.clear();
         self.turn_started_at = Some(self.clock.now());
         self.awaiting_first = true;
@@ -175,17 +209,23 @@ impl super::App {
         if self.history.is_empty() {
             return;
         }
-        let cur = self.history_idx.unwrap_or(self.history.len());
-        let next = (cur as i32 + dir).clamp(0, self.history.len() as i32) as usize;
-        self.history_idx = if next >= self.history.len() {
-            None
+        if self.history_idx.is_none() {
+            if dir > 0 {
+                return;
+            }
+            self.history_draft.clone_from(&self.input);
+        }
+        let current = self.history_idx.unwrap_or(self.history.len());
+        let next = current
+            .saturating_add_signed(dir as isize)
+            .min(self.history.len());
+        self.history_idx = (next < self.history.len()).then_some(next);
+        if let Some(index) = self.history_idx {
+            self.input.clone_from(&self.history[index]);
         } else {
-            Some(next)
-        };
-        self.input = self
-            .history_idx
-            .map(|i| self.history[i].clone())
-            .unwrap_or_default();
+            self.input = std::mem::take(&mut self.history_draft);
+        }
+        self.menu_dismissed = true;
         self.cursor = self.input.len();
     }
 

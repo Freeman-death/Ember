@@ -2,9 +2,9 @@
 //!
 //! Credentials are read from the environment or a small set of local `.env`
 //! files. They are never written into the repository and never logged.
-//! The OpenRouter key already used by the existing Hermes profile is picked
-//! up from its `.env` when `OPENROUTER_API_KEY` is not set in the environment,
-//! so Ember can reuse the same key without copying it anywhere.
+//! Ember-native config lives under `~/.config/ember/` (T17 D1). Runtime
+//! code never reads the Hermes home; the only exception is the explicit
+//! `ember import hermes` command (see `import_hermes`).
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -189,8 +189,8 @@ pub struct AppConfig {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub workspace: PathBuf,
-    /// User skills dir for slice-6 discovery (read-only; default
-    /// `~/.hermes/skills`, override via `EMBER_USER_SKILLS_DIR`).
+    /// User skills dir for slice-6 discovery (default
+    /// `~/.config/ember/skills`, override via `EMBER_USER_SKILLS_DIR`).
     pub user_skills_dir: PathBuf,
     pub fake_model: bool,
     pub permission_mode: String, // ask | allow | deny
@@ -258,13 +258,36 @@ pub fn resolve_data_dir() -> PathBuf {
     home_dir().join(".ember")
 }
 
-pub fn resolve_user_skills_dir() -> PathBuf {
-    if let Ok(v) = std::env::var("EMBER_USER_SKILLS_DIR") {
+/// Ember-native config home (T17 D1): `~/.config/ember`.
+pub fn ember_config_home(home: &Path) -> PathBuf {
+    home.join(".config").join("ember")
+}
+
+/// Ember-native env file: `~/.config/ember/.env`.
+pub fn ember_env_file(home: &Path) -> PathBuf {
+    ember_config_home(home).join(".env")
+}
+
+/// Default user skills dir under `home` (T17 D1): `~/.config/ember/skills`.
+pub fn default_user_skills_dir(home: &Path) -> PathBuf {
+    ember_config_home(home).join("skills")
+}
+
+/// Skills-dir resolution with explicit inputs (testable without env mutation).
+pub fn resolve_user_skills_dir_from(home: &Path, override_dir: Option<&str>) -> PathBuf {
+    if let Some(v) = override_dir {
         if !v.is_empty() {
             return PathBuf::from(v);
         }
     }
-    home_dir().join(".hermes/skills")
+    default_user_skills_dir(home)
+}
+
+pub fn resolve_user_skills_dir() -> PathBuf {
+    resolve_user_skills_dir_from(
+        &home_dir(),
+        std::env::var("EMBER_USER_SKILLS_DIR").ok().as_deref(),
+    )
 }
 
 pub fn resolve_db_path(data_dir: &Path) -> PathBuf {
@@ -276,7 +299,7 @@ pub fn resolve_db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("ember.db")
 }
 
-fn parse_env_file(path: &Path) -> HashMap<String, String> {
+pub(crate) fn parse_env_file(path: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Ok(text) = std::fs::read_to_string(path) else {
         return out;
@@ -301,26 +324,30 @@ fn parse_env_file(path: &Path) -> HashMap<String, String> {
     out
 }
 
-/// Resolve the OpenRouter API key without ever printing it.
-/// Returns `Some(key)`; callers must not log the value.
-pub fn resolve_openrouter_key() -> Option<String> {
-    if let Ok(v) = std::env::var("OPENROUTER_API_KEY") {
+/// Resolve the OpenRouter API key without ever printing it, from explicit
+/// inputs (testable without env mutation). Precedence (T17 D1):
+/// `OPENROUTER_API_KEY` env, `EMBER_ENV_FILE`, `~/.config/ember/.env`,
+/// `./.env` (relative to `cwd`). Never reads any Hermes path.
+pub fn resolve_openrouter_key_from(
+    home: &Path,
+    cwd: &Path,
+    env_key: Option<&str>,
+    env_file: Option<&str>,
+) -> Option<String> {
+    if let Some(v) = env_key {
         let v = v.trim().to_string();
         if !v.is_empty() {
             return Some(v);
         }
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(v) = std::env::var("EMBER_ENV_FILE") {
+    if let Some(v) = env_file {
         if !v.is_empty() {
             candidates.push(PathBuf::from(v));
         }
     }
-    let home = home_dir();
-    candidates.push(home.join(".hermes/profiles/software-builder/.env"));
-    candidates.push(home.join(".hermes/.env"));
-    candidates.push(home.join(".config/ember/.env"));
-    candidates.push(PathBuf::from(".env"));
+    candidates.push(ember_env_file(home));
+    candidates.push(cwd.join(".env"));
     for path in candidates {
         let map = parse_env_file(&path);
         if let Some(v) = map.get("OPENROUTER_API_KEY") {
@@ -331,6 +358,17 @@ pub fn resolve_openrouter_key() -> Option<String> {
         }
     }
     None
+}
+
+/// Resolve the OpenRouter API key without ever printing it.
+/// Returns `Some(key)`; callers must not log the value.
+pub fn resolve_openrouter_key() -> Option<String> {
+    resolve_openrouter_key_from(
+        &home_dir(),
+        &PathBuf::from("."),
+        std::env::var("OPENROUTER_API_KEY").ok().as_deref(),
+        std::env::var("EMBER_ENV_FILE").ok().as_deref(),
+    )
 }
 
 pub fn env_flag(name: &str) -> bool {
@@ -475,5 +513,80 @@ mod tests {
         assert_eq!(budget.child_max_total_tokens, 0);
         assert_eq!(budget.child_max_tool_calls, 40);
         assert_eq!(budget.child_timeout_secs, 600);
+    }
+
+    fn write_env(path: &Path, key: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, format!("OPENROUTER_API_KEY={key}\n")).unwrap();
+    }
+
+    #[test]
+    fn key_resolution_ignores_planted_hermes_sentinels() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let cwd = td.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_env(
+            &home.join(".hermes/profiles/software-builder/.env"),
+            "sentinel-profile-key",
+        );
+        write_env(&home.join(".hermes/.env"), "sentinel-home-key");
+        assert_eq!(resolve_openrouter_key_from(&home, &cwd, None, None), None);
+    }
+
+    #[test]
+    fn key_resolution_ember_native_precedence_and_overrides_win() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        let cwd = td.path().join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_env(&home.join(".hermes/.env"), "sentinel-home-key");
+        write_env(&ember_env_file(&home), "ember-config-key");
+        write_env(&cwd.join(".env"), "cwd-key");
+        // Env var beats every file.
+        assert_eq!(
+            resolve_openrouter_key_from(&home, &cwd, Some(" env-key "), None).as_deref(),
+            Some("env-key")
+        );
+        // EMBER_ENV_FILE beats ~/.config/ember/.env and ./.env.
+        let extra = td.path().join("extra.env");
+        write_env(&extra, "extra-file-key");
+        assert_eq!(
+            resolve_openrouter_key_from(&home, &cwd, None, Some(extra.to_str().unwrap()))
+                .as_deref(),
+            Some("extra-file-key")
+        );
+        // ~/.config/ember/.env beats ./.env.
+        assert_eq!(
+            resolve_openrouter_key_from(&home, &cwd, None, None).as_deref(),
+            Some("ember-config-key")
+        );
+        // Without the config-home file, ./.env is used.
+        std::fs::remove_file(ember_env_file(&home)).unwrap();
+        assert_eq!(
+            resolve_openrouter_key_from(&home, &cwd, None, None).as_deref(),
+            Some("cwd-key")
+        );
+    }
+
+    #[test]
+    fn skills_dir_default_is_ember_native_and_override_wins() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().join("home");
+        assert_eq!(
+            resolve_user_skills_dir_from(&home, None),
+            home.join(".config/ember/skills")
+        );
+        assert_eq!(
+            resolve_user_skills_dir_from(&home, Some("")),
+            home.join(".config/ember/skills")
+        );
+        assert_eq!(
+            resolve_user_skills_dir_from(&home, Some("/tmp/custom-skills")),
+            PathBuf::from("/tmp/custom-skills")
+        );
+        assert_eq!(ember_env_file(&home), home.join(".config/ember/.env"));
     }
 }

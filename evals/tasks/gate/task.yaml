@@ -1,0 +1,9 @@
+version: 1
+id: gate
+domain: workflow
+tags: [offline, gate]
+n: 1
+mode: auto
+input: {}
+workflow_sha256: 94d273dd67ec0b692b35e1ef8171a46b3cb613e1b8fb3d6b665b58cb77421d86
+expected_sha256: 5927bbfacbc08d181876840bc7e8ce4de1b3c1bace59b49f55d10f0451b45ee5

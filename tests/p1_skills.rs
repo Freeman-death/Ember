@@ -188,6 +188,7 @@ fn catalogue_without_body_until_activation() {
 
         // A fresh resolve for this thread now carries alpha's body only.
         let src = ember::agent::EmberThreadConfigSource {
+            profile_id: std::rc::Rc::new(std::cell::RefCell::new(h.session.profile_id())),
             db: h.session.db.clone(),
             workspace: Arc::new(ember::tools::local::Workspace::new(
                 h.session.config.workspace.clone(),
@@ -269,6 +270,7 @@ fn sibling_worker_stays_unactivated() {
 /// the T9-B resolve path).
 async fn resolved_root_prompt(h: &Harness) -> String {
     let src = ember::agent::EmberThreadConfigSource {
+        profile_id: std::rc::Rc::new(std::cell::RefCell::new(h.session.profile_id())),
         db: h.session.db.clone(),
         workspace: Arc::new(ember::tools::local::Workspace::new(
             h.session.config.workspace.clone(),
@@ -410,6 +412,60 @@ fn unknown_skill_activation_errors() {
             .activated_skills(&h.session.thread_id())
             .unwrap()
             .is_empty());
+        h.session.shutdown().await;
+    });
+}
+
+#[test]
+fn live_profile_switch_changes_next_request_on_same_thread() {
+    run_in_runtime(async {
+        let dirs = tempfile::TempDir::new().unwrap();
+        let (workspace, user_skills) = fixtures(&dirs);
+        let mut h = start(
+            workspace,
+            user_skills,
+            dirs.path().join("data"),
+            dirs.path().join("data/ember.db"),
+        )
+        .await;
+        h.session
+            .db
+            .create_agent_profile("focused", "Focused", "Unique focused prompt", None)
+            .unwrap();
+        h.session.send_and_drive("hello").await.unwrap();
+        let root = h.session.thread_id();
+        assert!(!h
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .preamble
+            .contains("Unique focused prompt"));
+        h.session.switch_profile("focused").await.unwrap();
+        assert!(h.session.switch_profile("missing").await.is_err());
+        assert_eq!(h.session.profile_id(), "focused");
+        assert_eq!(h.session.db.selected_agent_profile_id().unwrap(), "focused");
+        h.session.send_and_drive("second turn").await.unwrap();
+        assert_eq!(h.session.thread_id(), root);
+        assert!(h
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .preamble
+            .contains("Unique focused prompt"));
+        h.session.switch_profile("default").await.unwrap();
+        h.session.send_and_drive("third turn").await.unwrap();
+        assert!(!h
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .preamble
+            .contains("Unique focused prompt"));
         h.session.shutdown().await;
     });
 }

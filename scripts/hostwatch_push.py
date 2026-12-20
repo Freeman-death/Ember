@@ -2,8 +2,10 @@
 """Push Ember (Rust agent) activity to Hostwatch every minute.
 
 Reads Ember's SQLite store (~/.ember/ember.db, or $EMBER_DB) read-only and
-POSTs one sanitized agent report to Hostwatch /api/agents/report, using the
-same credentials as the Hermes Mac pusher (~/.hermes/hostwatch-push.env):
+POSTs one sanitized agent report to Hostwatch /api/agents/report, using
+Ember-native credentials (~/.config/ember/hostwatch-push.env, override
+with $HOSTWATCH_PUSH_ENV; copy an existing Hermes pusher env there or
+set the override — this script no longer reads the Hermes home, T17):
 
     HOSTWATCH_URL=https://hostwatch.freeman.science
     HOSTWATCH_USER=monitor
@@ -34,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HOME = Path.home()
-CONFIG = Path(os.environ.get('HOSTWATCH_PUSH_ENV', HOME / '.hermes' / 'hostwatch-push.env'))
+CONFIG = Path(os.environ.get('HOSTWATCH_PUSH_ENV', HOME / '.config' / 'ember' / 'hostwatch-push.env'))
 LOG = HOME / 'Library' / 'Logs' / 'ember-hostwatch-push.log'
 STATE = HOME / '.ember' / 'hostwatch-state.json'
 DB = Path(os.environ.get('EMBER_DB', HOME / '.ember' / 'ember.db'))

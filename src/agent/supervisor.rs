@@ -1,14 +1,15 @@
-use crate::config::BudgetConfig;
+use crate::config::{AppConfig, BudgetConfig};
 use crate::store::{now_unix, Db};
+use crate::tools::subagent::StopChildRequest;
 use infinity_agent_core::system::local::ThreadHandle;
 use infinity_agent_core::system::AgentEvent;
 use infinity_agent_core::ThreadId;
 use std::collections::HashMap;
-use std::sync::TryLockError;
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use super::budget::child_budget_exceeded;
-use super::children::stop_child_on_system;
+use super::children::{reconcile_children_on_startup, stop_child_on_system};
 use super::SystemSlot;
 
 struct ChildTrack {
@@ -176,10 +177,11 @@ async fn check_one_child(
 pub(super) async fn supervisor_loop(
     system_slot: SystemSlot,
     db: Db,
-    root_id: String,
+    active_root: Arc<Mutex<String>>,
     budget: BudgetConfig,
 ) {
     let mut trackers: HashMap<String, ChildTrack> = HashMap::new();
+    let mut root_id = String::new();
     // Tick by wall clock + yield, NOT by tokio sleep: a child whose rounds
     // return instantly (scripted provider, or a fast local model) can keep
     // the current-thread runtime from ever parking, and tokio's timer only
@@ -204,6 +206,14 @@ pub(super) async fn supervisor_loop(
             Err(TryLockError::WouldBlock) => continue,
             Err(TryLockError::Poisoned(_)) => return,
         }
+        let Ok(root) = active_root.lock() else {
+            return;
+        };
+        if *root != root_id {
+            trackers.clear();
+            root_id.clone_from(&root);
+        }
+        drop(root);
         let Ok(open) = db.open_children_of_root(&root_id) else {
             continue;
         };
@@ -223,4 +233,78 @@ pub(super) async fn supervisor_loop(
             }
         }
     }
+}
+
+#[allow(clippy::await_holding_lock)]
+pub(super) fn spawn_stop_child_control_task(
+    system_slot: SystemSlot,
+    mut stop_rx: tokio::sync::mpsc::UnboundedReceiver<StopChildRequest>,
+) {
+    // Stop-child control task (T00 Q7): owns interrupt delivery
+    // on the !Send system for the process lifetime. The slot
+    // guard is held across the interrupt awaits on purpose (sole
+    // owner of the system; other slot users use try_lock)
+    // — the same discipline the former in-tool spawn_local had.
+    tokio::task::spawn_local(async move {
+        while let Some(req) = stop_rx.recv().await {
+            let present = {
+                let guard = match system_slot.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                match guard.as_ref() {
+                    Some(system) => {
+                        let tid = ThreadId::from(req.thread_id.clone());
+                        if let Ok(Some(handle)) = system.thread_handle(&tid).await {
+                            let _ = handle
+                                .send_user_text("interrupt: stop requested by parent")
+                                .await;
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            };
+            let _ = req.reply.send(present);
+        }
+    });
+}
+
+#[allow(clippy::await_holding_lock)]
+pub(super) async fn finalize_session_startup(
+    system_slot: &SystemSlot,
+    db: &Db,
+    config: &AppConfig,
+    active_root: Arc<Mutex<String>>,
+    stop_rx: tokio::sync::mpsc::UnboundedReceiver<StopChildRequest>,
+) {
+    // Restart reconciliation (P1 T6): children left open by a previous
+    // process are stopped with a synthesized parent report, and
+    // closed children whose report was lost in the crash get it
+    // redelivered — exactly once across repeated restarts. The slot
+    // guard is held across the awaits on purpose (sole owner of the
+    // !Clone system; supervisor not spawned yet, so no contention).
+    let root_id = active_root
+        .lock()
+        .ok()
+        .map(|root| root.clone())
+        .unwrap_or_default();
+    if let Ok(guard) = system_slot.lock() {
+        if let Some(system) = guard.as_ref() {
+            if let Err(e) = reconcile_children_on_startup(system, db, &root_id).await {
+                eprintln!("[restart] child reconciliation failed: {e}");
+            }
+        }
+    }
+    // Budget supervisor for the process lifetime. `spawn_local` (not
+    // `spawn`): `LaunchingSystem` is !Send (Rc registry), and the
+    // router itself is already a local task, so Session::start
+    // already requires a LocalSet context.
+    let slot = system_slot.clone();
+    let db_clone = db.clone();
+    let budget = config.budget.clone();
+    tokio::task::spawn_local(async move {
+        supervisor_loop(slot, db_clone, active_root, budget).await;
+    });
+    spawn_stop_child_control_task(system_slot.clone(), stop_rx);
 }
