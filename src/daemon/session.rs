@@ -58,6 +58,7 @@ struct HubInner {
 pub struct SessionHub {
     inner: Mutex<HubInner>,
     ready: Condvar,
+    stopping: tokio::sync::Notify,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -72,6 +73,7 @@ impl SessionHub {
                 seq: 0,
             }),
             ready: Condvar::new(),
+            stopping: tokio::sync::Notify::new(),
             turn_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -222,6 +224,8 @@ impl SessionHub {
         g.closed = true;
         g.decision = g.decision.or(Some(false));
         self.ready.notify_all();
+        // One serialized turn, possibly spawned but not yet polled.
+        self.stopping.notify_one();
     }
 }
 
@@ -477,16 +481,16 @@ impl Actor {
                     self.interrupt.store(false, Ordering::SeqCst);
                     hub.turn_active.store(false, Ordering::SeqCst);
                     self.session = res.and_then(Result::ok).flatten();
+                    // No client needs a final model-catalog lookup during teardown.
+                    if self.shutting_down {
+                        break;
+                    }
                     if self.session.is_none() {
                         fail_queued(&mut self.queued, AttachError::Unavailable);
                     }
                     if let Some(s) = &self.session {
                         let snap = build_snapshot(s, false).await;
                         hub.send_snapshot(snap.map_err(|error| snapshot_error(&error)));
-                    }
-                    if self.shutting_down && self.session.is_some() {
-                        if let Some(s) = self.session.take() { s.shutdown().await; }
-                        break;
                     }
                 }
             }
@@ -722,8 +726,32 @@ fn start_turn(
         return Err(AttachError::Unavailable);
     };
     hub.turn_active.store(true, Ordering::SeqCst);
+    let hub = hub.clone();
     *turn = Some(tokio::task::spawn_local(async move {
-        session.send_tui_turn(&prompt).await;
+        let slot = session.system_slot.clone();
+        let db = session.db.clone();
+        let root = session.thread_id();
+        // A missing terminal event can outlive the driver that produced it.
+        // Only at shutdown, stop waiting for presentation once work is quiet.
+        // Return the session for normal shutdown and history flush; never abort
+        // the driver, detach the engine thread or synthesize a successful turn.
+        tokio::select! {
+            biased;
+            () = session.send_tui_turn(&prompt) => {},
+            () = async {
+                hub.stopping.notified().await;
+                loop {
+                    // Give the router a chance to pick up just-submitted input.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let idle = slot.try_lock().is_ok_and(|guard| {
+                        guard.as_ref().is_some_and(|system| system.is_idle())
+                    });
+                    if idle && db.open_children_of_root(&root).is_ok_and(|rows| rows.is_empty()) {
+                        break;
+                    }
+                }
+            } => {},
+        }
         Some(session)
     }));
     Ok(())

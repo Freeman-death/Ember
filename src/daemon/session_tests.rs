@@ -3,6 +3,65 @@
 
 use super::*;
 
+#[tokio::test]
+async fn shutdown_joins_idle_driver_without_a_terminal_event() {
+    use crate::daemon::runtime::EngineCommand;
+    use infinity_agent_core::system::AgentEvent;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let config = crate::config::AppConfig {
+                data_dir: dir.path().into(),
+                db_path: dir.path().join("ember.db"),
+                workspace: dir.path().join("ws"),
+                user_skills_dir: dir.path().join("skills"),
+                fake_model: true,
+                permission_mode: "deny".into(),
+                settings: Default::default(),
+                budget: Default::default(),
+            };
+            let approver = Arc::new(crate::approver::PolicyApprover {
+                mode: "deny".into(),
+                audit_path: None,
+            });
+            let mut session = Session::start_for_tui(config, approver, None, None)
+                .await
+                .unwrap();
+            let slot = session.system_slot.clone();
+            // Keep the actor's stream open but consume the real driver's events
+            // separately, reproducing an absent terminal notification without a hook.
+            let (_keep_open, silent) = mpsc::unbounded_channel();
+            let mut events = std::mem::replace(&mut session.handle.events, silent);
+            let hub = Arc::new(SessionHub::new());
+            let mut actor = Actor::new(session);
+            start_turn(&mut actor.session, &mut actor.turn, &hub, "hello".into()).unwrap();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let task = tokio::task::spawn_local(actor.run(hub.clone(), rx));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !matches!(
+                    events.recv().await.unwrap(),
+                    AgentEvent::CompletionFinished { .. }
+                ) {}
+            })
+            .await
+            .expect("scripted driver finished");
+            assert!(hub.turn_active.load(Ordering::SeqCst));
+            let (reply, ack) = oneshot::channel();
+            tx.send(EngineCommand::Shutdown { reply }).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("shutdown must not wait on an idle driver's missing event")
+                .unwrap();
+            assert!(ack.await.is_err());
+            assert!(!hub.turn_active.load(Ordering::SeqCst));
+            assert!(slot.lock().unwrap().is_none(), "session shutdown must run");
+        })
+        .await;
+}
+
 #[test]
 fn start_turn_without_live_session_rejects_instead_of_acking() {
     let hub = Arc::new(SessionHub::new());
