@@ -1,0 +1,6 @@
+ember-0.3.0-rc1-macos-arm64.tar.gz: OK
+954b4fc121f4f64efd94592e2f8f5eb6f5fddd3d2cf13233f33958941ebc4723  ember-0.3.0-rc1-macos-arm64.tar.gz
+3feeb395457d76a97f2e584bb6fba917ae3d20b4b98656c64abe9a167b300555  ember
+ember 0.3.0-rc1
+4f7285945b0eb48a383b61215aeedc74141cde85aac8765f72ecbbd46568818b  ../w3/scripts/rc_soak.py
+9813395c251143fae976290ec6875323689cbf2031a65bced3c78c06699f5b13  ../w3/scripts/test_rc_soak.py

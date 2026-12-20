@@ -1,0 +1,4 @@
+{"utc": "2026-12-20T19:12:25.457026+00:00", "enqueued": 128, "total": 128}
+{"utc": "2026-12-20T19:12:26.458071+00:00", "rss": 15335424, "threads": 4, "fds": 23, "cpu": "0:00.24", "cpu_ns": 240000000, "pending": 0, "claimed": 0, "done": 128}
+{"utc": "2026-12-20T19:12:26.458199+00:00", "method": "SIGTERM", "before": {"pending": 0, "claimed": 0, "done": 128}, "deadline_s": 30}
+{"utc": "2026-12-20T19:12:26.466414+00:00", "method": "SIGTERM", "exit": 0, "seconds": 0.0077596250048372895, "clean": true}
