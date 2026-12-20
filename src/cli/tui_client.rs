@@ -20,6 +20,7 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 use super::tui_driver::{lock_app, spawn_ui_thread, FrameApp, SharedApp, UiFrameCtx};
 
@@ -134,6 +135,27 @@ fn turn_deadline() -> Duration {
         .unwrap_or(DEFAULT_TURN_DEADLINE)
 }
 
+/// Send one prompt and arm the watchdog **only** if the daemon accepted it: a
+/// rejected prompt is answered with its own terminal event, and arming there
+/// would report the same turn twice.
+fn send_prompt(
+    prompt: &str,
+    ui_tx: &std::sync::mpsc::Sender<ember::tui::UiEvent>,
+    watchdog: &TurnWatchdog,
+    send: impl FnOnce(&str) -> Result<(), String>,
+) {
+    match send(prompt) {
+        Ok(()) => {
+            watchdog.arm(turn_deadline());
+        }
+        Err(error) => {
+            let _ = ui_tx.send(ember::tui::UiEvent::TurnFailed(format!(
+                "Could not send the prompt. {error}"
+            )));
+        }
+    }
+}
+
 /// Client-side watchdog for one accepted turn.
 ///
 /// A turn must end with exactly one terminal event (`TurnFinished`,
@@ -145,41 +167,80 @@ fn turn_deadline() -> Duration {
 struct TurnWatchdog {
     /// Absolute deadline in nanos after `epoch`; `0` means no turn in flight.
     deadline: AtomicU64,
+    /// Bumped by every arm. A terminal event only disarms the turn it belongs
+    /// to, so a late event from an already-reported turn cannot silently remove
+    /// the bound from the turn that replaced it.
+    generation: AtomicU64,
     epoch: Instant,
+    /// Wakes the bridge when a turn is armed, so a turn that produces no event
+    /// at all is still bounded.
+    armed: Notify,
 }
 
 impl TurnWatchdog {
     fn new() -> Self {
         Self {
             deadline: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             epoch: Instant::now(),
+            armed: Notify::new(),
         }
     }
 
-    /// Arm for one turn. A later call replaces the previous deadline.
-    fn arm(&self, budget: Duration) {
+    /// Arm for one turn, returning its generation. A later call replaces the
+    /// previous deadline with a new generation.
+    fn arm(&self, budget: Duration) -> u64 {
         let nanos = budget.as_nanos().min(u128::from(u64::MAX)) as u64;
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.deadline.store(nanos.max(1), Ordering::SeqCst);
+        self.armed.notify_one();
+        generation
     }
 
-    /// A terminal event arrived: nothing to watch.
-    fn clear(&self) {
-        self.deadline.store(0, Ordering::SeqCst);
+    /// A terminal event belonging to `generation` arrived: nothing to watch.
+    /// An event from an older turn is ignored.
+    fn clear_if(&self, generation: u64) {
+        if self.generation.load(Ordering::SeqCst) == generation {
+            self.deadline.store(0, Ordering::SeqCst);
+        }
     }
 
-    /// Time left before this turn is treated as lost.
-    fn remaining(&self) -> Option<Duration> {
+    /// The armed turn's generation and the time left before it is lost.
+    fn snapshot(&self) -> Option<(u64, Duration)> {
         let nanos = self.deadline.load(Ordering::SeqCst);
         if nanos == 0 {
             return None;
         }
         let deadline = self.epoch + Duration::from_nanos(nanos);
-        Some(deadline.saturating_duration_since(Instant::now()))
+        Some((
+            self.generation.load(Ordering::SeqCst),
+            deadline.saturating_duration_since(Instant::now()),
+        ))
+    }
+
+    /// Time left before this turn is treated as lost. Test-facing: the bridge
+    /// uses [`Self::snapshot`] so it also learns the generation.
+    #[cfg(test)]
+    fn remaining(&self) -> Option<Duration> {
+        self.snapshot().map(|(_, left)| left)
+    }
+
+    /// Resolve when a turn is armed, so the bridge can stop parking in an
+    /// unbounded `recv` when a prompt is accepted. `Notify` keeps a permit, so
+    /// an arm that lands before this is awaited is not lost.
+    ///
+    /// This always awaits: returning early when a deadline is visible would let
+    /// the caller spin if its own view of the deadline disagreed.
+    async fn wait_armed(&self) {
+        self.armed.notified().await;
     }
 
     /// Consume the expiry. Returns `true` at most once per armed turn, so one
     /// turn can never report two failures.
-    fn take_expiry(&self) -> bool {
+    fn take_expiry(&self, generation: u64) -> bool {
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
         self.deadline.swap(0, Ordering::SeqCst) != 0
     }
 }
@@ -275,6 +336,71 @@ fn build_app(snapshot: &SessionSnapshot) -> SharedApp {
     FrameApp::shared(app)
 }
 
+/// One step of the event bridge.
+enum BridgeStep {
+    /// The next session event (boxed: it is much larger than the alternatives),
+    /// with the generation of the turn it arrived under.
+    Event {
+        event: Box<ember::daemon::client::SessionEvent>,
+        generation: u64,
+    },
+    /// An armed turn produced no terminal event within its bound.
+    TurnLost,
+    /// The session stream ended, and whether a turn was still armed.
+    Closed { armed: bool },
+}
+
+/// Wait for the next session event, bounded by the turn watchdog while a turn
+/// is in flight. Without an armed turn there is nothing to time out on.
+async fn bridge_step(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<ember::daemon::client::SessionEvent>,
+    watchdog: &TurnWatchdog,
+) -> BridgeStep {
+    loop {
+        match watchdog.snapshot() {
+            Some((generation, left)) => match tokio::time::timeout(left, events.recv()).await {
+                Ok(received) => return event_or_closed(received, generation),
+                Err(_elapsed) => {
+                    if watchdog.take_expiry(generation) {
+                        return BridgeStep::TurnLost;
+                    }
+                    // Already reported for this turn; nothing is armed now, so
+                    // the next iteration waits without a bound.
+                    continue;
+                }
+            },
+            None => {
+                // Nothing armed. Wait for an event *or* for a turn to be armed:
+                // parking only in `recv` would leave a prompt that produces no
+                // event at all unbounded, which is the case this bound exists
+                // for.
+                let received = tokio::select! {
+                    received = events.recv() => received,
+                    () = watchdog.wait_armed() => continue,
+                };
+                return event_or_closed(received, 0);
+            }
+        }
+    }
+}
+
+/// Classify a `recv` result. `generation` is the armed turn the wait belonged
+/// to, or `0` when no turn was armed.
+fn event_or_closed(
+    received: Option<ember::daemon::client::SessionEvent>,
+    generation: u64,
+) -> BridgeStep {
+    match received {
+        Some(event) => BridgeStep::Event {
+            event: Box::new(event),
+            generation,
+        },
+        None => BridgeStep::Closed {
+            armed: generation != 0,
+        },
+    }
+}
+
 fn spawn_event_bridge(
     mut client: SessionClient,
     app: SharedApp,
@@ -285,29 +411,32 @@ fn spawn_event_bridge(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            // While a turn is in flight the wait is bounded by the watchdog.
-            // Without a turn there is nothing to time out on.
-            let received = match watchdog.remaining() {
-                Some(left) => match tokio::time::timeout(left, client.events.recv()).await {
-                    Ok(received) => received,
-                    Err(_elapsed) => {
-                        // An accepted turn ended without telling us how: say so
-                        // exactly once instead of waiting forever.
-                        if watchdog.take_expiry() {
-                            let _ = ui_tx.send(ember::tui::UiEvent::TurnFailed(
-                                NO_TERMINAL_EVENT.to_string(),
-                            ));
-                        }
-                        continue;
+            let (ev, generation) = match bridge_step(&mut client.events, &watchdog).await {
+                BridgeStep::Event { event, generation } => (*event, generation),
+                BridgeStep::TurnLost => {
+                    // An accepted turn ended without telling us how: say so
+                    // exactly once instead of waiting forever.
+                    let _ = ui_tx.send(ember::tui::UiEvent::TurnFailed(
+                        NO_TERMINAL_EVENT.to_string(),
+                    ));
+                    continue;
+                }
+                BridgeStep::Closed { armed } => {
+                    // The stream died with a turn still in flight: that turn
+                    // ends here, once, instead of spinning forever.
+                    if armed {
+                        let _ = ui_tx.send(ember::tui::UiEvent::TurnFailed(
+                            NO_TERMINAL_EVENT.to_string(),
+                        ));
                     }
-                },
-                None => client.events.recv().await,
+                    break;
+                }
             };
-            let Some(ev) = received else { break };
             match ev {
                 ember::daemon::client::SessionEvent::Ui(e) => {
                     if is_terminal(&e) {
-                        watchdog.clear();
+                        // Only the turn this event belongs to is disarmed.
+                        watchdog.clear_if(generation);
                     }
                     let _ = ui_tx.send(e);
                 }
@@ -325,7 +454,7 @@ fn spawn_event_bridge(
                     // A rejected prompt is answered with a terminal event
                     // below, so the watchdog must not fire after it.
                     if matches!(command, ember::daemon::client::SessionCommandKind::Prompt) {
-                        watchdog.clear();
+                        watchdog.clear_if(generation);
                     }
                     bridge_error(&ui_tx, command, code, &message);
                 }
@@ -377,15 +506,9 @@ async fn drive_effects(
                 let Some(eff) = eff else { break };
                 match eff {
                     Effect::SendPrompt(prompt) => {
-                        if let Err(e) = handle.prompt(&prompt) {
-                            let _ = ui_tx.send(ember::tui::UiEvent::TurnFailed(format!(
-                                "Could not send the prompt. {e}"
-                            )));
-                        } else {
-                            // Accepted: the daemon owes us exactly one terminal
-                            // event for this turn.
-                            watchdog.arm(turn_deadline());
-                        }
+                        send_prompt(&prompt, ui_tx, watchdog, |text| {
+                            handle.prompt(text).map_err(|error| error.to_string())
+                        });
                     }
                     Effect::Interrupt => {
                         let _ = handle.interrupt();
@@ -411,23 +534,23 @@ async fn drive_effects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ember::daemon::client::SessionEvent;
     use ember::tui::UiEvent;
+    use std::sync::Arc;
 
     /// Nothing is watched before a prompt is accepted.
     #[test]
     fn watchdog_is_idle_until_a_turn_is_armed() {
         let watchdog = TurnWatchdog::new();
         assert!(watchdog.remaining().is_none());
-        assert!(!watchdog.take_expiry());
+        assert!(!watchdog.take_expiry(0));
     }
 
-    /// The whole point of the fallback: an accepted turn that never reports how
-    /// it ended becomes one explicit failure instead of an unbounded wait, and
-    /// one turn can never report two.
+    /// An armed turn with no terminal event expires, fires once, and disarms.
     #[tokio::test]
     async fn an_accepted_turn_without_a_terminal_event_expires_exactly_once() {
         let watchdog = TurnWatchdog::new();
-        watchdog.arm(Duration::from_millis(30));
+        let generation = watchdog.arm(Duration::from_millis(30));
         let left = watchdog.remaining().expect("armed");
         assert!(
             tokio::time::timeout(left, std::future::pending::<()>())
@@ -435,16 +558,59 @@ mod tests {
                 .is_err(),
             "the armed turn must be able to expire"
         );
-        assert!(watchdog.take_expiry(), "the expiry must fire");
         assert!(
-            !watchdog.take_expiry(),
+            watchdog.take_expiry(generation),
+            "the expiry must fire for its own turn"
+        );
+        assert!(
+            !watchdog.take_expiry(generation),
             "one turn must not report two failures"
         );
         assert!(watchdog.remaining().is_none(), "expiry must disarm");
     }
 
-    /// A terminal event of any kind disarms the watchdog, so a healthy turn is
-    /// never reported as lost.
+    /// A turn that produces **no event at all** is the case #138 describes, and
+    /// it is only bounded if arming wakes the bridge out of its unbounded wait.
+    #[tokio::test]
+    async fn an_accepted_turn_that_produces_no_event_at_all_is_still_bounded() {
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watchdog = Arc::new(TurnWatchdog::new());
+        // The bridge is already parked with nothing armed, as it is when the TUI
+        // sits idle.
+        let bridge = {
+            let watchdog = Arc::clone(&watchdog);
+            tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(2), bridge_step(&mut rx, &watchdog)).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A prompt is accepted, and the daemon then says nothing at all.
+        watchdog.arm(Duration::from_millis(30));
+        let step = bridge.await.expect("bridge task must not panic");
+        assert!(
+            matches!(step, Ok(BridgeStep::TurnLost)),
+            "an accepted turn that never emits an event must still be bounded"
+        );
+    }
+
+    /// A terminal event only disarms the turn it belongs to: a late event from
+    /// an already-reported turn must not remove the bound from its successor.
+    #[test]
+    fn a_stale_terminal_event_cannot_disarm_the_next_turn() {
+        let watchdog = TurnWatchdog::new();
+        let first = watchdog.arm(Duration::from_millis(20));
+        assert!(watchdog.take_expiry(first), "the first turn expires");
+        let second = watchdog.arm(Duration::from_secs(60));
+        watchdog.clear_if(first);
+        assert!(
+            watchdog.remaining().is_some(),
+            "a stale terminal event must not disarm the next turn"
+        );
+        watchdog.clear_if(second);
+        assert!(watchdog.remaining().is_none(), "its own event disarms it");
+    }
+
+    /// Every terminal event disarms its turn; mid-turn events do not.
     #[test]
     fn every_terminal_event_disarms_the_watchdog() {
         for terminal in [
@@ -454,11 +620,14 @@ mod tests {
         ] {
             assert!(is_terminal(&terminal), "{terminal:?} must end a turn");
             let watchdog = TurnWatchdog::new();
-            watchdog.arm(Duration::from_secs(60));
+            let generation = watchdog.arm(Duration::from_secs(60));
             assert!(watchdog.remaining().is_some());
-            watchdog.clear();
+            watchdog.clear_if(generation);
             assert!(watchdog.remaining().is_none());
-            assert!(!watchdog.take_expiry(), "{terminal:?} must not be reported");
+            assert!(
+                !watchdog.take_expiry(generation),
+                "{terminal:?} must not be reported"
+            );
         }
         for middle in [
             UiEvent::TextDelta("fixture".into()),
@@ -483,5 +652,87 @@ mod tests {
         assert_eq!(clamp_deadline(u64::MAX), MAX_TURN_DEADLINE);
         assert!(MIN_TURN_DEADLINE < DEFAULT_TURN_DEADLINE);
         assert!(DEFAULT_TURN_DEADLINE < MAX_TURN_DEADLINE);
+    }
+
+    /// The fallback must work through the bridge, not only inside the helper: a
+    /// turn that produces a mid-turn event and then no terminal event has to be
+    /// reported once, and only once. Both steps are bounded so a regression
+    /// fails fast instead of hanging the suite.
+    #[tokio::test]
+    async fn a_turn_that_loses_its_terminal_event_reports_it_through_the_bridge() {
+        let step = Duration::from_secs(2);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watchdog = TurnWatchdog::new();
+        tx.send(SessionEvent::Ui(UiEvent::TextDelta("fixture".into())))
+            .unwrap();
+        watchdog.arm(Duration::from_millis(30));
+        let first = tokio::time::timeout(step, bridge_step(&mut rx, &watchdog)).await;
+        assert!(
+            matches!(
+                first,
+                Ok(BridgeStep::Event { ref event, .. })
+                    if matches!(**event, SessionEvent::Ui(UiEvent::TextDelta(_)))
+            ),
+            "the mid-turn event must be delivered first"
+        );
+        let lost = tokio::time::timeout(step, bridge_step(&mut rx, &watchdog)).await;
+        assert!(
+            matches!(lost, Ok(BridgeStep::TurnLost)),
+            "a turn with no terminal event must be reported, not waited on"
+        );
+        assert!(
+            watchdog.remaining().is_none(),
+            "reporting the loss must disarm the watchdog"
+        );
+        drop(tx);
+        let closed = tokio::time::timeout(step, bridge_step(&mut rx, &watchdog)).await;
+        assert!(
+            matches!(closed, Ok(BridgeStep::Closed { armed: false })),
+            "a reported turn must not be reported again"
+        );
+    }
+
+    /// A stream that dies mid-turn also ends that turn, once.
+    #[tokio::test]
+    async fn closing_the_stream_with_an_armed_turn_reports_it() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watchdog = TurnWatchdog::new();
+        watchdog.arm(Duration::from_secs(60));
+        drop(tx);
+        let closed =
+            tokio::time::timeout(Duration::from_secs(2), bridge_step(&mut rx, &watchdog)).await;
+        assert!(
+            matches!(closed, Ok(BridgeStep::Closed { armed: true })),
+            "a stream that closes with a turn in flight must report that turn"
+        );
+    }
+
+    /// The watchdog is armed on acceptance only: a prompt the daemon never took
+    /// already gets its own failure, so arming there would report it twice.
+    #[test]
+    fn the_watchdog_is_armed_only_when_the_prompt_was_accepted() {
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let watchdog = TurnWatchdog::new();
+        send_prompt("fixture", &ui_tx, &watchdog, |_| Ok(()));
+        assert!(
+            watchdog.remaining().is_some(),
+            "an accepted prompt must arm the watchdog"
+        );
+        assert!(
+            ui_rx.try_recv().is_err(),
+            "an accepted prompt must not report a failure"
+        );
+
+        let watchdog = TurnWatchdog::new();
+        send_prompt("fixture", &ui_tx, &watchdog, |_| Err("fixture".into()));
+        assert!(
+            watchdog.remaining().is_none(),
+            "a rejected prompt must not arm the watchdog"
+        );
+        let reported = ui_rx.try_recv();
+        assert!(
+            matches!(&reported, Ok(UiEvent::TurnFailed(message)) if message.contains("fixture")),
+            "a rejected prompt must report one failure, got {reported:?}"
+        );
     }
 }
