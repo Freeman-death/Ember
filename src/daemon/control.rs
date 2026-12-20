@@ -325,8 +325,17 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
     let writer: crate::daemon::session::ConnWriter =
         Arc::new(Mutex::new(BufWriter::new(write_half)));
     let mut attached: Option<crate::daemon::session::Attached> = None;
+    let health = crate::daemon::session::ConnHealth::default();
     loop {
-        let line = match transport::read_line(&mut reader, MAX_REQUEST_BYTES).await {
+        // A frame that could not be published whole (a stalled peer, a write
+        // timeout) marks the connection dead: stop here instead of holding a
+        // connection slot until the peer decides to leave.
+        let read = tokio::select! {
+            biased;
+            () = health.wait_dead() => break,
+            read = transport::read_line(&mut reader, MAX_REQUEST_BYTES) => read,
+        };
+        let line = match read {
             Ok(None) => break,
             Ok(Some(bytes)) => bytes,
             Err(LineError::TooLarge) => {
@@ -367,9 +376,16 @@ async fn handle_connection(stream: UnixStream, state: Arc<ControlState>) {
                 continue;
             }
         };
-        if handle_request_line(text.trim_end(), &mut reader, &writer, &state, &mut attached)
-            .await
-            .is_err()
+        if handle_request_line(
+            text.trim_end(),
+            &mut reader,
+            &writer,
+            &state,
+            &mut attached,
+            &health,
+        )
+        .await
+        .is_err()
         {
             break;
         }
@@ -387,6 +403,7 @@ async fn handle_request_line(
     writer: &crate::daemon::session::ConnWriter,
     state: &Arc<ControlState>,
     attached: &mut Option<crate::daemon::session::Attached>,
+    health: &crate::daemon::session::ConnHealth,
 ) -> io::Result<()> {
     match protocol::parse_request(text) {
         Ok(env) if is_session_request(&env.cmd) => {
@@ -398,6 +415,7 @@ async fn handle_request_line(
                         hub,
                         writer.clone(),
                         attached,
+                        health,
                     )
                     .await
                 }

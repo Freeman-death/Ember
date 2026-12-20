@@ -5,8 +5,36 @@ use super::protocol::{ErrorCode, ResponseEnvelope, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
+
+/// Bound on publishing one logical frame on a control connection. A peer
+/// that stops draining its socket must not pin a connection slot (or a
+/// session forwarder) indefinitely.
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Ceiling for the `EMBER_WRITE_TIMEOUT_MS` override. Without it a large
+/// value would silently restore the unbounded write this bound exists to
+/// remove.
+pub(super) const MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The effective write bound for one whole logical frame. `EMBER_WRITE_TIMEOUT_MS`
+/// is an operational knob (the same shape as `EMBER_DAEMON_DRAIN_SECS`); it
+/// defaults to [`WRITE_TIMEOUT`] and is clamped to `1 ms ..= MAX_WRITE_TIMEOUT`.
+/// It bounds the transfer of a frame, not idle time between frames.
+pub(super) fn write_timeout() -> Duration {
+    static RESOLVED: OnceLock<Duration> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+        std::env::var("EMBER_WRITE_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|ms| Duration::from_millis(ms).clamp(Duration::from_millis(1), MAX_WRITE_TIMEOUT))
+            .unwrap_or(WRITE_TIMEOUT)
+    })
+}
 
 pub(super) const MAX_RESPONSE_LINE_BYTES: usize = 128 * 1024;
 pub(super) const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -116,6 +144,20 @@ pub(super) async fn write_response<W: AsyncWrite + Unpin>(
     write_payload(writer, frame.v, &frame.id, frame).await
 }
 
+/// Write a complete logical response under one connection lock, unless
+/// `stopped` is already set. The check happens while the connection lock
+/// is held, so it is totally ordered with every other frame: once a
+/// detach has set the flag, no forwarder frame can follow the
+/// acknowledgement on the wire. Stopping cooperatively this way is what
+/// keeps a logical frame from being cut in half.
+pub(super) async fn write_response_unless_stopped<W: AsyncWrite + Unpin>(
+    writer: &Mutex<W>,
+    frame: &ResponseEnvelope,
+    stopped: &AtomicBool,
+) -> io::Result<Option<bool>> {
+    write_payload_gated(writer, frame.v, &frame.id, frame, stopped).await
+}
+
 pub(super) async fn write_reply<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &Mutex<W>,
     id: &str,
@@ -151,6 +193,50 @@ async fn write_payload<W: AsyncWrite + Unpin, T: Serialize>(
     id: &str,
     frame: &T,
 ) -> io::Result<bool> {
+    write_payload_inner(writer, v, id, frame, None)
+        .await
+        .map(|sent| sent.unwrap_or(false))
+}
+
+async fn write_payload_gated<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &Mutex<W>,
+    v: u32,
+    id: &str,
+    frame: &T,
+    stopped: &AtomicBool,
+) -> io::Result<Option<bool>> {
+    write_payload_inner(writer, v, id, frame, Some(stopped)).await
+}
+
+/// Encode first, then publish the whole frame under the connection lock.
+/// `None` means the connection had already been stopped, so not a single
+/// byte of this frame went out.
+async fn write_payload_inner<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &Mutex<W>,
+    v: u32,
+    id: &str,
+    frame: &T,
+    stopped: Option<&AtomicBool>,
+) -> io::Result<Option<bool>> {
+    write_payload_with(writer, v, id, frame, stopped, write_timeout()).await
+}
+
+/// Encode, then publish the whole frame under the connection lock within
+/// `timeout`.
+///
+/// `Ok(None)` means the connection was already stopped, so not one byte of
+/// this frame went out. Any error — including [`io::ErrorKind::TimedOut`] —
+/// means the frame may be partly on the wire, so the write half is shut down
+/// before returning: the peer sees EOF instead of a stream that silently
+/// desynchronises, and no later frame can be appended to a partial line.
+async fn write_payload_with<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &Mutex<W>,
+    v: u32,
+    id: &str,
+    frame: &T,
+    stopped: Option<&AtomicBool>,
+    timeout: Duration,
+) -> io::Result<Option<bool>> {
     let mut encoded = BoundedBytes::new(MAX_RESPONSE_BYTES);
     let accepted = match serde_json::to_writer(&mut encoded, frame) {
         Ok(()) => true,
@@ -162,13 +248,43 @@ async fn write_payload<W: AsyncWrite + Unpin, T: Serialize>(
         Err(err) => return Err(encode_error(err)),
     };
     let mut writer = writer.lock().await;
-    if encoded.bytes.len() <= MAX_RESPONSE_LINE_BYTES {
-        write_line(&mut *writer, &encoded.bytes).await?;
-    } else {
-        write_chunks(&mut *writer, v, id, &encoded.bytes).await?;
+    if stopped.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+        return Ok(None);
     }
-    writer.flush().await?;
-    Ok(accepted)
+    let chunked = encoded.bytes.len() > MAX_RESPONSE_LINE_BYTES;
+    if !chunked {
+        // Frame and terminator travel as one write, so a partial write can
+        // never be a complete line missing only its newline.
+        encoded.bytes.push(b'\n');
+    }
+    let published = tokio::time::timeout(timeout, async {
+        let written = if chunked {
+            write_chunks(&mut *writer, v, id, &encoded.bytes).await
+        } else {
+            writer.write_all(&encoded.bytes).await
+        };
+        match written {
+            Ok(()) => writer.flush().await,
+            Err(err) => Err(err),
+        }
+    })
+    .await;
+    let outcome = match published {
+        Ok(Ok(())) => Ok(Some(accepted)),
+        Ok(Err(err)) => Err(err),
+        Err(_elapsed) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "control write timed out",
+        )),
+    };
+    if outcome.is_err() {
+        // Fail closed: this frame may be truncated on the wire. The shutdown
+        // flushes first, which is the very write that just timed out, so it
+        // must be bounded as well - otherwise this task (and the lock) hangs
+        // exactly like the write it is reacting to.
+        let _ = tokio::time::timeout(timeout, writer.shutdown()).await;
+    }
+    outcome
 }
 
 /// On a command or attach path, close after publishing the typed error so
@@ -316,6 +432,7 @@ mod tests {
     use super::super::protocol::{Response, MAX_REQUEST_BYTES};
     use super::*;
     use tokio::io::BufReader;
+    use tokio::sync::{oneshot, Notify};
 
     #[tokio::test]
     async fn line_limit_checks_terminator_before_accepting_or_growing() {
@@ -410,5 +527,257 @@ mod tests {
             }
         ));
         assert!(reader.is_empty());
+    }
+
+    /// A detach stops the forwarder before it acknowledges. Two properties
+    /// matter, and both are exercised here against a writer that suspends
+    /// mid-frame:
+    /// * the frame already in flight finishes whole, never cut in half
+    ///   (which is what aborting the forwarder used to do);
+    /// * a frame still queued when the stop arrived publishes nothing at
+    ///   all, because the flag is re-checked under the connection lock.
+    #[tokio::test]
+    async fn stop_while_a_frame_is_on_the_wire_truncates_nothing() {
+        use std::future::Future as _;
+        use std::pin::Pin;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use std::task::{Context, Poll};
+
+        /// Accepts a few bytes per poll and holds the first frame until the
+        /// gate opens, so the test can act while it is genuinely in flight.
+        struct Gated {
+            written: StdArc<StdMutex<Vec<u8>>>,
+            gate: Option<Pin<Box<oneshot::Receiver<()>>>>,
+            started: StdArc<Notify>,
+        }
+        impl AsyncWrite for Gated {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if let Some(gate) = self.gate.as_mut() {
+                    match gate.as_mut().poll(cx) {
+                        Poll::Ready(_) => self.gate = None,
+                        Poll::Pending => {
+                            self.started.notify_one();
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                // Short writes on purpose: the frame spans several polls.
+                let n = buf.len().min(100);
+                self.written.lock().unwrap().extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let written = StdArc::new(StdMutex::new(Vec::new()));
+        let (open_gate, gate) = oneshot::channel();
+        let started = StdArc::new(Notify::new());
+        let writer = StdArc::new(Mutex::new(Gated {
+            written: StdArc::clone(&written),
+            gate: Some(Box::pin(gate)),
+            started: StdArc::clone(&started),
+        }));
+        let stop = StdArc::new(AtomicBool::new(false));
+        let in_flight =
+            ResponseEnvelope::reply("event", serde_json::json!({"data": "x".repeat(2_000)}));
+        let queued =
+            ResponseEnvelope::reply("event", serde_json::json!({"data": "y".repeat(2_000)}));
+
+        let first = {
+            let writer = StdArc::clone(&writer);
+            let stop = StdArc::clone(&stop);
+            let frame = in_flight.clone();
+            tokio::spawn(async move { write_response_unless_stopped(&writer, &frame, &stop).await })
+        };
+        started.notified().await; // mid-frame, connection lock held
+        let second = {
+            let writer = StdArc::clone(&writer);
+            let stop = StdArc::clone(&stop);
+            tokio::spawn(
+                async move { write_response_unless_stopped(&writer, &queued, &stop).await },
+            )
+        };
+        // The detach lands while the first frame is on the wire.
+        stop.store(true, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = open_gate.send(());
+
+        assert_eq!(
+            first.await.expect("join").expect("in-flight write"),
+            Some(true),
+            "the frame that was already on the wire must finish"
+        );
+        assert_eq!(
+            second.await.expect("join").expect("queued write"),
+            None,
+            "a frame queued behind the stop must publish nothing"
+        );
+        let bytes = written.lock().unwrap().clone();
+        assert_eq!(
+            bytes.last(),
+            Some(&b'\n'),
+            "the frame was left unterminated"
+        );
+        let mut reader = BufReader::new(bytes.as_slice());
+        assert_eq!(read_response(&mut reader).await.unwrap(), in_flight);
+        assert!(
+            reader.buffer().is_empty(),
+            "a frame written after the stop reached the wire"
+        );
+    }
+
+    /// A writer that accepts `budget` bytes and then never drains again.
+    struct Stalled {
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        shut_down: std::sync::Arc<std::sync::Mutex<bool>>,
+        budget: usize,
+        /// When set, the fail-closed shutdown's flush stalls too.
+        stall_shutdown: bool,
+    }
+    impl Stalled {
+        fn new(budget: usize) -> std::sync::Arc<Mutex<Self>> {
+            Self::with_shutdown(budget, false)
+        }
+        fn with_shutdown(budget: usize, stall_shutdown: bool) -> std::sync::Arc<Mutex<Self>> {
+            std::sync::Arc::new(Mutex::new(Stalled {
+                written: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                shut_down: std::sync::Arc::new(std::sync::Mutex::new(false)),
+                budget,
+                stall_shutdown,
+            }))
+        }
+    }
+    impl AsyncWrite for Stalled {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let me = self.get_mut();
+            let n = buf.len().min(me.budget);
+            if n == 0 {
+                // The peer stopped draining: no wake-up will ever come.
+                return std::task::Poll::Pending;
+            }
+            me.written.lock().unwrap().extend_from_slice(&buf[..n]);
+            me.budget -= n;
+            std::task::Poll::Ready(Ok(n))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if self.stall_shutdown {
+                // The flush inside shutdown() is the write that just timed out.
+                return std::task::Poll::Pending;
+            }
+            *self.shut_down.lock().unwrap() = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A peer that never drains must not pin the connection: the write is
+    /// bounded, reports a distinguishable `TimedOut`, and the write half is
+    /// shut down so the peer sees EOF instead of a stream that later
+    /// resynchronises onto a truncated line.
+    #[tokio::test]
+    async fn stalled_peer_times_out_and_closes_the_write_half() {
+        let writer = Stalled::new(0);
+        let frame = ResponseEnvelope::reply("event", serde_json::json!({"data": "x".repeat(500)}));
+        let err = write_payload_with(
+            &writer,
+            PROTOCOL_VERSION,
+            "event",
+            &frame,
+            None,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a stalled peer must not be able to block a write forever");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "control write timed out");
+        let guard = writer.lock().await;
+        assert!(
+            *guard.shut_down.lock().unwrap(),
+            "a failed write must close the write half"
+        );
+        assert!(
+            guard.written.lock().unwrap().is_empty(),
+            "bytes reached the peer"
+        );
+    }
+
+    /// A write that has already accepted part of the frame must not be
+    /// allowed to continue onto the next frame: it times out, the partial
+    /// prefix has no terminator, and the write half is closed.
+    #[tokio::test]
+    async fn partial_write_times_out_without_a_terminator() {
+        let writer = Stalled::new(50);
+        let frame =
+            ResponseEnvelope::reply("event", serde_json::json!({"data": "x".repeat(4_000)}));
+        let err = write_payload_with(
+            &writer,
+            PROTOCOL_VERSION,
+            "event",
+            &frame,
+            None,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a partial write must not be reported as success");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let guard = writer.lock().await;
+        let written = guard.written.lock().unwrap().clone();
+        assert_eq!(written.len(), 50, "unexpected prefix length");
+        assert!(
+            !written.contains(&b'\n'),
+            "a truncated prefix must not carry a terminator"
+        );
+        assert!(
+            *guard.shut_down.lock().unwrap(),
+            "a partial write must close the write half"
+        );
+    }
+
+    /// The fail-closed shutdown flushes what the timed-out write left behind,
+    /// so with a peer that stalls that flush too it can never complete. It must
+    /// still return: an unbounded shutdown would hold the writer lock and the
+    /// task forever, which is exactly the hang the timeout exists to remove.
+    #[tokio::test]
+    async fn fail_closed_shutdown_is_bounded_when_the_flush_stalls() {
+        let writer = Stalled::with_shutdown(0, true);
+        let frame = ResponseEnvelope::reply("event", serde_json::json!({"data": "x".repeat(500)}));
+        let started = std::time::Instant::now();
+        let err = write_payload_with(
+            &writer,
+            PROTOCOL_VERSION,
+            "event",
+            &frame,
+            None,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a stalled peer must report a timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the fail-closed shutdown was not bounded: {:?}",
+            started.elapsed()
+        );
     }
 }

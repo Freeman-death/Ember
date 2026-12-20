@@ -744,7 +744,7 @@ pub fn attach_error_code(e: AttachError) -> ErrorCode {
 mod tests;
 
 pub use super::session_conn::{
-    detach_on_disconnect, dispatch_session, handle_session_request, Attached, ConnWriter,
-    DispatchOutcome,
+    detach_on_disconnect, dispatch_session, handle_session_request, Attached, ConnHealth,
+    ConnWriter, DispatchOutcome,
 };
 use super::snapshot::{build_snapshot, snapshot_error};
