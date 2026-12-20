@@ -1,6 +1,6 @@
 # Ember task roadmap — index
 
-[Release review and remaining audit gates](../releases/v0.3.0-review.md) · #31, #136, #138, #146 and #165 remain open. The v0.3.0 release candidate is `910139fa94` (tree `d013972324`).
+[Release review and remaining audit gates](../releases/v0.3.0-review.md) · #31, #136, #138, #146 and #165 remain open. The v0.3.0 release candidate is tag `v0.3.0-rc1` = commit `c6a1d9dbc3` (tree `003df360137`).
 
 The T-card roadmap (T00 quality hardening, then T01–T20 feature
 work) is tracked here. This index is the entry point referenced by
