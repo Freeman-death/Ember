@@ -242,8 +242,8 @@ cp "${BUILD_SRC}/README.md" "${STAGE_MACOS}/README.md"
 
 LINUX_TARBALL="${OUT_DIR}/ember-${VERSION}-linux-x86_64.tar.gz"
 MACOS_TARBALL="${OUT_DIR}/ember-${VERSION}-macos-arm64.tar.gz"
-tar -czf "$LINUX_TARBALL" -C "$STAGE_LINUX" ember README.md
-tar -czf "$MACOS_TARBALL" -C "$STAGE_MACOS" ember README.md
+bash "$HERE/archive.sh" "$LINUX_TARBALL" "$STAGE_LINUX"
+bash "$HERE/archive.sh" "$MACOS_TARBALL" "$STAGE_MACOS"
 
 # Checksums recorded with bare filenames so `shasum -a 256 -c` works in dist/.
 ( cd "$OUT_DIR" && sha256sum "$(basename "$LINUX_TARBALL")" > "$(basename "$LINUX_TARBALL").sha256" )

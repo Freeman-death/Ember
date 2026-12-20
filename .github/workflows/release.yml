@@ -176,7 +176,7 @@ jobs:
           cp README.md "$STAGE/README.md"
           chmod +x "$STAGE/ember"
           TARBALL="ember-${VERSION}-linux-x86_64.tar.gz"
-          tar -czf "$TARBALL" -C "$STAGE" ember README.md
+          bash scripts/release/archive.sh "$TARBALL" "$STAGE"
           sha256sum "$TARBALL" > "${TARBALL}.sha256"
           cat "${TARBALL}.sha256"
           ls -l "$TARBALL" "${TARBALL}.sha256"
@@ -246,7 +246,7 @@ jobs:
           cp README.md "$STAGE/README.md"
           chmod +x "$STAGE/ember"
           TARBALL="ember-${VERSION}-macos-arm64.tar.gz"
-          tar -czf "$TARBALL" -C "$STAGE" ember README.md
+          bash scripts/release/archive.sh "$TARBALL" "$STAGE"
           shasum -a 256 "$TARBALL" > "${TARBALL}.sha256"
           cat "${TARBALL}.sha256"
           ls -l "$TARBALL" "${TARBALL}.sha256"
