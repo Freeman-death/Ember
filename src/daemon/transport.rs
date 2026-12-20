@@ -16,17 +16,22 @@ use tokio::sync::Mutex;
 /// session forwarder) indefinitely.
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The effective write bound. `EMBER_WRITE_TIMEOUT_MS` is an operational
-/// knob (the same shape as `EMBER_DAEMON_DRAIN_SECS`); it defaults to
-/// [`WRITE_TIMEOUT`].
+/// Ceiling for the `EMBER_WRITE_TIMEOUT_MS` override. Without it a large
+/// value would silently restore the unbounded write this bound exists to
+/// remove.
+pub(super) const MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The effective write bound for one whole logical frame. `EMBER_WRITE_TIMEOUT_MS`
+/// is an operational knob (the same shape as `EMBER_DAEMON_DRAIN_SECS`); it
+/// defaults to [`WRITE_TIMEOUT`] and is clamped to `1 ms ..= MAX_WRITE_TIMEOUT`.
+/// It bounds the transfer of a frame, not idle time between frames.
 pub(super) fn write_timeout() -> Duration {
     static RESOLVED: OnceLock<Duration> = OnceLock::new();
     *RESOLVED.get_or_init(|| {
         std::env::var("EMBER_WRITE_TIMEOUT_MS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
-            .filter(|ms| *ms > 0)
-            .map(Duration::from_millis)
+            .map(|ms| Duration::from_millis(ms).clamp(Duration::from_millis(1), MAX_WRITE_TIMEOUT))
             .unwrap_or(WRITE_TIMEOUT)
     })
 }
@@ -273,8 +278,11 @@ async fn write_payload_with<W: AsyncWrite + Unpin, T: Serialize>(
         )),
     };
     if outcome.is_err() {
-        // Fail closed: this frame may be truncated on the wire.
-        let _ = writer.shutdown().await;
+        // Fail closed: this frame may be truncated on the wire. The shutdown
+        // flushes first, which is the very write that just timed out, so it
+        // must be bounded as well - otherwise this task (and the lock) hangs
+        // exactly like the write it is reacting to.
+        let _ = tokio::time::timeout(timeout, writer.shutdown()).await;
     }
     outcome
 }
@@ -632,13 +640,19 @@ mod tests {
         written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         shut_down: std::sync::Arc<std::sync::Mutex<bool>>,
         budget: usize,
+        /// When set, the fail-closed shutdown's flush stalls too.
+        stall_shutdown: bool,
     }
     impl Stalled {
         fn new(budget: usize) -> std::sync::Arc<Mutex<Self>> {
+            Self::with_shutdown(budget, false)
+        }
+        fn with_shutdown(budget: usize, stall_shutdown: bool) -> std::sync::Arc<Mutex<Self>> {
             std::sync::Arc::new(Mutex::new(Stalled {
                 written: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 shut_down: std::sync::Arc::new(std::sync::Mutex::new(false)),
                 budget,
+                stall_shutdown,
             }))
         }
     }
@@ -668,6 +682,10 @@ mod tests {
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<io::Result<()>> {
+            if self.stall_shutdown {
+                // The flush inside shutdown() is the write that just timed out.
+                return std::task::Poll::Pending;
+            }
             *self.shut_down.lock().unwrap() = true;
             std::task::Poll::Ready(Ok(()))
         }
@@ -733,6 +751,33 @@ mod tests {
         assert!(
             *guard.shut_down.lock().unwrap(),
             "a partial write must close the write half"
+        );
+    }
+
+    /// The fail-closed shutdown flushes what the timed-out write left behind,
+    /// so with a peer that stalls that flush too it can never complete. It must
+    /// still return: an unbounded shutdown would hold the writer lock and the
+    /// task forever, which is exactly the hang the timeout exists to remove.
+    #[tokio::test]
+    async fn fail_closed_shutdown_is_bounded_when_the_flush_stalls() {
+        let writer = Stalled::with_shutdown(0, true);
+        let frame = ResponseEnvelope::reply("event", serde_json::json!({"data": "x".repeat(500)}));
+        let started = std::time::Instant::now();
+        let err = write_payload_with(
+            &writer,
+            PROTOCOL_VERSION,
+            "event",
+            &frame,
+            None,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a stalled peer must report a timeout");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the fail-closed shutdown was not bounded: {:?}",
+            started.elapsed()
         );
     }
 }

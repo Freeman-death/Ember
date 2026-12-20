@@ -19,6 +19,45 @@ use tokio::sync::{mpsc, Notify};
 /// Shared connection writer (session streams forward onto it too).
 pub type ConnWriter = Arc<tokio::sync::Mutex<BufWriter<OwnedWriteHalf>>>;
 
+/// Connection liveness. A frame that could not be published whole leaves the
+/// stream untrustworthy, so the connection must stop instead of keeping its
+/// [`MAX_CONNECTIONS`] slot for a peer that stopped draining. The read loop
+/// waits on this alongside the next request.
+#[derive(Clone, Default)]
+pub struct ConnHealth(Arc<ConnHealthInner>);
+
+#[derive(Default)]
+struct ConnHealthInner {
+    dead: AtomicBool,
+    closed: Notify,
+}
+
+impl ConnHealth {
+    pub fn is_dead(&self) -> bool {
+        self.0.dead.load(Ordering::SeqCst)
+    }
+
+    /// Record an unpublishable frame. `notify_one` keeps a permit, so a wake
+    /// that lands before the read loop parks is not lost.
+    pub fn mark_dead(&self) {
+        self.0.dead.store(true, Ordering::SeqCst);
+        self.0.closed.notify_one();
+    }
+
+    /// Resolve once the connection has been marked dead (immediately if it
+    /// already was).
+    pub async fn wait_dead(&self) {
+        if self.is_dead() {
+            return;
+        }
+        let notified = self.0.closed.notified();
+        if self.is_dead() {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// A live attach on this connection. Its frame forwarder is stopped
 /// cooperatively — never aborted — so a logical response is always either
 /// wholly on the wire or never started. Aborting the task instead could
@@ -70,11 +109,12 @@ pub async fn dispatch_session(
     hub: &Arc<SessionHub>,
     writer: ConnWriter,
     attached: &Option<Attached>,
+    health: &ConnHealth,
 ) -> io::Result<DispatchOutcome> {
     match &env.cmd {
         Request::SessionInit { .. } => session_init(env, engine, &writer).await,
         Request::SessionAttach { client_id } => {
-            session_attach(env, client_id, engine, hub, &writer).await
+            session_attach(env, client_id, engine, hub, &writer, health).await
         }
         Request::SessionDetach {
             client_id,
@@ -84,7 +124,12 @@ pub async fn dispatch_session(
             client_id,
             attach_id,
             prompt,
-        } => session_prompt(env, client_id, attach_id, prompt, engine, hub, writer).await,
+        } => {
+            session_prompt(
+                env, client_id, attach_id, prompt, engine, hub, writer, health,
+            )
+            .await
+        }
         Request::SessionInterrupt {
             client_id,
             attach_id,
@@ -156,6 +201,7 @@ async fn session_attach(
     engine: &EngineControl,
     hub: &SessionHub,
     writer: &ConnWriter,
+    health: &ConnHealth,
 ) -> io::Result<DispatchOutcome> {
     let (tx, mut rx) = mpsc::unbounded_channel::<ResponseEnvelope>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -163,6 +209,7 @@ async fn session_attach(
     let fwd_writer = writer.clone();
     let fwd_stop = Arc::clone(&stop);
     let fwd_wake = Arc::clone(&wake);
+    let fwd_health = health.clone();
     // The forwarder exits only between frames. `write_response_unless_stopped`
     // re-checks the stop flag under the writer lock, so a frame is either
     // published whole or not at all — no interleaving, no truncation.
@@ -180,9 +227,14 @@ async fn session_attach(
                 },
             };
             match transport::write_response_unless_stopped(&fwd_writer, &frame, &fwd_stop).await {
-                // The attach was released before this frame started, or the
-                // socket failed: publish nothing further.
-                Ok(None) | Err(_) => break,
+                // The attach was released before this frame started.
+                Ok(None) => break,
+                // The socket could not take the whole frame: stop, and tell
+                // the read loop to release the connection.
+                Err(_) => {
+                    fwd_health.mark_dead();
+                    break;
+                }
                 // `false` means an oversized frame was replaced by a
                 // correlated error and forwarding may continue.
                 Ok(Some(_)) => {}
@@ -259,6 +311,7 @@ async fn session_detach(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session_prompt(
     env: &RequestEnvelope,
     client_id: &str,
@@ -267,6 +320,7 @@ async fn session_prompt(
     engine: &EngineControl,
     hub: &SessionHub,
     writer: ConnWriter,
+    health: &ConnHealth,
 ) -> io::Result<DispatchOutcome> {
     if !hub.driver_is(client_id, attach_id.as_deref()) {
         not_attached(&writer, &env.id).await?;
@@ -278,6 +332,7 @@ async fn session_prompt(
     // waits for it.
     let verdict = engine.session_prompt(client_id, attach_id.as_deref(), prompt);
     let id = env.id.clone();
+    let verdict_health = health.clone();
     tokio::spawn(async move {
         let result = match verdict {
             Ok(rx) => rx.await.unwrap_or(Err(AttachError::Unavailable)),
@@ -287,7 +342,9 @@ async fn session_prompt(
             Ok(()) => ResponseEnvelope::reply(id, serde_json::json!({ "accepted": true })),
             Err(e) => ResponseEnvelope::error(id, attach_error_code(e), e.to_string()),
         };
-        let _ = write_conn(&writer, &frame).await;
+        if write_conn(&writer, &frame).await.is_err() {
+            verdict_health.mark_dead();
+        }
     });
     Ok(DispatchOutcome::None)
 }
@@ -372,8 +429,9 @@ pub async fn handle_session_request(
     hub: &Arc<SessionHub>,
     writer: ConnWriter,
     attached: &mut Option<Attached>,
+    health: &ConnHealth,
 ) -> io::Result<()> {
-    match dispatch_session(env, engine, hub, writer, attached).await? {
+    match dispatch_session(env, engine, hub, writer, attached, health).await? {
         DispatchOutcome::Attached(new_attached) => {
             if let Some(old) = attached.take() {
                 detach_on_disconnect(engine, hub, &old);
