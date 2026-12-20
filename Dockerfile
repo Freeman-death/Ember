@@ -24,9 +24,9 @@ RUN rustup component add rustfmt clippy
 
 RUN cargo fmt --all --check
 RUN cargo clippy --all-targets --locked -- -D warnings
-# Daemon integration tests invoke the external kill command.
+# Daemon tests invoke kill; graph snapshot tests create real Git repositories.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends procps \
+    && apt-get install -y --no-install-recommends procps git \
     && rm -rf /var/lib/apt/lists/*
 
 COPY docs/design/p4-showcases ./docs/design/p4-showcases
