@@ -1219,6 +1219,55 @@ fn detach_ack_leaves_the_wire_on_a_frame_boundary() {
     stop_daemon(daemon);
 }
 
+/// A peer that stops draining its socket must lose the connection rather
+/// than keep a slot pinned forever or be handed a stream it cannot trust.
+/// The write is bounded (`EMBER_WRITE_TIMEOUT_MS`), and a timed-out or
+/// partial write shuts the write half down, so the client reaches a
+/// terminal error instead of hanging.
+#[test]
+fn stalled_peer_loses_the_connection_instead_of_hanging() {
+    let dir = short_data_dir("stalled-peer");
+    let daemon = spawn_daemon(
+        dir.path(),
+        &[
+            ("EMBER_PERMISSION_MODE", "deny"),
+            ("EMBER_WRITE_TIMEOUT_MS", "400"),
+        ],
+    );
+    let sock = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let mut live = raw_attach(&sock, "tui-stalled", "stalled-a1").await;
+        // 12 turns is far more forwarded data (~0.5 MiB of snapshots) than any
+        // default socket pair buffers, so the daemon cannot drain it.
+        for i in 0..12 {
+            live.send(&RequestEnvelope::new(
+                format!("stalled-{i}"),
+                Request::SessionPrompt {
+                    client_id: "tui-stalled".to_string(),
+                    attach_id: Some("stalled-a1".to_string()),
+                    prompt: format!("stalled prompt {i}"),
+                },
+            ))
+            .await
+            .expect("pipeline prompt");
+        }
+        // Nobody drains while the daemon keeps writing.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, live.read_frame()).await {
+                // Terminal: whatever was buffered is gone and the connection
+                // is closed (possibly after an unparseable tail).
+                Ok(Err(_)) => break,
+                Ok(Ok(_buffered)) => continue,
+                Err(_elapsed) => panic!("the daemon kept a stalled connection alive"),
+            }
+        }
+    });
+    stop_daemon(daemon);
+}
+
 /// A detach frame that does not release this connection's attachment
 /// reports `detached: false` and must leave the live stream forwarding.
 /// Stopping the forwarder on a rejected detach would silently strand a

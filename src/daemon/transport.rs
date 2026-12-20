@@ -6,8 +6,30 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
+
+/// Bound on publishing one logical frame on a control connection. A peer
+/// that stops draining its socket must not pin a connection slot (or a
+/// session forwarder) indefinitely.
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The effective write bound. `EMBER_WRITE_TIMEOUT_MS` is an operational
+/// knob (the same shape as `EMBER_DAEMON_DRAIN_SECS`); it defaults to
+/// [`WRITE_TIMEOUT`].
+pub(super) fn write_timeout() -> Duration {
+    static RESOLVED: OnceLock<Duration> = OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+        std::env::var("EMBER_WRITE_TIMEOUT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or(WRITE_TIMEOUT)
+    })
+}
 
 pub(super) const MAX_RESPONSE_LINE_BYTES: usize = 128 * 1024;
 pub(super) const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -191,6 +213,25 @@ async fn write_payload_inner<W: AsyncWrite + Unpin, T: Serialize>(
     frame: &T,
     stopped: Option<&AtomicBool>,
 ) -> io::Result<Option<bool>> {
+    write_payload_with(writer, v, id, frame, stopped, write_timeout()).await
+}
+
+/// Encode, then publish the whole frame under the connection lock within
+/// `timeout`.
+///
+/// `Ok(None)` means the connection was already stopped, so not one byte of
+/// this frame went out. Any error — including [`io::ErrorKind::TimedOut`] —
+/// means the frame may be partly on the wire, so the write half is shut down
+/// before returning: the peer sees EOF instead of a stream that silently
+/// desynchronises, and no later frame can be appended to a partial line.
+async fn write_payload_with<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &Mutex<W>,
+    v: u32,
+    id: &str,
+    frame: &T,
+    stopped: Option<&AtomicBool>,
+    timeout: Duration,
+) -> io::Result<Option<bool>> {
     let mut encoded = BoundedBytes::new(MAX_RESPONSE_BYTES);
     let accepted = match serde_json::to_writer(&mut encoded, frame) {
         Ok(()) => true,
@@ -205,13 +246,37 @@ async fn write_payload_inner<W: AsyncWrite + Unpin, T: Serialize>(
     if stopped.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
         return Ok(None);
     }
-    if encoded.bytes.len() <= MAX_RESPONSE_LINE_BYTES {
-        write_line(&mut *writer, &encoded.bytes).await?;
-    } else {
-        write_chunks(&mut *writer, v, id, &encoded.bytes).await?;
+    let chunked = encoded.bytes.len() > MAX_RESPONSE_LINE_BYTES;
+    if !chunked {
+        // Frame and terminator travel as one write, so a partial write can
+        // never be a complete line missing only its newline.
+        encoded.bytes.push(b'\n');
     }
-    writer.flush().await?;
-    Ok(Some(accepted))
+    let published = tokio::time::timeout(timeout, async {
+        let written = if chunked {
+            write_chunks(&mut *writer, v, id, &encoded.bytes).await
+        } else {
+            writer.write_all(&encoded.bytes).await
+        };
+        match written {
+            Ok(()) => writer.flush().await,
+            Err(err) => Err(err),
+        }
+    })
+    .await;
+    let outcome = match published {
+        Ok(Ok(())) => Ok(Some(accepted)),
+        Ok(Err(err)) => Err(err),
+        Err(_elapsed) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "control write timed out",
+        )),
+    };
+    if outcome.is_err() {
+        // Fail closed: this frame may be truncated on the wire.
+        let _ = writer.shutdown().await;
+    }
+    outcome
 }
 
 /// On a command or attach path, close after publishing the typed error so
@@ -559,6 +624,115 @@ mod tests {
         assert!(
             reader.buffer().is_empty(),
             "a frame written after the stop reached the wire"
+        );
+    }
+
+    /// A writer that accepts `budget` bytes and then never drains again.
+    struct Stalled {
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        shut_down: std::sync::Arc<std::sync::Mutex<bool>>,
+        budget: usize,
+    }
+    impl Stalled {
+        fn new(budget: usize) -> std::sync::Arc<Mutex<Self>> {
+            std::sync::Arc::new(Mutex::new(Stalled {
+                written: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                shut_down: std::sync::Arc::new(std::sync::Mutex::new(false)),
+                budget,
+            }))
+        }
+    }
+    impl AsyncWrite for Stalled {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let me = self.get_mut();
+            let n = buf.len().min(me.budget);
+            if n == 0 {
+                // The peer stopped draining: no wake-up will ever come.
+                return std::task::Poll::Pending;
+            }
+            me.written.lock().unwrap().extend_from_slice(&buf[..n]);
+            me.budget -= n;
+            std::task::Poll::Ready(Ok(n))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            *self.shut_down.lock().unwrap() = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A peer that never drains must not pin the connection: the write is
+    /// bounded, reports a distinguishable `TimedOut`, and the write half is
+    /// shut down so the peer sees EOF instead of a stream that later
+    /// resynchronises onto a truncated line.
+    #[tokio::test]
+    async fn stalled_peer_times_out_and_closes_the_write_half() {
+        let writer = Stalled::new(0);
+        let frame = ResponseEnvelope::reply("event", serde_json::json!({"data": "x".repeat(500)}));
+        let err = write_payload_with(
+            &writer,
+            PROTOCOL_VERSION,
+            "event",
+            &frame,
+            None,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a stalled peer must not be able to block a write forever");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "control write timed out");
+        let guard = writer.lock().await;
+        assert!(
+            *guard.shut_down.lock().unwrap(),
+            "a failed write must close the write half"
+        );
+        assert!(
+            guard.written.lock().unwrap().is_empty(),
+            "bytes reached the peer"
+        );
+    }
+
+    /// A write that has already accepted part of the frame must not be
+    /// allowed to continue onto the next frame: it times out, the partial
+    /// prefix has no terminator, and the write half is closed.
+    #[tokio::test]
+    async fn partial_write_times_out_without_a_terminator() {
+        let writer = Stalled::new(50);
+        let frame =
+            ResponseEnvelope::reply("event", serde_json::json!({"data": "x".repeat(4_000)}));
+        let err = write_payload_with(
+            &writer,
+            PROTOCOL_VERSION,
+            "event",
+            &frame,
+            None,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a partial write must not be reported as success");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let guard = writer.lock().await;
+        let written = guard.written.lock().unwrap().clone();
+        assert_eq!(written.len(), 50, "unexpected prefix length");
+        assert!(
+            !written.contains(&b'\n'),
+            "a truncated prefix must not carry a terminator"
+        );
+        assert!(
+            *guard.shut_down.lock().unwrap(),
+            "a partial write must close the write half"
         );
     }
 }
