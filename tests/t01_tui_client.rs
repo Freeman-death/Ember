@@ -1103,6 +1103,173 @@ fn detach_outcome_missing_id_and_same_connection_fallback() {
     stop_daemon(daemon);
 }
 
+/// A detach that lands while the forwarder still has frames queued must
+/// not damage the wire. Regression for a forwarder cancelled mid-frame:
+/// the truncated snapshot left no newline, so the next frame was appended
+/// to it and the client read an unparseable line (`Protocol`) for every
+/// reply after that. Now the forwarder is stopped between frames and its
+/// gated write re-checks the stop flag under the connection lock, so the
+/// stream always ends on a frame boundary and no forwarded frame may
+/// follow the detach acknowledgement.
+#[test]
+fn detach_ack_leaves_the_wire_on_a_frame_boundary() {
+    let dir = short_data_dir("detach-boundary");
+    let daemon = spawn_daemon(dir.path(), &[("EMBER_PERMISSION_MODE", "deny")]);
+    let sock = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let mut live = raw_attach(&sock, "tui-boundary", "boundary-a1").await;
+        // Prove forwarding works before the race is set up.
+        raw_prompt_completes(&mut live, "boundary-warmup", "tui-boundary", "boundary-a1").await;
+        // Start a turn and then detach while its frames are still on the
+        // wire, with more work queued behind them: the forwarder must be
+        // publishing exactly when the detach is handled.
+        live.send(&RequestEnvelope::new(
+            "boundary-live",
+            Request::SessionPrompt {
+                client_id: "tui-boundary".to_string(),
+                attach_id: Some("boundary-a1".to_string()),
+                prompt: "boundary live turn".to_string(),
+            },
+        ))
+        .await
+        .expect("send live prompt");
+        let mut forwarded = 0usize;
+        let seen = tokio::time::Instant::now() + Duration::from_secs(60);
+        while forwarded == 0 {
+            let remaining = seen.saturating_duration_since(tokio::time::Instant::now());
+            let frame = tokio::time::timeout(remaining, live.read_frame())
+                .await
+                .expect("timed out waiting for the live turn to start forwarding")
+                .expect("every frame on the wire must stay readable");
+            if matches!(frame.body, Response::Ui { .. } | Response::Snapshot { .. }) {
+                forwarded += 1;
+            }
+        }
+        for i in 0..4 {
+            live.send(&RequestEnvelope::new(
+                format!("boundary-{i}"),
+                Request::SessionPrompt {
+                    client_id: "tui-boundary".to_string(),
+                    attach_id: Some("boundary-a1".to_string()),
+                    prompt: format!("boundary prompt {i}"),
+                },
+            ))
+            .await
+            .expect("pipeline prompt");
+        }
+        live.send(&RequestEnvelope::new(
+            "boundary-detach",
+            Request::SessionDetach {
+                client_id: "tui-boundary".to_string(),
+                attach_id: Some("boundary-a1".to_string()),
+            },
+        ))
+        .await
+        .expect("pipeline detach");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let ack = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let frame = tokio::time::timeout(remaining, live.read_frame())
+                .await
+                .expect("timed out waiting for the detach acknowledgement")
+                .expect("every frame on the wire must stay readable");
+            if matches!(frame.body, Response::Ui { .. } | Response::Snapshot { .. }) {
+                forwarded += 1;
+            }
+            if frame.id == "boundary-detach" {
+                break frame;
+            }
+        };
+        assert!(
+            detached_outcome(&ack),
+            "detach was not acknowledged: {ack:?}"
+        );
+        // Drain everything still on the wire: it may be a correlated
+        // reply/error for an earlier request (those are not gated), it may
+        // never be a forwarded frame, and every frame must stay readable.
+        let quiet_until = tokio::time::Instant::now() + Duration::from_millis(750);
+        let mut after = 0usize;
+        loop {
+            let remaining = quiet_until.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, live.read_frame()).await {
+                Err(_elapsed) => break,
+                Ok(Ok(frame)) => {
+                    after += 1;
+                    assert!(
+                        !matches!(frame.body, Response::Ui { .. } | Response::Snapshot { .. }),
+                        "forwarded frame published after the detach ack: {frame:?}"
+                    );
+                }
+                Ok(Err(err)) => {
+                    panic!("the stream became unreadable after the detach ack: {err:?}")
+                }
+            }
+        }
+        // `forwarded` counted frames published while the detach was being
+        // handled; the pre-detach read above guarantees at least one.
+        assert!(
+            forwarded > 0,
+            "counted {after} post-ack frames but saw no forwarded frame at all"
+        );
+    });
+    stop_daemon(daemon);
+}
+
+/// A detach frame that does not release this connection's attachment
+/// reports `detached: false` and must leave the live stream forwarding.
+/// Stopping the forwarder on a rejected detach would silently strand a
+/// driver that still owns the session.
+#[test]
+fn rejected_detach_keeps_the_live_forwarder() {
+    let dir = short_data_dir("detach-rejected");
+    let daemon = spawn_daemon(dir.path(), &[("EMBER_PERMISSION_MODE", "deny")]);
+    let sock = wait_for_socket(dir.path());
+    rt().block_on(async {
+        let mut live = raw_attach(&sock, "tui-rejected", "rejected-a1").await;
+        raw_prompt_completes(&mut live, "rej-warmup", "tui-rejected", "rejected-a1").await;
+        // Someone else naming our attach id cannot clear it.
+        let reply = raw_command(
+            &mut live,
+            RequestEnvelope::new(
+                "rej-wrong-client",
+                Request::SessionDetach {
+                    client_id: "another-client".to_string(),
+                    attach_id: Some("rejected-a1".to_string()),
+                },
+            ),
+        )
+        .await;
+        assert!(
+            !detached_outcome(&reply),
+            "a foreign client id must not clear this attach: {reply:?}"
+        );
+        // A stale attach id that was never ours is a no-op too.
+        let reply = raw_command(
+            &mut live,
+            RequestEnvelope::new(
+                "rej-stale-id",
+                Request::SessionDetach {
+                    client_id: "tui-rejected".to_string(),
+                    attach_id: Some("not-this-attach".to_string()),
+                },
+            ),
+        )
+        .await;
+        assert!(
+            !detached_outcome(&reply),
+            "a stale attach id must not clear this attach: {reply:?}"
+        );
+        // Proof the stream is still live: a whole turn has to complete,
+        // including its terminal `TurnFinished`.
+        raw_prompt_completes(&mut live, "rej-after", "tui-rejected", "rejected-a1").await;
+    });
+    stop_daemon(daemon);
+}
+
 /// Prompt rejection is explicit both on the raw wire and through the
 /// shipping SessionClient event path (which must not drop errors).
 #[test]

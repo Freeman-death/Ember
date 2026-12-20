@@ -5,6 +5,7 @@ use super::protocol::{ErrorCode, ResponseEnvelope, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
@@ -116,6 +117,20 @@ pub(super) async fn write_response<W: AsyncWrite + Unpin>(
     write_payload(writer, frame.v, &frame.id, frame).await
 }
 
+/// Write a complete logical response under one connection lock, unless
+/// `stopped` is already set. The check happens while the connection lock
+/// is held, so it is totally ordered with every other frame: once a
+/// detach has set the flag, no forwarder frame can follow the
+/// acknowledgement on the wire. Stopping cooperatively this way is what
+/// keeps a logical frame from being cut in half.
+pub(super) async fn write_response_unless_stopped<W: AsyncWrite + Unpin>(
+    writer: &Mutex<W>,
+    frame: &ResponseEnvelope,
+    stopped: &AtomicBool,
+) -> io::Result<Option<bool>> {
+    write_payload_gated(writer, frame.v, &frame.id, frame, stopped).await
+}
+
 pub(super) async fn write_reply<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &Mutex<W>,
     id: &str,
@@ -151,6 +166,31 @@ async fn write_payload<W: AsyncWrite + Unpin, T: Serialize>(
     id: &str,
     frame: &T,
 ) -> io::Result<bool> {
+    write_payload_inner(writer, v, id, frame, None)
+        .await
+        .map(|sent| sent.unwrap_or(false))
+}
+
+async fn write_payload_gated<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &Mutex<W>,
+    v: u32,
+    id: &str,
+    frame: &T,
+    stopped: &AtomicBool,
+) -> io::Result<Option<bool>> {
+    write_payload_inner(writer, v, id, frame, Some(stopped)).await
+}
+
+/// Encode first, then publish the whole frame under the connection lock.
+/// `None` means the connection had already been stopped, so not a single
+/// byte of this frame went out.
+async fn write_payload_inner<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &Mutex<W>,
+    v: u32,
+    id: &str,
+    frame: &T,
+    stopped: Option<&AtomicBool>,
+) -> io::Result<Option<bool>> {
     let mut encoded = BoundedBytes::new(MAX_RESPONSE_BYTES);
     let accepted = match serde_json::to_writer(&mut encoded, frame) {
         Ok(()) => true,
@@ -162,13 +202,16 @@ async fn write_payload<W: AsyncWrite + Unpin, T: Serialize>(
         Err(err) => return Err(encode_error(err)),
     };
     let mut writer = writer.lock().await;
+    if stopped.is_some_and(|stop| stop.load(Ordering::SeqCst)) {
+        return Ok(None);
+    }
     if encoded.bytes.len() <= MAX_RESPONSE_LINE_BYTES {
         write_line(&mut *writer, &encoded.bytes).await?;
     } else {
         write_chunks(&mut *writer, v, id, &encoded.bytes).await?;
     }
     writer.flush().await?;
-    Ok(accepted)
+    Ok(Some(accepted))
 }
 
 /// On a command or attach path, close after publishing the typed error so
@@ -316,6 +359,7 @@ mod tests {
     use super::super::protocol::{Response, MAX_REQUEST_BYTES};
     use super::*;
     use tokio::io::BufReader;
+    use tokio::sync::{oneshot, Notify};
 
     #[tokio::test]
     async fn line_limit_checks_terminator_before_accepting_or_growing() {
@@ -410,5 +454,111 @@ mod tests {
             }
         ));
         assert!(reader.is_empty());
+    }
+
+    /// A detach stops the forwarder before it acknowledges. Two properties
+    /// matter, and both are exercised here against a writer that suspends
+    /// mid-frame:
+    /// * the frame already in flight finishes whole, never cut in half
+    ///   (which is what aborting the forwarder used to do);
+    /// * a frame still queued when the stop arrived publishes nothing at
+    ///   all, because the flag is re-checked under the connection lock.
+    #[tokio::test]
+    async fn stop_while_a_frame_is_on_the_wire_truncates_nothing() {
+        use std::future::Future as _;
+        use std::pin::Pin;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+        use std::task::{Context, Poll};
+
+        /// Accepts a few bytes per poll and holds the first frame until the
+        /// gate opens, so the test can act while it is genuinely in flight.
+        struct Gated {
+            written: StdArc<StdMutex<Vec<u8>>>,
+            gate: Option<Pin<Box<oneshot::Receiver<()>>>>,
+            started: StdArc<Notify>,
+        }
+        impl AsyncWrite for Gated {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if let Some(gate) = self.gate.as_mut() {
+                    match gate.as_mut().poll(cx) {
+                        Poll::Ready(_) => self.gate = None,
+                        Poll::Pending => {
+                            self.started.notify_one();
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                // Short writes on purpose: the frame spans several polls.
+                let n = buf.len().min(100);
+                self.written.lock().unwrap().extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let written = StdArc::new(StdMutex::new(Vec::new()));
+        let (open_gate, gate) = oneshot::channel();
+        let started = StdArc::new(Notify::new());
+        let writer = StdArc::new(Mutex::new(Gated {
+            written: StdArc::clone(&written),
+            gate: Some(Box::pin(gate)),
+            started: StdArc::clone(&started),
+        }));
+        let stop = StdArc::new(AtomicBool::new(false));
+        let in_flight =
+            ResponseEnvelope::reply("event", serde_json::json!({"data": "x".repeat(2_000)}));
+        let queued =
+            ResponseEnvelope::reply("event", serde_json::json!({"data": "y".repeat(2_000)}));
+
+        let first = {
+            let writer = StdArc::clone(&writer);
+            let stop = StdArc::clone(&stop);
+            let frame = in_flight.clone();
+            tokio::spawn(async move { write_response_unless_stopped(&writer, &frame, &stop).await })
+        };
+        started.notified().await; // mid-frame, connection lock held
+        let second = {
+            let writer = StdArc::clone(&writer);
+            let stop = StdArc::clone(&stop);
+            tokio::spawn(
+                async move { write_response_unless_stopped(&writer, &queued, &stop).await },
+            )
+        };
+        // The detach lands while the first frame is on the wire.
+        stop.store(true, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = open_gate.send(());
+
+        assert_eq!(
+            first.await.expect("join").expect("in-flight write"),
+            Some(true),
+            "the frame that was already on the wire must finish"
+        );
+        assert_eq!(
+            second.await.expect("join").expect("queued write"),
+            None,
+            "a frame queued behind the stop must publish nothing"
+        );
+        let bytes = written.lock().unwrap().clone();
+        assert_eq!(
+            bytes.last(),
+            Some(&b'\n'),
+            "the frame was left unterminated"
+        );
+        let mut reader = BufReader::new(bytes.as_slice());
+        assert_eq!(read_response(&mut reader).await.unwrap(), in_flight);
+        assert!(
+            reader.buffer().is_empty(),
+            "a frame written after the stop reached the wire"
+        );
     }
 }

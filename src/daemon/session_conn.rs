@@ -8,23 +8,41 @@ use crate::daemon::runtime::EngineControl;
 use crate::daemon::session::{attach_error_code, AttachError, DecideError, SessionHub};
 use crate::tui::Effect;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::BufWriter;
 use tokio::net::unix::OwnedWriteHalf;
-use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
+use tokio::sync::{mpsc, Notify};
 
 // ------------------------------------------------- control-socket dispatch
 
 /// Shared connection writer (session streams forward onto it too).
 pub type ConnWriter = Arc<tokio::sync::Mutex<BufWriter<OwnedWriteHalf>>>;
 
-/// A live attach on this connection: aborting `abort` stops the
-/// frame forwarder; disconnect also detaches the driver.
+/// A live attach on this connection. Its frame forwarder is stopped
+/// cooperatively — never aborted — so a logical response is always either
+/// wholly on the wire or never started. Aborting the task instead could
+/// cancel it inside a socket write, truncating a response and leaving the
+/// stream unparseable for every frame that followed.
 pub struct Attached {
     pub client_id: String,
     pub attach_id: String,
-    pub abort: AbortHandle,
+    /// Set before the daemon writes anything after a detach. The
+    /// forwarder checks it while holding the connection writer lock, so
+    /// it is totally ordered against every other frame.
+    stop: Arc<AtomicBool>,
+    /// Wakes the forwarder so it observes `stop` without waiting for
+    /// another event. `notify_one` keeps a permit, so a wake that lands
+    /// before the forwarder parks is not lost.
+    wake: Arc<Notify>,
+}
+
+impl Attached {
+    /// Ask the forwarder to stop after the frame it is writing (if any).
+    fn stop_and_wake(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
 }
 
 /// Result of one session request on a connection.
@@ -140,24 +158,44 @@ async fn session_attach(
     writer: &ConnWriter,
 ) -> io::Result<DispatchOutcome> {
     let (tx, mut rx) = mpsc::unbounded_channel::<ResponseEnvelope>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(Notify::new());
     let fwd_writer = writer.clone();
-    let abort = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if transport::write_response(&fwd_writer, &frame)
-                .await
-                .is_err()
-            {
+    let fwd_stop = Arc::clone(&stop);
+    let fwd_wake = Arc::clone(&wake);
+    // The forwarder exits only between frames. `write_response_unless_stopped`
+    // re-checks the stop flag under the writer lock, so a frame is either
+    // published whole or not at all — no interleaving, no truncation.
+    tokio::spawn(async move {
+        loop {
+            if fwd_stop.load(Ordering::SeqCst) {
                 break;
             }
+            let frame = tokio::select! {
+                biased;
+                () = fwd_wake.notified() => break,
+                frame = rx.recv() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            match transport::write_response_unless_stopped(&fwd_writer, &frame, &fwd_stop).await {
+                // The attach was released before this frame started, or the
+                // socket failed: publish nothing further.
+                Ok(None) | Err(_) => break,
+                // `false` means an oversized frame was replaced by a
+                // correlated error and forwarding may continue.
+                Ok(Some(_)) => {}
+            }
         }
-    })
-    .abort_handle();
+    });
     match engine.session_attach(client_id, &env.id, tx).await {
         Ok(snap) => {
             let attached = Attached {
                 client_id: client_id.to_string(),
                 attach_id: env.id.clone(),
-                abort,
+                stop,
+                wake,
             };
             if let Err(err) = transport::write_reply(writer, &env.id, &snap).await {
                 detach_on_disconnect(engine, hub, &attached);
@@ -166,7 +204,9 @@ async fn session_attach(
             Ok(DispatchOutcome::Attached(attached))
         }
         Err(e) => {
-            abort.abort();
+            // No attach guard exists yet, so stop the forwarder directly.
+            stop.store(true, Ordering::SeqCst);
+            wake.notify_one();
             let frame = ResponseEnvelope::error(&env.id, attach_error_code(e), e.to_string());
             write_conn(writer, &frame).await?;
             Ok(DispatchOutcome::None)
@@ -198,6 +238,19 @@ async fn session_detach(
         .as_deref()
         .map(|att| hub.clear_driver_attach(client_id, att))
         .unwrap_or(false);
+    // Stop this connection's own forwarder before acknowledging the
+    // detach: `write_response_unless_stopped` checks the flag under the
+    // writer lock, so no queued frame can be published after the reply
+    // and the frame already in flight (if any) still finishes whole.
+    // Only an explicit detach that actually released *this* attachment may
+    // stop it: a rejected or stale frame (wrong client id, or an attach id
+    // the hub does not attribute to this connection) reports
+    // `detached: false` and must leave the live stream running.
+    if let Some(att) = attached.as_ref().filter(|att| {
+        cleared && att.client_id == client_id && resolved.as_deref() == Some(att.attach_id.as_str())
+    }) {
+        att.stop_and_wake();
+    }
     let reply = ResponseEnvelope::reply(&env.id, serde_json::json!({ "detached": cleared }));
     write_conn(writer, &reply).await?;
     Ok(DispatchOutcome::Detached {
@@ -320,10 +373,9 @@ pub async fn handle_session_request(
     writer: ConnWriter,
     attached: &mut Option<Attached>,
 ) -> io::Result<()> {
-    match dispatch_session(env, engine, hub, writer.clone(), attached).await? {
+    match dispatch_session(env, engine, hub, writer, attached).await? {
         DispatchOutcome::Attached(new_attached) => {
             if let Some(old) = attached.take() {
-                let _guard = writer.lock().await;
                 detach_on_disconnect(engine, hub, &old);
             }
             *attached = Some(new_attached);
@@ -333,12 +385,10 @@ pub async fn handle_session_request(
                 .as_ref()
                 .is_some_and(|att| attach_id.as_deref() == Some(att.attach_id.as_str()));
             if cleared && mine {
-                if let Some(old) = attached.take() {
-                    // On a live connection, let any in-progress logical
-                    // response finish before cancelling its forwarder.
-                    let _guard = writer.lock().await;
-                    old.abort.abort();
-                }
+                // `session_detach` already asked the forwarder to stop
+                // before it acknowledged; dropping the guard only releases
+                // the rest of the attach state.
+                let _ = attached.take();
             }
         }
         DispatchOutcome::None => {}
@@ -349,7 +399,7 @@ pub async fn handle_session_request(
 /// Disconnect cleanup for one connection's attach: stop forwarding,
 /// release ownership. The daemon session itself survives.
 pub fn detach_on_disconnect(engine: &EngineControl, hub: &SessionHub, attached: &Attached) {
-    attached.abort.abort();
+    attached.stop_and_wake();
     engine.session_detach(&attached.client_id, Some(&attached.attach_id));
     hub.clear_driver_attach(&attached.client_id, &attached.attach_id);
 }
