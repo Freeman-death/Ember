@@ -151,8 +151,8 @@ echo "=== PACKAGE ==="
 LINUX_TARBALL="dist/ember-${VERSION}-linux-x86_64.tar.gz"
 MACOS_TARBALL="dist/ember-${VERSION}-macos-arm64.tar.gz"
 
-tar -czf "$LINUX_TARBALL" -C dist/staging/linux-x86_64 ember README.md
-tar -czf "$MACOS_TARBALL" -C dist/staging/macos-arm64 ember README.md
+bash scripts/release/archive.sh "$LINUX_TARBALL" dist/staging/linux-x86_64
+bash scripts/release/archive.sh "$MACOS_TARBALL" dist/staging/macos-arm64
 
 # Checksums recorded with bare filenames so `shasum -a 256 -c` works in dist/.
 ( cd dist && shasum -a 256 "$(basename "$LINUX_TARBALL")" > "$(basename "$LINUX_TARBALL").sha256" )
