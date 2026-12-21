@@ -42,7 +42,7 @@ async fn connection_releases_driver_without_a_competing_actor_clear() {
                     reply,
                 }) = commands.recv().await
                 else {
-                    panic!("expected attach");
+                    unreachable!("expected attach");
                 };
                 hub.set_driver(&client_id, &attach_id, stream).unwrap();
                 reply.send(Ok(SessionSnapshot::default())).unwrap();
