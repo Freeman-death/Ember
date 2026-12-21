@@ -103,13 +103,7 @@ log "Building SHA $SHA from $BUILD_SRC"
 # --- Version string ---------------------------------------------------------
 CARGO_V="$(cargo_version "$BUILD_SRC")"
 [ -n "$CARGO_V" ] || die "could not read version from Cargo.toml"
-SHA_SHORT="$(short_sha "$SHA")"
-if [ "$CHANNEL" = "preview" ]; then
-  # Unique SemVer prerelease tied to the SHA; lives only in this checkout.
-  VERSION="${CARGO_V}-preview.${SHA_SHORT}"
-else
-  VERSION="${CARGO_V}"
-fi
+VERSION="$(release_version "$CARGO_V" "$CHANNEL" "$SHA")"
 TAG="v${VERSION}"
 log "Version: ${VERSION} (tag ${TAG}, channel ${CHANNEL})"
 

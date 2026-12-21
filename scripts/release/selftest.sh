@@ -115,7 +115,7 @@ chmod +x "$BIN/gh"
 
 export PATH="$BIN:$PATH"
 export EMBER_BUILD_JOBS=1
-export FAKE_MAIN_SHA_S1="1111111111111111111111111111111111111111"
+export FAKE_MAIN_SHA_S1="0935221df01f068b442d8e01d4b26418dd3a0add"
 export FAKE_MAIN_SHA_S2="2222222222222222222222222222222222222222"
 export FAKE_MAIN_SHA_S3="3333333333333333333333333333333333333333"
 
@@ -139,6 +139,12 @@ echo "== duplicate poll is a no-op =="
 FAKE_MAIN_SHA="$FAKE_MAIN_SHA_S1" "$WB/release/watch.sh" --once >"$WB/t1.log" 2>&1
 check "first tick builds S1"        '[ "$(cat "$WB/state/state.env" | sed -n "s/^last_built_sha=//p")" = "$FAKE_MAIN_SHA_S1" ]'
 check "first tick queues a publish" '[ -f "$WB/state/pending/$FAKE_MAIN_SHA_S1.pending" ]'
+check "numeric SHA queues a SemVer-safe preview" \
+  'grep -Fxq "version=0.1.0-preview.g0935221" "$WB/state/pending/$FAKE_MAIN_SHA_S1.pending"'
+check "hexadecimal SHA uses the same preview format" \
+  '[ "$(. "$HERE/lib.sh" && release_version 0.3.0 preview fd20209fe1a5ce538831bce9c291bad87d25ba9d)" = 0.3.0-preview.gfd20209 ]'
+check "stable preserves the committed version" \
+  '[ "$(. "$HERE/lib.sh" && release_version 0.3.0 stable "$FAKE_MAIN_SHA_S1")" = 0.3.0 ]'
 FAKE_MAIN_SHA="$FAKE_MAIN_SHA_S1" "$WB/release/watch.sh" --once >"$WB/t2.log" 2>&1
 check "duplicate tick logs no-op"   'grep -q "no-op" "$WB/t2.log"'
 check "duplicate tick built once"   '[ "$(grep -c BUILD "$BUILD_LOG")" -eq 1 ]'
@@ -276,7 +282,7 @@ check "build.sh does not hardcode \$DIR/target/bin" \
 # layout) and the supported source layout are both proven, not just the helper.
 OSXE2E="$TMP/osxe2e"; mkdir -p "$OSXE2E/sbox/scripts/release" "$OSXE2E/src/.git" "$OSXE2E/src/scripts"
 SBOX="$OSXE2E/sbox"
-cp "$HERE/build.sh" "$HERE/lib.sh" "$SBOX/scripts/release/"; chmod +x "$SBOX/scripts/release/build.sh"
+cp "$HERE/build.sh" "$HERE/lib.sh" "$HERE/archive.sh" "$SBOX/scripts/release/"; chmod +x "$SBOX/scripts/release/build.sh"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$SBOX/scripts/ci.sh"; chmod +x "$SBOX/scripts/ci.sh"
 printf '[package]\nname = "ember"\nversion = "0.1.0"\n' > "$OSXE2E/src/Cargo.toml"
 printf 'ember\n' > "$OSXE2E/src/Cargo.lock"
@@ -325,6 +331,8 @@ for d in "$OSXE2E/pkg/bin" "$OSXE2E/src_osx/target/bin"; do
 done
 RC_PKG="$(run_osx_build "$OSXE2E/pkg" packaged)"
 check "build.sh: packaged layout (image COPY target -> dir) builds (rc=0)" '[ "$RC_PKG" -eq 0 ]'
+check "builder and watcher agree on the preview archive" \
+  '[ -f "$OSXE2E/dist-packaged/ember-0.1.0-preview.g0935221-linux-x86_64.tar.gz" ]'
 RC_SRC="$(run_osx_build "$OSXE2E/src_osx" source)"
 check "build.sh: source layout (<dir>/target/bin) builds (rc=0)" '[ "$RC_SRC" -eq 0 ]'
 RC_MISS="$(run_osx_build "$OSXE2E/miss" missing)"
@@ -337,10 +345,15 @@ CIROOT="$TMP/cisrc"; mkdir -p "$CIROOT/subrepo/.git" "$TMP/cibin"
 cat > "$TMP/cibin/cargo" <<'CARGOSTUB'
 #!/usr/bin/env bash
 printf 'CARGO_PWD=%s\n' "$PWD" >> "$CARGOLOG"
+if [[ $* == 'test --locked --no-run' ]]; then
+  mkdir -p "$CARGO_TARGET_DIR/debug"
+  printf 'fixture CLI\n' > "$CARGO_TARGET_DIR/debug/ember"
+fi
 exit 0
 CARGOSTUB
 chmod +x "$TMP/cibin/cargo"
 CARGOLOG="$TMP/cargo.log"; : > "$CARGOLOG"; export CARGOLOG
+export CARGO_TARGET_DIR="$CIROOT/target"
 ( cd "$CIROOT" && PATH="$TMP/cibin:$PATH" EMBER_CI_MODE=native EMBER_CI_SRC=subrepo \
     "$ROOT/scripts/ci.sh" ) >"$TMP/ci-rel.log" 2>&1
 RC=$?
