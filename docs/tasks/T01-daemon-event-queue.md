@@ -88,7 +88,9 @@
 > `session_conn.rs`) runs on the D2 thread with a single live driver,
 > reconnectable attach, attach-scoped detach and fail-closed stale/missing
 > prompt ids, and bound-hash approvals routed only to the requesting
-> client. The socket client (`src/cli/tui_client.rs`) attaches on the
+> client. The connection clears its scoped driver once, directly in the
+> hub; the detach acknowledgement reports that same operation, not a
+> race with an actor command. The socket client (`src/cli/tui_client.rs`) attaches on the
 > interactive TTY path only: absent/stale daemon falls back in-process,
 > live-but-incompatible fails closed; `--once`/`--resume`/REPL/non-TTY are
 > untouched (T7 byte parity). Covered by `tests/t01_tui_client.rs` and

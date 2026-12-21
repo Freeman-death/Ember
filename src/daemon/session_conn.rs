@@ -119,7 +119,7 @@ pub async fn dispatch_session(
         Request::SessionDetach {
             client_id,
             attach_id,
-        } => session_detach(env, client_id, attach_id, engine, hub, &writer, attached).await,
+        } => session_detach(env, client_id, attach_id, hub, &writer, attached).await,
         Request::SessionPrompt {
             client_id,
             attach_id,
@@ -270,7 +270,6 @@ async fn session_detach(
     env: &RequestEnvelope,
     client_id: &str,
     attach_id: &Option<String>,
-    engine: &EngineControl,
     hub: &SessionHub,
     writer: &ConnWriter,
     attached: &Option<Attached>,
@@ -285,7 +284,8 @@ async fn session_detach(
             .filter(|a| a.client_id == client_id)
             .map(|a| a.attach_id.clone())
     });
-    engine.session_detach(client_id, resolved.as_deref());
+    // The connection owns this clear and its result. Enqueuing a second
+    // clear lets the actor win the race and turn a success into a false reply.
     let cleared = resolved
         .as_deref()
         .map(|att| hub.clear_driver_attach(client_id, att))
@@ -456,9 +456,8 @@ pub async fn handle_session_request(
 
 /// Disconnect cleanup for one connection's attach: stop forwarding,
 /// release ownership. The daemon session itself survives.
-pub fn detach_on_disconnect(engine: &EngineControl, hub: &SessionHub, attached: &Attached) {
+pub fn detach_on_disconnect(_engine: &EngineControl, hub: &SessionHub, attached: &Attached) {
     attached.stop_and_wake();
-    engine.session_detach(&attached.client_id, Some(&attached.attach_id));
     hub.clear_driver_attach(&attached.client_id, &attached.attach_id);
 }
 
