@@ -45,6 +45,8 @@ a status entry.
   `dispatcher.claim_prewarm.skipped` and the first claim prepares as usual.
   SQLite synchronous stays FULL. WP-2 awaits review.
 
+- [ ] [#208](https://github.com/Freeman-death/Ember/issues/208) — single-owner socket detach on `fix/031-detach-owner`.
+
 - [Release acceptance evidence](../releases/v0.3.0-evidence.md) merged in #131. Candidate verification is underway.
 - T19 live evaluation and reports remain tracked by [#106](https://github.com/Freeman-death/Ember/issues/106).
 - [#31](https://github.com/Freeman-death/Ember/issues/31) tracks the v0.3.0 release gate, including the merged [ASCII brand and splash](https://github.com/Freeman-death/Ember/pull/125).
