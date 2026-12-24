@@ -87,12 +87,9 @@ jobs:
           fi
           CARGO_V="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
           [ -n "$CARGO_V" ] || { echo "could not read [package] version from Cargo.toml" >&2; exit 1; }
-          SHORT="${GITHUB_SHA::7}"
-          if [ "$CHANNEL" = "preview" ]; then
-            VERSION="${CARGO_V}-preview.${SHORT}"
-          else
-            VERSION="${CARGO_V}"
-          fi
+          . scripts/release/lib.sh
+          SHORT="$(short_sha "$GITHUB_SHA")"
+          VERSION="$(release_version "$CARGO_V" "$CHANNEL" "$GITHUB_SHA")"
           echo "event=${GITHUB_SHA} channel=${CHANNEL} cargo=${CARGO_V} version=${VERSION}"
           {
             echo "channel=${CHANNEL}"

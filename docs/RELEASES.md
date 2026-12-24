@@ -55,7 +55,7 @@ Key invariants:
 
 | Channel | Version / tag | GitHub | Who triggers |
 |---|---|---|---|
-| preview | `<cargo-version>-preview.<shortsha>` e.g. `0.1.0-preview.559d2b8` | prerelease | automatic, every successful `main` build |
+| preview | `<cargo-version>-preview.g<shortsha>` e.g. `0.3.0-preview.g0935221` (the `g` prevents numeric leading-zero errors) | prerelease | automatic, every successful `main` build |
 | stable | `<cargo-version>` e.g. `0.2.0` | latest | automatic build, but publication **held** until the exact SHA is approved |
 
 The version is written into the binary at build time, the tag and the archive

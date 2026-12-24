@@ -37,6 +37,8 @@ a status entry.
 
 ## Current focus
 
+- [ ] [#205](https://github.com/Freeman-death/Ember/issues/205) — SemVer-safe preview versions on `fix/031-preview-semver` (v0.3.1).
+
 - T00e WP-1 claimed on `codex/t00e-wp1` — [PR #90](https://github.com/Freeman-death/Ember/pull/90) measures statement caching.
   Dispatcher startup prepares the normal batch claim without executing it.
   If the connection is busy or preparation fails, the daemon logs

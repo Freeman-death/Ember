@@ -128,7 +128,7 @@ tick() {
     die "build failed for $sha; not publishing and not advancing state"
   fi
   version="$(cargo_version "$src")"
-  [ "$channel" = "preview" ] && version="${version}-preview.$(short_sha "$sha")"
+  version="$(release_version "$version" "$channel" "$sha")"
 
   # --- Hand off to the isolated publisher ----------------------------------
   # The builder holds no publish credential. On success it writes a pending
