@@ -136,3 +136,112 @@ async fn bridge_exit_does_not_duplicate_finished_turn_before_next_prompt() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn expired_bridge_rejects_rearm_and_discards_late_terminal() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, mut peer) = attach().await;
+        let handle = client.handle();
+        let (ui, events) = std::sync::mpsc::channel();
+        let watchdog = Arc::new(TurnWatchdog::new());
+        submit(&handle, &ui, &watchdog).await;
+        assert!(matches!(
+            read_request(&mut peer).await,
+            Request::SessionPrompt { .. }
+        ));
+        // Expire the actual submission before starting the bridge, without sleeping.
+        assert!(watchdog.remaining().is_some());
+        watchdog.deadline.store(1, Ordering::SeqCst);
+        let bridge = spawn_event_bridge(
+            client,
+            build_app(&SessionSnapshot::default()),
+            Arc::new(ApprovalSlot::new()),
+            ui.clone(),
+            handle.clone(),
+            watchdog.clone(),
+        );
+        let failure = loop {
+            if let Ok(event) = events.try_recv() {
+                break event;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(matches!(failure, UiEvent::TurnFailed(msg) if msg == NO_TERMINAL_EVENT));
+        submit(&handle, &ui, &watchdog).await;
+        let rearmed = watchdog.remaining().is_some();
+        let late = ResponseEnvelope::ui("fixture", UiEventWire::TurnFinished);
+        peer.write_all(to_line(&late).unwrap().as_bytes())
+            .await
+            .unwrap();
+        peer.shutdown().await.unwrap();
+        bridge.await.unwrap();
+        let rejected = events.try_recv();
+        assert!(
+            matches!(&rejected, Ok(UiEvent::TurnFailed(msg)) if msg.contains("Reconnect")),
+            "expected local rejection, got {rejected:?}"
+        );
+        assert!(!rearmed, "must not rearm on this stream");
+        assert!(events.try_recv().is_err());
+        assert!(watchdog.remaining().is_none());
+        assert!(matches!(
+            read_request(&mut peer).await,
+            Request::SessionDetach { .. }
+        ));
+        // Fence the command queue: even after detach the writer is still live.
+        handle.detach().unwrap();
+        assert!(matches!(
+            read_request(&mut peer).await,
+            Request::SessionDetach { .. }
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn expiry_denies_pending_approval_and_detaches() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, mut peer) = attach().await;
+        let handle = client.handle();
+        let slot = Arc::new(ApprovalSlot::new());
+        let watchdog = Arc::new(TurnWatchdog::new());
+        let (ui, events) = std::sync::mpsc::channel();
+        let bridge = spawn_event_bridge(
+            client,
+            build_app(&SessionSnapshot::default()),
+            slot.clone(),
+            ui,
+            handle,
+            watchdog.clone(),
+        );
+        let request = ApprovalRequestView {
+            request_id: "pending".into(),
+            tool: "fixture".into(),
+            summary: String::new(),
+            thread_id: "thread".into(),
+            tool_call_id: "call".into(),
+            bound_hash: "hash".into(),
+            bound: true,
+        };
+        let approval = ResponseEnvelope::approval_request("fixture", request);
+        peer.write_all(to_line(&approval).unwrap().as_bytes())
+            .await
+            .unwrap();
+        while slot.take_pending().is_none() {
+            tokio::task::yield_now().await;
+        }
+        watchdog.arm(Duration::ZERO);
+        bridge.await.unwrap();
+        assert!(matches!(events.try_recv(), Ok(UiEvent::TurnFailed(_))));
+        let commands = [read_request(&mut peer).await, read_request(&mut peer).await];
+        assert!(commands
+            .iter()
+            .any(|cmd| matches!(cmd, Request::SessionDetach { .. })));
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            Request::ApprovalDecide { allow: false, request_id, bound_hash, .. }
+                if request_id == "pending" && bound_hash == "hash"
+        )));
+    })
+    .await
+    .unwrap();
+}

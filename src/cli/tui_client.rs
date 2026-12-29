@@ -88,6 +88,7 @@ fn bridge_approval(
     slot: Arc<ApprovalSlot>,
     handle: ember::daemon::client::SessionClientHandle,
     request: ApprovalRequestView,
+    watchdog: Arc<TurnWatchdog>,
 ) {
     std::thread::spawn(move || {
         let view = ember::tui::app::ApprovalView {
@@ -101,9 +102,10 @@ fn bridge_approval(
             view,
             bound: request.bound,
         });
+        let closed = watchdog.bridge_closed();
         let _ = handle.decide(
             &request,
-            matches!(decision, ember::approver::Decision::Allow),
+            closed.is_none() && matches!(decision, ember::approver::Decision::Allow),
         );
     });
 }
@@ -111,7 +113,8 @@ fn bridge_approval(
 /// Fixed, sanitized text for a turn that never produced a terminal event.
 /// It carries no provider text, no path and no daemon detail.
 const NO_TERMINAL_EVENT: &str =
-    "The daemon accepted this turn but never reported how it ended. Try again.";
+    "The daemon accepted this turn but never reported how it ended. Reconnect to check its status.";
+const EXPIRED: &str = "Turn timed out. Reconnect before sending another prompt.";
 
 /// Default bound on how long an accepted turn may go without a terminal
 /// event. It must exceed the daemon's own turn budget so it can never
@@ -147,8 +150,14 @@ fn send_prompt(
     // The command writer can outlive the event reader. Serialize the local
     // enqueue and arm with EOF so no prompt is left without a consumer.
     let closed = watchdog.bridge_closed();
-    let result = if *closed {
-        Err("Daemon disconnected.".to_owned())
+    let result = if let Some(reason) = *closed {
+        Err(reason.to_owned())
+    } else if watchdog.snapshot().is_some() {
+        // Never replace an accepted prompt while expiry is competing for the lock.
+        let _ = ui_tx.send(ember::tui::UiEvent::Notice(
+            "Prompt not sent. A turn is already in progress.".into(),
+        ));
+        return;
     } else {
         send(prompt)
     };
@@ -173,12 +182,10 @@ fn send_prompt(
 /// explicit error instead of a silent hang.
 #[derive(Debug)]
 struct TurnWatchdog {
-    closed: std::sync::Mutex<bool>,
+    closed: std::sync::Mutex<Option<&'static str>>,
     /// Absolute deadline in nanos after `epoch`; `0` means no turn in flight.
     deadline: AtomicU64,
-    /// Bumped by every arm. A terminal event only disarms the turn it belongs
-    /// to, so a late event from an already-reported turn cannot silently remove
-    /// the bound from the turn that replaced it.
+    /// Local wait generation only: daemon terminals carry no turn identity.
     generation: AtomicU64,
     epoch: Instant,
     /// Wakes the bridge when a turn is armed, so a turn that produces no event
@@ -189,7 +196,7 @@ struct TurnWatchdog {
 impl TurnWatchdog {
     fn new() -> Self {
         Self {
-            closed: std::sync::Mutex::new(false),
+            closed: std::sync::Mutex::new(None),
             deadline: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -197,13 +204,13 @@ impl TurnWatchdog {
         }
     }
 
-    fn bridge_closed(&self) -> std::sync::MutexGuard<'_, bool> {
+    fn bridge_closed(&self) -> std::sync::MutexGuard<'_, Option<&'static str>> {
         self.closed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn close(&self) -> bool {
         let mut closed = self.bridge_closed();
-        *closed = true;
+        closed.get_or_insert("Daemon disconnected.");
         self.deadline.swap(0, Ordering::SeqCst) != 0
     }
 
@@ -263,10 +270,17 @@ impl TurnWatchdog {
     /// Consume the expiry. Returns `true` at most once per armed turn, so one
     /// turn can never report two failures.
     fn take_expiry(&self, generation: u64) -> bool {
+        // A late terminal cannot be distinguished from a future turn's. Retire
+        // this stream under the enqueue lock before publishing the failure.
+        let mut closed = self.bridge_closed();
         if self.generation.load(Ordering::SeqCst) != generation {
             return false;
         }
-        self.deadline.swap(0, Ordering::SeqCst) != 0
+        if self.deadline.swap(0, Ordering::SeqCst) == 0 {
+            return false;
+        }
+        *closed = Some(EXPIRED);
+        true
     }
 }
 
@@ -446,14 +460,15 @@ fn spawn_event_bridge(
             let (ev, generation) = match bridge_step(&mut client.events, &watchdog).await {
                 BridgeStep::Event { event, generation } => (*event, generation),
                 BridgeStep::TurnLost => {
-                    // An accepted turn ended without telling us how: say so
-                    // exactly once instead of waiting forever.
+                    slot.close();
+                    let _ = command_handle.detach();
                     let _ = ui_tx.send(ember::tui::UiEvent::TurnFailed(
                         NO_TERMINAL_EVENT.to_string(),
                     ));
-                    continue;
+                    break;
                 }
                 BridgeStep::Closed { armed } => {
+                    slot.close();
                     // The stream died with a turn still in flight: that turn
                     // ends here, once, instead of spinning forever.
                     if armed {
@@ -476,7 +491,7 @@ fn spawn_event_bridge(
                     apply_snapshot(&app, &snap);
                 }
                 ember::daemon::client::SessionEvent::Approval(req) => {
-                    bridge_approval(slot.clone(), command_handle.clone(), req);
+                    bridge_approval(slot.clone(), command_handle.clone(), req, watchdog.clone());
                 }
                 ember::daemon::client::SessionEvent::Error {
                     command,
