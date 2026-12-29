@@ -95,6 +95,9 @@
 > live-but-incompatible fails closed; `--once`/`--resume`/REPL/non-TTY are
 > untouched (T7 byte parity). Covered by `tests/t01_tui_client.rs` and
 > both `p4-shots.sh` modes in `ci.sh --full`.
+> The client watchdog counts from each prompt submission, not the age of
+> the connection. A closed event bridge consumes the pending deadline;
+> later prompts fail locally without enqueueing a request (#193).
 > **Slice 7 (ingress merge) DONE (PR #37).** Daemon-hosted HTTP listener
 > behind the default-off `http-ingress` cargo feature
 > (`src/daemon/ingress.rs`): `ember daemon --http` validates and binds
