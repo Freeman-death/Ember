@@ -1,4 +1,15 @@
-use ember::agent::{Session, TurnStats};
+use ember::agent::{Session, SessionError, TurnStats};
+
+fn resume_failure(error: &SessionError) -> i32 {
+    // Never forward arbitrary upstream or provider text to the CLI.
+    match error {
+        SessionError::Store(ember::store::SqliteStoreError::Database { .. }) => {
+            eprintln!("resume failed: {error}");
+        }
+        _ => eprintln!("resume failed: pending job outcome uncertain; reconcile before retrying"),
+    }
+    1
+}
 
 pub(crate) fn print_stats(label: &str, stats: &TurnStats) {
     eprintln!(
@@ -9,8 +20,10 @@ pub(crate) fn print_stats(label: &str, stats: &TurnStats) {
 
 pub(crate) async fn run_once(session: &mut Session, prompt: &str) -> i32 {
     // Resume first (continuation output precedes the new prompt's reply).
-    if let Ok(Some(stats)) = session.resume_pending_jobs().await {
-        print_stats("resumed", &stats);
+    match session.resume_pending_jobs().await {
+        Ok(Some(stats)) => print_stats("resumed", &stats),
+        Ok(None) => {}
+        Err(error) => return resume_failure(&error),
     }
     match session.send_and_drive(prompt).await {
         Ok(stats) => {
@@ -37,9 +50,6 @@ pub(crate) async fn run_resume(session: &mut Session) -> i32 {
             );
             0
         }
-        Err(e) => {
-            eprintln!("resume failed: {e}");
-            1
-        }
+        Err(error) => resume_failure(&error),
     }
 }

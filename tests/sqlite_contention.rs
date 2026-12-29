@@ -216,6 +216,24 @@ fn running_job_resumes_once_after_early_unlock() {
 
 #[test]
 fn done_job_resume_is_bounded_and_retry_delivers_once() {
+    busy_delivery(resume);
+}
+
+#[test]
+fn done_job_blocks_new_prompt_on_resume_failure() {
+    let (dir, db) = busy_delivery(|dir| launch_prompt(dir, "deny", "private-canary"));
+    let retry = finish(launch_prompt(&dir, "deny", "private-canary"), 5);
+    assert!(retry.status.success());
+    assert_eq!(retry.stdout, b"Scripted reply to: private-canary\n");
+    verify(&db, 8);
+    let prompts: i64 = db.query_row(
+        "SELECT COUNT(*) FROM messages WHERE json_extract(message_json,'$.content.text')='private-canary'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(prompts, 1);
+}
+
+fn busy_delivery(start: impl FnOnce(&TempDir) -> Child) -> (TempDir, Connection) {
     let (dir, db, log) = running_job();
     db.execute_batch("ROLLBACK").unwrap();
     await_job(|| {
@@ -223,7 +241,7 @@ fn done_job_resume_is_bounded_and_retry_delivers_once() {
             .unwrap()
     });
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let output = finish(resume(&dir), 20);
+    let output = finish(start(&dir), 20);
     assert!(output.stdout.is_empty());
     failure(
         output,
@@ -240,4 +258,82 @@ fn done_job_resume_is_bounded_and_retry_delivers_once() {
         .unwrap();
     assert!(pending);
     check_delivery(&dir, &db, &log, finish(resume(&dir), 5));
+    (dir, db)
+}
+
+#[test]
+fn healthy_worker_finishes_while_resume_waits() {
+    let (dir, db, log) = running_job();
+    db.execute_batch("ROLLBACK").unwrap();
+    check_delivery(&dir, &db, &log, finish(resume(&dir), 5));
+}
+
+#[cfg(unix)]
+fn uncertain_job(dir: &TempDir, db: &Connection, status: &str, executions: i64) {
+    for attempt in 0..3 {
+        let output = match attempt {
+            0 => {
+                let output = finish(resume(dir), 20);
+                db.execute_batch("ROLLBACK").unwrap();
+                output
+            }
+            1 => finish(resume(dir), 5),
+            _ => finish(launch_prompt(dir, "deny", "private-canary"), 5),
+        };
+        assert!(output.stdout.is_empty());
+        failure(output, "resume failed: pending job outcome uncertain");
+        verify(db, 4);
+        let unchanged: bool = db
+            .query_row(
+                "SELECT COUNT(*)=1 AND status=?1 AND executions=?2 AND result_text IS NULL
+                 AND error_text IS NULL AND delivered_at IS NULL FROM jobs",
+                rusqlite::params![status, executions],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(unchanged);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_result_blocked_by_writer_is_not_replayed() {
+    let (dir, db, log) = running_job();
+    uncertain_job(&dir, &db, "running", 1);
+    let receipt = std::fs::read_to_string(log).unwrap();
+    assert_eq!(receipt.matches("delayed job 'proof' completed").count(), 1);
+    assert_eq!(receipt.matches("cannot write result").count(), 1);
+    assert!(receipt.contains("database busy"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelled_before_spawn_is_not_replayed() {
+    let (dir, db) = setup();
+    // Opening the append-only worker log blocks between durable intent and spawn.
+    let jobs = dir.path().join("data/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let log = jobs.join("scripted-call-1.log");
+    assert!(Command::new("mkfifo")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg(&log)
+        .status()
+        .unwrap()
+        .success());
+    let mut parent = launch_prompt(&dir, "allow", "please run a delayed job now");
+    await_job(|| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE status='dispatched' AND worker_pid IS NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    parent.kill().unwrap();
+    assert!(!parent.wait().unwrap().success());
+    std::fs::remove_file(&log).unwrap();
+    uncertain_job(&dir, &db, "dispatched", 0);
+    assert!(!log.exists());
 }
