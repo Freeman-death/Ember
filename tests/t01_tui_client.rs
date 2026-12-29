@@ -1709,7 +1709,7 @@ async fn idle_snapshot(
     snapshot
 }
 
-async fn exercise_profile_switch(path: PathBuf, prompt: &str) {
+async fn switch_live_profile(path: PathBuf, prompt: &str) -> (SessionClient, String) {
     use ember::tui::Effect;
     let (mut client, initial) = SessionClient::connect_attach(&path, "profile-live")
         .await
@@ -1737,8 +1737,13 @@ async fn exercise_profile_switch(path: PathBuf, prompt: &str) {
     assert!(snapshot
         .context_segments
         .contains(&("System prompt".into(), prompt.len())));
+    (client, initial.root_thread_id)
+}
+
+async fn exercise_profile_switch(path: PathBuf, prompt: &str) {
+    let (mut client, root) = switch_live_profile(path, prompt).await;
     assert_profile_turn(&mut client, "after").await;
-    idle_snapshot(&mut client, root).await;
+    idle_snapshot(&mut client, &root).await;
 }
 
 #[test]
@@ -1763,6 +1768,59 @@ fn live_profile_switch_keeps_daemon_conversation_and_refreshes_context() {
     stop_daemon(daemon);
     result.unwrap().unwrap();
     assert_eq!(db.selected_agent_profile_id().unwrap(), "focused");
+}
+
+#[test]
+fn live_profile_switch_failed_history_commit_ends_the_turn() {
+    let dir = short_data_dir("switch-fail");
+    let db_path = dir.path().join("ember.db");
+    let db = ember::store::Db::open(&db_path).unwrap();
+    let prompt = "Live profile é";
+    db.create_agent_profile("focused", "Focused", prompt, None)
+        .unwrap();
+    // Abort only the second assistant insert, after model output and before
+    // Infinity can publish CompletionFinished. No timing or lock races.
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_after BEFORE INSERT ON messages WHEN NEW.ord = 3
+         BEGIN SELECT RAISE(ABORT, 'private-canary'); END",
+    )
+    .unwrap();
+    let daemon = spawn_daemon(dir.path(), &[]);
+    let path = wait_for_socket(dir.path());
+    let result = rt().block_on(async {
+        tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let (mut client, root) = switch_live_profile(path, prompt).await;
+                client.prompt("after").unwrap();
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    // A partial delta may have streamed before the failure
+                    // signal wins the biased select over queued model events.
+                    let mut event = client.events.recv().await;
+                    if let Some(SessionEvent::Ui(UiEvent::TextDelta(text))) = &event {
+                        assert_eq!(text, "Scripted reply to: after");
+                        event = client.events.recv().await;
+                    }
+                    assert!(
+                        matches!(&event, Some(SessionEvent::Ui(UiEvent::TurnFailed(message)))
+                        if message == "Turn failed. Try again."),
+                        "{event:?}"
+                    );
+                })
+                .await
+                .expect("missing terminal outcome after failed history commit");
+                idle_snapshot(&mut client, &root).await;
+            })
+            .await
+        })
+        .await
+    });
+    stop_daemon(daemon);
+    result.unwrap().unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
 }
 
 #[test]

@@ -374,9 +374,9 @@ impl Session {
 
         let handle = attach_or_launch_root(&system, &db, &config).await?;
         let root_id = handle.thread_id().as_str().to_string();
-        if !interactive_startup {
-            db.observe_root_history(&root_id);
-        }
+        // Interactive turns also need the typed failure: a failed history
+        // sync emits Info but never the CompletionFinished they wait for.
+        db.observe_root_history(&root_id);
         if let Ok(mut guard) = system_slot.lock() {
             *guard = Some(system);
         }
