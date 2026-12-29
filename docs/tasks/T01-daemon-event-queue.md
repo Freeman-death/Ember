@@ -98,6 +98,8 @@
 > The client watchdog counts from each prompt submission, not the age of
 > the connection. A closed event bridge consumes the pending deadline;
 > later prompts fail locally without enqueueing a request (#193).
+> A timeout retires the stream because a late terminal has no turn ID.
+> Pending approvals fail closed. Reconnect to check the outcome before retrying.
 > **Slice 7 (ingress merge) DONE (PR #37).** Daemon-hosted HTTP listener
 > behind the default-off `http-ingress` cargo feature
 > (`src/daemon/ingress.rs`): `ember daemon --http` validates and binds
