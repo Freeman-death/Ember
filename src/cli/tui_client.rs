@@ -144,7 +144,15 @@ fn send_prompt(
     watchdog: &TurnWatchdog,
     send: impl FnOnce(&str) -> Result<(), String>,
 ) {
-    match send(prompt) {
+    // The command writer can outlive the event reader. Serialize the local
+    // enqueue and arm with EOF so no prompt is left without a consumer.
+    let closed = watchdog.bridge_closed();
+    let result = if *closed {
+        Err("Daemon disconnected.".to_owned())
+    } else {
+        send(prompt)
+    };
+    match result {
         Ok(()) => {
             watchdog.arm(turn_deadline());
         }
@@ -165,6 +173,7 @@ fn send_prompt(
 /// explicit error instead of a silent hang.
 #[derive(Debug)]
 struct TurnWatchdog {
+    closed: std::sync::Mutex<bool>,
     /// Absolute deadline in nanos after `epoch`; `0` means no turn in flight.
     deadline: AtomicU64,
     /// Bumped by every arm. A terminal event only disarms the turn it belongs
@@ -180,6 +189,7 @@ struct TurnWatchdog {
 impl TurnWatchdog {
     fn new() -> Self {
         Self {
+            closed: std::sync::Mutex::new(false),
             deadline: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             epoch: Instant::now(),
@@ -187,10 +197,25 @@ impl TurnWatchdog {
         }
     }
 
+    fn bridge_closed(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.closed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn close(&self) -> bool {
+        let mut closed = self.bridge_closed();
+        *closed = true;
+        self.deadline.swap(0, Ordering::SeqCst) != 0
+    }
+
     /// Arm for one turn, returning its generation. A later call replaces the
     /// previous deadline with a new generation.
     fn arm(&self, budget: Duration) -> u64 {
-        let nanos = budget.as_nanos().min(u128::from(u64::MAX)) as u64;
+        let nanos = self
+            .epoch
+            .elapsed()
+            .saturating_add(budget)
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.deadline.store(nanos.max(1), Ordering::SeqCst);
         self.armed.notify_one();
@@ -359,7 +384,7 @@ async fn bridge_step(
     loop {
         match watchdog.snapshot() {
             Some((generation, left)) => match tokio::time::timeout(left, events.recv()).await {
-                Ok(received) => return event_or_closed(received, generation),
+                Ok(received) => return event_or_closed(received, generation, watchdog),
                 Err(_elapsed) => {
                     if watchdog.take_expiry(generation) {
                         return BridgeStep::TurnLost;
@@ -378,17 +403,24 @@ async fn bridge_step(
                     received = events.recv() => received,
                     () = watchdog.wait_armed() => continue,
                 };
-                return event_or_closed(received, 0);
+                // recv may win against the arm notification. Wait for any
+                // concurrent enqueue to publish its generation first.
+                let generation = {
+                    let _guard = watchdog.bridge_closed();
+                    watchdog.generation.load(Ordering::SeqCst)
+                };
+                return event_or_closed(received, generation, watchdog);
             }
         }
     }
 }
 
-/// Classify a `recv` result. `generation` is the armed turn the wait belonged
-/// to, or `0` when no turn was armed.
+/// Classify a `recv` result. EOF consumes the current turn, even when
+/// the bridge was idle when it began waiting.
 fn event_or_closed(
     received: Option<ember::daemon::client::SessionEvent>,
     generation: u64,
+    watchdog: &TurnWatchdog,
 ) -> BridgeStep {
     match received {
         Some(event) => BridgeStep::Event {
@@ -396,7 +428,7 @@ fn event_or_closed(
             generation,
         },
         None => BridgeStep::Closed {
-            armed: generation != 0,
+            armed: watchdog.close(),
         },
     }
 }
@@ -530,6 +562,9 @@ async fn drive_effects(
         }
     }
 }
+
+#[cfg(test)]
+mod effect_tests;
 
 #[cfg(test)]
 mod tests {
