@@ -37,6 +37,8 @@ pub enum SessionError {
     Message { message: String },
     #[error("{0}")]
     Upstream(String),
+    #[error("pending job outcome uncertain; reconcile before retrying")]
+    UncertainJob,
 }
 
 impl From<&str> for SessionError {
@@ -737,8 +739,7 @@ impl Session {
                 if job.status == "done" || job.status == "failed" {
                     let msg = Db::job_result_message(job);
                     self.handle.send(msg, &job.tool_call_id).await?;
-                    // Mark after send; crash redelivery uses the same call
-                    // ID so the runtime deduplicates against history.
+                    // Redelivery after a crash deduplicates by call ID.
                     self.db.mark_job_delivered(&thread_id, &job.tool_call_id)?;
                     eprintln!(
                         "[resumed] delivered result for job {} ({})",
@@ -755,14 +756,13 @@ impl Session {
                 }
                 continue;
             }
-            // Re-read after one poll: a worker can commit and exit between
-            // the ledger read and the probe. Never infer a result or replay.
+            // Recheck: a worker can commit and exit between read and probe.
             let missing = pending
                 .iter()
                 .find(|job| !job.worker_pid.is_some_and(tools::job::pid_alive))
                 .map(|job| job.tool_call_id.clone());
             if missing.is_some() && missing == uncertain {
-                return Err("pending job outcome uncertain; reconcile before retrying".into());
+                return Err(SessionError::UncertainJob);
             }
             uncertain = missing;
             if polls > 3700 {
