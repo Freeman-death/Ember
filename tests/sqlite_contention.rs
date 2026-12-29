@@ -17,11 +17,17 @@ fn resume(dir: &TempDir) -> Child {
 }
 
 fn launch_fake(dir: &TempDir, permission: &str, args: &[&str]) -> Child {
-    let root = dir.path();
-    Command::new(env!("CARGO_BIN_EXE_ember"))
+    ember(dir)
         .args(["--fake", "--permission-mode", permission])
         .args(args)
-        .stdin(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn ember(dir: &TempDir) -> Command {
+    let root = dir.path();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ember"));
+    cmd.stdin(Stdio::null())
         .current_dir(root)
         .env_clear()
         .env("HOME", root)
@@ -32,9 +38,8 @@ fn launch_fake(dir: &TempDir, permission: &str, args: &[&str]) -> Child {
         .env("EMBER_DB", root.join("data/ember.db"))
         .env("EMBER_USER_SKILLS_DIR", root.join("skills"))
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+        .stderr(Stdio::piped());
+    cmd
 }
 
 fn finish(mut child: Child, seconds: u64) -> Output {
@@ -298,8 +303,47 @@ fn uncertain_job(dir: &TempDir, db: &Connection, status: &str, executions: i64) 
 #[cfg(unix)]
 #[test]
 fn worker_result_blocked_by_writer_is_not_replayed() {
-    let (dir, db, log) = running_job();
-    uncertain_job(&dir, &db, "running", 1);
+    let (dir, db, log) = dispatched_job();
+    let (thread, call): (String, String) = db
+        .query_row("SELECT thread_id, tool_call_id FROM jobs", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    db.execute_batch("ROLLBACK").unwrap();
+    // Own the real worker so its exit is observable even without a reaping PID 1.
+    let file = std::fs::File::create(&log).unwrap();
+    let worker = ember(&dir)
+        .args([
+            "__job-worker",
+            "--db",
+            "data/ember.db",
+            "--thread-id",
+            &thread,
+            "--job-id",
+            &call,
+            "--seconds",
+            "2",
+            "--label",
+            "proof",
+        ])
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .spawn()
+        .unwrap();
+    let pid = worker.id();
+    std::thread::scope(|scope| {
+        let reaper = scope.spawn(move || finish(worker, 20));
+        await_job(|| {
+            db.query_row(
+            "SELECT status='running' AND executions=1 AND worker_pid=?1 AND delivered_at IS NULL FROM jobs",
+            [pid], |r| r.get(0),
+        ).unwrap()
+        });
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        verify(&db, 4);
+        uncertain_job(&dir, &db, "running", 1);
+        assert_eq!(reaper.join().unwrap().status.code(), Some(1));
+    });
     let receipt = std::fs::read_to_string(log).unwrap();
     assert_eq!(receipt.matches("delayed job 'proof' completed").count(), 1);
     assert_eq!(receipt.matches("cannot write result").count(), 1);
@@ -307,8 +351,7 @@ fn worker_result_blocked_by_writer_is_not_replayed() {
 }
 
 #[cfg(unix)]
-#[test]
-fn cancelled_before_spawn_is_not_replayed() {
+fn dispatched_job() -> (TempDir, Connection, std::path::PathBuf) {
     let (dir, db) = setup();
     // Opening the append-only worker log blocks between durable intent and spawn.
     let jobs = dir.path().join("data/jobs");
@@ -334,6 +377,13 @@ fn cancelled_before_spawn_is_not_replayed() {
     parent.kill().unwrap();
     assert!(!parent.wait().unwrap().success());
     std::fs::remove_file(&log).unwrap();
+    (dir, db, log)
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelled_before_spawn_is_not_replayed() {
+    let (dir, db, log) = dispatched_job();
     uncertain_job(&dir, &db, "dispatched", 0);
     assert!(!log.exists());
 }
