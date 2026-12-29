@@ -95,6 +95,14 @@
 > live-but-incompatible fails closed; `--once`/`--resume`/REPL/non-TTY are
 > untouched (T7 byte parity). Covered by `tests/t01_tui_client.rs` and
 > both `p4-shots.sh` modes in `ci.sh --full`.
+> **Interactive history failures (#138).** A live profile switch preserves
+> the startup root. If its history write fails, Infinity emits `Info` but
+> no `CompletionFinished`. The driver observes the typed store failure so
+> the client gets a sanitized `TurnFailed` instead of waiting indefinitely.
+> Restart the session before using that invalidated root again. This covers
+> the startup root, not a later selection of a different conversation.
+> The forced rollback reproduces the symptom; the original stress incident
+> had no trace establishing its cause.
 > **Slice 7 (ingress merge) DONE (PR #37).** Daemon-hosted HTTP listener
 > behind the default-off `http-ingress` cargo feature
 > (`src/daemon/ingress.rs`): `ember daemon --http` validates and binds
