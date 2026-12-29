@@ -98,6 +98,8 @@
 > The client watchdog counts from each prompt submission, not the age of
 > the connection. A closed event bridge consumes the pending deadline;
 > later prompts fail locally without enqueueing a request (#193).
+> A timeout retires the stream because a late terminal has no turn ID.
+> Pending approvals fail closed. Reconnect to check the outcome before retrying.
 > **Interactive history failures (#138).** A live profile switch preserves
 > the startup root. If its history write fails, Infinity emits `Info` but
 > no `CompletionFinished`. The driver observes the typed store failure so
