@@ -37,6 +37,8 @@ pub enum SessionError {
     Message { message: String },
     #[error("{0}")]
     Upstream(String),
+    #[error("pending job outcome uncertain; reconcile before retrying")]
+    UncertainJob,
 }
 
 impl From<&str> for SessionError {
@@ -374,9 +376,9 @@ impl Session {
 
         let handle = attach_or_launch_root(&system, &db, &config).await?;
         let root_id = handle.thread_id().as_str().to_string();
-        if !interactive_startup {
-            db.observe_root_history(&root_id);
-        }
+        // Interactive turns also need the typed failure: a failed history
+        // sync emits Info but never the CompletionFinished they wait for.
+        db.observe_root_history(&root_id);
         if let Ok(mut guard) = system_slot.lock() {
             *guard = Some(system);
         }
@@ -725,21 +727,19 @@ impl Session {
     pub async fn resume_pending_jobs(&mut self) -> Result<Option<TurnStats>, SessionError> {
         let thread_id = self.thread_id();
         let mut delivered_any = false;
-        let mut waited_secs: i64 = 0;
+        let mut polls = 0;
+        let mut uncertain = None;
         loop {
             let pending = self.db.pending_jobs_for_thread(&thread_id)?;
             if pending.is_empty() {
-                break;
+                return Ok(delivered_any.then(TurnStats::default));
             }
             let mut any_done = false;
             for job in &pending {
                 if job.status == "done" || job.status == "failed" {
                     let msg = Db::job_result_message(job);
-                    let dedup = job.tool_call_id.clone();
-                    self.handle.send(msg, &dedup).await?;
-                    // Mark only after a successful send; a crash in between
-                    // redelivers with the same dedup id and the runtime
-                    // deduplicates against history.
+                    self.handle.send(msg, &job.tool_call_id).await?;
+                    // Redelivery after a crash deduplicates by call ID.
                     self.db.mark_job_delivered(&thread_id, &job.tool_call_id)?;
                     eprintln!(
                         "[resumed] delivered result for job {} ({})",
@@ -750,30 +750,30 @@ impl Session {
                 }
             }
             if any_done {
-                // Drive continuation(s) for what we just delivered (incl.
-                // any late child reports); more jobs may still be
-                // running, loop afterwards.
                 let stats = self.drive_until_quiet().await?;
-                let _ = stats;
                 if self.db.pending_jobs_for_thread(&thread_id)?.is_empty() {
                     return Ok(Some(stats));
                 }
                 continue;
             }
-            if waited_secs > 3700 {
+            // Recheck: a worker can commit and exit between read and probe.
+            let missing = pending
+                .iter()
+                .find(|job| !job.worker_pid.is_some_and(tools::job::pid_alive))
+                .map(|job| job.tool_call_id.clone());
+            if missing.is_some() && missing == uncertain {
+                return Err(SessionError::UncertainJob);
+            }
+            uncertain = missing;
+            if polls > 3700 {
                 return Err("timed out waiting for pending job workers".into());
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
-            waited_secs += 1;
-            if waited_secs % 40 == 0 {
+            polls += 1;
+            if polls % 40 == 0 {
                 eprintln!("[resume] waiting for {} pending job(s)…", pending.len());
             }
         }
-        Ok(if delivered_any {
-            Some(TurnStats::default())
-        } else {
-            None
-        })
     }
 
     pub async fn shutdown(self) {

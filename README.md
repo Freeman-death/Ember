@@ -105,6 +105,22 @@ the controls cannot fit.
 Use `/sessions` to switch conversations while idle and `/new` to start a clean
 thread. Ember restores recent conversation text when reopening a thread.
 `ember --resume` delivers pending job results for the saved thread and exits.
+`--once` resumes first. If resume fails, both commands exit 1; `--once` does
+not submit the new prompt. After a database-busy error, let the writer finish,
+run `ember --resume`, then submit the prompt once.
+
+If a pending job has no recorded worker PID or the worker appears gone,
+Ember checks the ledger again after 250 ms. If the same job still lacks a
+live worker and a result, resume reports an uncertain outcome. It leaves
+that job unchanged and never reruns it. Inspect the job ledger, worker log
+and any external effects before retrying. A PID is a waiting hint, not
+proof of worker identity or success. A PID that still appears live keeps
+the existing wait budget (3,701 polls of 250 ms, about 15 minutes plus I/O).
+
+SQLite waits up to 5 seconds **per operation**. The contention tests allow
+20 seconds for an initialized offline CLI with a single orphaned job or a
+completed job awaiting delivery, including startup. This is not a global
+deadline for live workers, provider calls or multiple jobs.
 
 CLI parsing errors exit 2 and write short diagnostics to stderr. Use
 `ember --help` for the full usage. Choose an existing workspace directory and

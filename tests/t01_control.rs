@@ -108,11 +108,15 @@ fn spawn_shipped_daemon(dir: &Path, extra: &[(&str, &str)]) -> Child {
     cmd.spawn().expect("spawn ember daemon")
 }
 
-/// Binding creates the socket path before listen makes it connectable.
+/// A socket path exists before listen and can outlive its daemon.
+fn socket_ready(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
 fn wait_for_socket(dir: &Path) -> PathBuf {
     let path = socket_path(dir);
     wait_until("control socket", Duration::from_secs(60), || {
-        std::os::unix::net::UnixStream::connect(&path).is_ok()
+        socket_ready(&path)
     });
     path
 }
@@ -635,7 +639,9 @@ fn socket_override_and_stale_socket_recovery() {
     // First start with the override: the custom path is bound, the
     // default is not.
     let child = spawn_shipped_daemon(dir.path(), &[("EMBER_DAEMON_SOCKET", custom_str)]);
-    wait_until("custom socket", Duration::from_secs(60), || custom.exists());
+    wait_until("custom socket", Duration::from_secs(60), || {
+        socket_ready(&custom)
+    });
     assert!(
         !socket_path(dir.path()).exists(),
         "the default path must not be used when overridden"
@@ -657,6 +663,7 @@ fn socket_override_and_stale_socket_recovery() {
         custom.exists(),
         "the socket file survives a killed daemon (stale)"
     );
+    assert!(!socket_ready(&custom), "a stale path is not ready");
     let refused = rt()
         .block_on(client::ControlClient::connect(&custom))
         .expect_err("a stale socket refuses the connection");
