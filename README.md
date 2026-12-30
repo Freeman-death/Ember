@@ -44,6 +44,12 @@ for sensitive calls and cannot authorize them unattended.
 See [daemon controls](docs/DAEMON.md), [workflow agents](docs/WORKFLOW-AGENTS.md)
 and [acceptance evidence](docs/releases/v0.3.0-evidence.md).
 
+## Web client preview
+
+Open `web/preview/index.html` from a local checkout to explore the workflow
+editor, settings and approval queue. This [offline prototype](web/preview/README.md)
+simulates both local and SSH connections. It does not control a daemon.
+
 ## Install / update
 
 Install the public release with curl.
