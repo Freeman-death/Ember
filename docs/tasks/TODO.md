@@ -37,11 +37,15 @@ a status entry.
 
 ## Current focus
 
+- [ ] [#205](https://github.com/Freeman-death/Ember/issues/205) — SemVer-safe preview versions on `fix/031-preview-semver` (v0.3.1).
+
 - T00e WP-1 claimed on `codex/t00e-wp1` — [PR #90](https://github.com/Freeman-death/Ember/pull/90) measures statement caching.
   Dispatcher startup prepares the normal batch claim without executing it.
   If the connection is busy or preparation fails, the daemon logs
   `dispatcher.claim_prewarm.skipped` and the first claim prepares as usual.
   SQLite synchronous stays FULL. WP-2 awaits review.
+
+- [ ] [#208](https://github.com/Freeman-death/Ember/issues/208) — single-owner socket detach on `fix/031-detach-owner`.
 
 - [Release acceptance evidence](../releases/v0.3.0-evidence.md) merged in #131. Candidate verification is underway.
 - T19 live evaluation and reports remain tracked by [#106](https://github.com/Freeman-death/Ember/issues/106).

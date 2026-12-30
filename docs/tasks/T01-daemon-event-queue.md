@@ -88,11 +88,26 @@
 > `session_conn.rs`) runs on the D2 thread with a single live driver,
 > reconnectable attach, attach-scoped detach and fail-closed stale/missing
 > prompt ids, and bound-hash approvals routed only to the requesting
-> client. The socket client (`src/cli/tui_client.rs`) attaches on the
+> client. The connection clears its scoped driver once, directly in the
+> hub; the detach acknowledgement reports that same operation, not a
+> race with an actor command. The socket client (`src/cli/tui_client.rs`) attaches on the
 > interactive TTY path only: absent/stale daemon falls back in-process,
 > live-but-incompatible fails closed; `--once`/`--resume`/REPL/non-TTY are
 > untouched (T7 byte parity). Covered by `tests/t01_tui_client.rs` and
 > both `p4-shots.sh` modes in `ci.sh --full`.
+> The client watchdog counts from each prompt submission, not the age of
+> the connection. A closed event bridge consumes the pending deadline;
+> later prompts fail locally without enqueueing a request (#193).
+> A timeout retires the stream because a late terminal has no turn ID.
+> Pending approvals fail closed. Reconnect to check the outcome before retrying.
+> **Interactive history failures (#138).** A live profile switch preserves
+> the startup root. If its history write fails, Infinity emits `Info` but
+> no `CompletionFinished`. The driver observes the typed store failure so
+> the client gets a sanitized `TurnFailed` instead of waiting indefinitely.
+> Restart the session before using that invalidated root again. This covers
+> the startup root, not a later selection of a different conversation.
+> The forced rollback reproduces the symptom; the original stress incident
+> had no trace establishing its cause.
 > **Slice 7 (ingress merge) DONE (PR #37).** Daemon-hosted HTTP listener
 > behind the default-off `http-ingress` cargo feature
 > (`src/daemon/ingress.rs`): `ember daemon --http` validates and binds

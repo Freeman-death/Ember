@@ -1,4 +1,18 @@
-use ember::agent::{Session, TurnStats};
+use ember::agent::{Session, SessionError, TurnStats};
+
+fn resume_diagnostic(error: &SessionError) -> String {
+    // Never forward arbitrary upstream or provider text to the CLI.
+    match error {
+        SessionError::Store(ember::store::SqliteStoreError::Database { .. }) => error.to_string(),
+        SessionError::UncertainJob => error.to_string(),
+        _ => "could not resume the session".into(),
+    }
+}
+
+fn resume_failure(error: &SessionError) -> i32 {
+    eprintln!("resume failed: {}", resume_diagnostic(error));
+    1
+}
 
 pub(crate) fn print_stats(label: &str, stats: &TurnStats) {
     eprintln!(
@@ -9,8 +23,10 @@ pub(crate) fn print_stats(label: &str, stats: &TurnStats) {
 
 pub(crate) async fn run_once(session: &mut Session, prompt: &str) -> i32 {
     // Resume first (continuation output precedes the new prompt's reply).
-    if let Ok(Some(stats)) = session.resume_pending_jobs().await {
-        print_stats("resumed", &stats);
+    match session.resume_pending_jobs().await {
+        Ok(Some(stats)) => print_stats("resumed", &stats),
+        Ok(None) => {}
+        Err(error) => return resume_failure(&error),
     }
     match session.send_and_drive(prompt).await {
         Ok(stats) => {
@@ -37,9 +53,21 @@ pub(crate) async fn run_resume(session: &mut Session) -> i32 {
             );
             0
         }
-        Err(e) => {
-            eprintln!("resume failed: {e}");
-            1
+        Err(error) => resume_failure(&error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_resume_errors_do_not_imply_an_uncertain_job() {
+        for error in [
+            SessionError::Upstream("private provider response".into()),
+            SessionError::from("private continuation failure"),
+        ] {
+            assert_eq!(resume_diagnostic(&error), "could not resume the session");
         }
     }
 }

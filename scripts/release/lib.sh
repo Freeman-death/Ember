@@ -138,6 +138,16 @@ require_full_sha() {
 
 short_sha() { printf '%s' "${1:0:7}"; }
 
+# Prefix the SHA so even 0935221 is a non-numeric SemVer identifier.
+release_version() {
+  local version="$1" channel="$2" sha="$3"
+  case "$channel" in
+    preview) printf '%s-preview.g%s' "$version" "$(short_sha "$sha")" ;;
+    stable) printf '%s' "$version" ;;
+    *) die "invalid release channel" ;;
+  esac
+}
+
 # Resolve the osxcross wrapper `bin` directory from a toolchain *root*, where
 # the root is either:
 #   * a packaged install: deploy/releases/Dockerfile copies osxcross's `target/`
