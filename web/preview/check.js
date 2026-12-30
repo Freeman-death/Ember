@@ -58,9 +58,32 @@
     assert(visible('Complete'), 'Simulation did not finish');
   }
 
+  function rejectMalformedGate() {
+    click('web:go:Overview');
+    click('create');
+    click('import');
+    const draft = {
+      name: 'Gate check',
+      nodes: [
+        { id: 1, kind: 'Trigger', name: 'Start', brief: 'Start' },
+        { id: 2, kind: ['Approval'], name: 'Review', brief: 'Approve?' },
+      ],
+      edges: [[1, 2]],
+    };
+    input('json', JSON.stringify(draft));
+    click('parse');
+    assert(visible('Invalid step or duplicate ID'), 'Non-string approval kind accepted');
+    draft.nodes[1].kind = 'Approval';
+    input('json', JSON.stringify(draft));
+    click('parse');
+    assert(visible('Review draft'), 'Valid approval kind rejected');
+    click('close');
+  }
+
   try {
     profiles();
     decisions();
+    rejectMalformedGate();
     click('web:go:Overview');
     click('create');
     click('blank');
