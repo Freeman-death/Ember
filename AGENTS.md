@@ -9,6 +9,11 @@ capability confinement, env allowlist, frozen security mode, migration
 rules), test/lint/parity requirements, the definition of done with exact
 verification commands, and the decision heuristics for autonomous work.
 
+For delegated GitHub issue work, start with the
+[Ember orchestrator](agent/skills/ember-orchestrator/SKILL.md). It links the
+planner, designer, builder, reviewer and tester skills. These guides supplement
+`agent.md`; they do not override it.
+
 Short version of the rules most often violated:
 
 1. Never weaken tests or silence lints broadly; never `unwrap`/`expect`/
