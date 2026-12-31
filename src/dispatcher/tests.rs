@@ -788,3 +788,5 @@ async fn retry_does_not_report_a_later_attempts_dead_letter() {
     assert_eq!(report.retried, 0);
     assert_eq!(report.retry_inspection_errors, 1);
 }
+
+mod wake;

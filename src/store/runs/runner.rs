@@ -114,6 +114,7 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let event = Self::insert_pinned_run(&tx, run, now)?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(event)
     }
 
@@ -147,6 +148,7 @@ impl Db {
         )?;
         let run = get_run_on(&tx, &id)?.ok_or(WorkflowRunError::RunMissing)?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(run)
     }
 
@@ -208,6 +210,7 @@ impl Db {
         ) && budget::refresh(&tx, id, now)?
         {
             tx.commit()?;
+            self.event_ready.notify_one();
             return Err(WorkflowRunError::InvalidTransition);
         }
         if let Some(object) = payload.as_object_mut() {
@@ -232,6 +235,7 @@ impl Db {
         )?)?;
         let result = get_run_on(&tx, id)?.ok_or(WorkflowRunError::RunMissing)?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(result)
     }
 
@@ -300,6 +304,7 @@ impl Db {
             && budget::refresh(&tx, &run.run_id, now)?
         {
             tx.commit()?;
+            self.event_ready.notify_one();
             return if ready {
                 Ok(WorkflowEventApplication::Unchanged)
             } else {
@@ -327,6 +332,9 @@ impl Db {
         tx.commit()?;
         drop(conn);
         snapshots::retain(staged);
+        if application == WorkflowEventApplication::Applied {
+            self.event_ready.notify_one();
+        }
         Ok(application)
     }
 }

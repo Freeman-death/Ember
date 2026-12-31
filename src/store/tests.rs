@@ -773,6 +773,25 @@ fn event_max_attempts_child() {
     assert_eq!(event_count(&db), 4);
 }
 
+#[tokio::test]
+async fn webhook_wakes_only_for_a_new_committed_row() {
+    let (_dir, db) = open_test_db();
+    let ev = new_test_webhook_event("staging", "cb-1", 100);
+    let hint = db.event_ready.notified();
+    tokio::pin!(hint);
+    assert!(futures_util::poll!(&mut hint).is_pending());
+    db.clone().enqueue_webhook_event(&ev).unwrap();
+    assert!(futures_util::poll!(&mut hint).is_ready());
+    assert_eq!(event_count(&db), 1);
+
+    let next = db.event_ready.notified();
+    tokio::pin!(next);
+    db.enqueue_webhook_event(&ev).unwrap();
+    db.enqueue_webhook_event(&new_test_webhook_event("other", "cb-1", 100))
+        .unwrap();
+    assert!(futures_util::poll!(&mut next).is_pending());
+}
+
 #[test]
 fn event_webhook_enqueue_distinguishes_duplicate_and_cross_tenant_conflict() {
     let (_dir, db) = open_test_db();

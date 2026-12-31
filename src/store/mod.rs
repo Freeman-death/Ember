@@ -133,6 +133,8 @@ pub const MAX_PENDING_USAGE_PER_THREAD: usize = 64;
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// Coalescing hint shared by clones. SQLite remains the source of truth.
+    pub(crate) event_ready: Arc<tokio::sync::Notify>,
     pub path: std::path::PathBuf,
     pub(crate) deferred_errors: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) deferred_unsettled: Arc<std::sync::atomic::AtomicUsize>,
@@ -373,6 +375,7 @@ impl Db {
             deferred_unsettled: Default::default(),
             command_slots: None,
             conn: Arc::new(Mutex::new(conn)),
+            event_ready: Arc::default(),
             path: path.to_path_buf(),
             root_history: Arc::default(),
             pending_usage: Arc::new(Mutex::new(HashMap::new())),
