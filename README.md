@@ -1,26 +1,66 @@
 # Ember
 
-A local-first personal coding agent in Rust, built on the
+Ember is a local-first coding agent in Rust built on the
 [Hydro Infinity runtime](https://github.com/hydro-project/infinity).
+Ask questions, inspect code and approve edits or shell commands from your
+terminal. Ember stores conversations, jobs and workflows locally in SQLite.
 
-Ember keeps Infinity's core invariant — execution slices never block on
-external work; a waiting turn is pure persisted data — and adds the parts a
-personal agent needs around it: a durable SQLite conversation/state store, a
-job ledger for genuinely asynchronous work, tool approvals, and a CLI with a
-Hermes-style `/model` picker.
+## Install and try Ember
 
-> **Status.** P0–P4 are merged: crash-safe agent loop, budgeted
-> subagents, scoped memory, skill import, P2 app/service workflows, the P3
-> ingress service and the P4 TUI. **T00 quality hardening is complete** on
-> `development` (property tests, a fixed symlink-escape bug, an
-> environment allowlist, `cap-std` file confinement, typed errors,
-> fuzzing, versioned migrations); scorecard in
-> [docs/QUALITY.md](docs/QUALITY.md), architecture in
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), threat model in
-> [SECURITY.md](SECURITY.md). The P5–P7 security mode is **FROZEN**
-> behind the `security` cargo feature (default off).
->
-## Daemon and workflows in v0.3.0
+[v0.3.1 is published on GitHub](https://github.com/Freeman-death/Ember/releases/tag/v0.3.1).
+On **macOS arm64** or **Linux x86_64**, install the latest stable release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Freeman-death/Ember/main/scripts/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+ember --help
+```
+
+The installer verifies SHA-256 and smoke-tests the binary before installing
+it to `~/.local/bin/ember`. Add the `export` line to your shell profile if
+needed. Rerun the installer to update, or replace `| bash` with
+`| EMBER_VERSION=v0.3.1 bash` to pin that release.
+
+### Try it offline
+
+The scripted provider needs no API key. Run this from your workspace:
+
+```sh
+ember --fake --provider scripted --once "hello"
+```
+
+Expected reply: `Scripted reply to: hello`. For an interactive offline
+session, run `ember --fake --provider scripted` in a terminal without a
+running Ember daemon. An attached TUI uses the daemon's provider settings.
+
+### Use OpenRouter
+
+Set `OPENROUTER_API_KEY` in your environment or put `OPENROUTER_API_KEY=…`
+in a private `~/.config/ember/.env` file. Never commit the key. Live prompts
+go to OpenRouter and may incur charges.
+
+```sh
+ember --provider openrouter --doctor
+ember --provider openrouter --once "Summarize this project from its README"
+ember --provider openrouter                 # interactive TUI
+```
+
+If you use a daemon, configure the key and provider there before starting it.
+
+### Build from source
+
+With Git and Rust installed, try the `development` branch instead of the release:
+
+```sh
+git clone --branch development https://github.com/Freeman-death/Ember.git
+cd Ember
+cargo build --locked --bin ember
+./target/debug/ember --fake --provider scripted --once "hello"
+```
+
+## Daemon and workflows
+
+The published release includes the daemon and workflow runner.
 
 Start `ember daemon --foreground` in one terminal. In another, use
 `ember status` and `ember events --follow` with the same data directory.
@@ -44,49 +84,13 @@ for sensitive calls and cannot authorize them unattended.
 See [daemon controls](docs/DAEMON.md), [workflow agents](docs/WORKFLOW-AGENTS.md)
 and [acceptance evidence](docs/releases/v0.3.0-evidence.md).
 
-## Web client preview
+## Web client preview (development only)
 
 Open `web/preview/index.html` from a local checkout to explore the workflow
 editor, settings and approval queue. This [offline prototype](web/preview/README.md)
 simulates both local and SSH connections. It does not control a daemon.
 
-## Install / update
-
-Install the public release with curl.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Freeman-death/Ember/main/scripts/install.sh | bash
-```
-
-This downloads the latest GitHub release for your platform (macOS arm64
-or Linux x86_64), verifies its SHA-256 checksum, smoke-tests the binary,
-and installs it to `~/.local/bin/ember`. Re-run the same command to
-update. Pin a version by appending the env to the pipe — `... |
-EMBER_VERSION=v0.1.0 bash` — or install elsewhere with
-`EMBER_INSTALL_DIR=/some/dir`. Then smoke-test with `ember --doctor`.
-
-You can also build from source instead (see Quick start below), or
-run `./scripts/install.sh` from a checkout.
-
-## Quick start
-
-```sh
-cargo build
-# Offline deterministic model (no API key needed):
-./target/debug/ember --fake --permission-mode allow --once "hello"
-# Live OpenRouter (key from OPENROUTER_API_KEY or ~/.config/ember/.env):
-./target/debug/ember --once "read file Cargo.toml and tell me the package name"
-# Interactive TUI (TTY; falls back to the legacy REPL off-TTY):
-./target/debug/ember
-./target/debug/ember --doctor     # environment + provider checks (secrets redacted)
-./target/debug/ember --models     # live tool-capable model catalog
-```
-
-When starting the TUI locally with OpenRouter selected, Ember checks for
-credentials before loading the model catalog. If the key is missing, set
-`OPENROUTER_API_KEY` and restart, or run `ember --fake --provider scripted` to
-work offline. When the TUI attaches to a daemon, the daemon owns provider
-configuration.
+## Terminal usage and recovery
 
 In terminals that support bracketed paste, pasting inserts text at the TUI
 cursor. The prompt scrolls to keep the cursor visible across line breaks and
@@ -185,11 +189,10 @@ or its daemon to apply the edits consistently.
        alt="Ember architecture today: terminal/TUI, workflow CLI and ember-ingress feed one agent loop; the loop calls file/shell tools, read-only subagents, memory/skills and background jobs; a safety gate, a hardcoded workflow engine and the frozen security mode sit around it; everything persists to SQLite.">
 </p>
 
-Everything you type goes into **one agent loop**. The loop calls tools,
-every risky action passes the **safety gate** (approvals and budgets), and
-every step is written to **SQLite before it happens**, which is what makes
-crashes harmless. `ember-ingress` currently only *records* incoming
-webhooks and Telegram messages; nothing answers on Telegram yet.
+The agent loop checks tool calls against approval rules and budgets.
+Ember records background job intent in SQLite before dispatch so it can
+reconcile jobs after a restart. If the outcome is uncertain, inspect the
+ledger and external effects before retrying.
 
 ### One agent turn
 
@@ -199,9 +202,9 @@ webhooks and Telegram messages; nothing answers on Telegram yet.
 </p>
 
 A turn ends when the model stops calling tools or a budget (rounds,
-tokens, tool calls, wall clock) runs out. Because a waiting turn is just
-rows in the database, killing Ember mid-turn loses nothing: on restart it
-resumes from the last persisted step.
+tokens, tool calls, wall clock) runs out. A waiting turn is persisted data,
+not a thread blocked on external work. See [terminal usage and recovery](#terminal-usage-and-recovery)
+for how `--resume` handles pending results.
 
 ### Module map
 
@@ -231,9 +234,9 @@ Design points that matter:
 - **Async work outlives the agent.** `run_delayed_job` persists dispatch
   intent to the job ledger *before* spawning a separate detached worker
   process. The worker sleeps outside the agent, writes its result to the
-  ledger, and exits. Killing Ember mid-job does not kill or rerun it:
-  on restart Ember reconciles the ledger, delivers the result with a stable
-  dedup id, and continues the turn. Delivery is marked only after the send;
+  ledger, and exits. A detached worker can outlive Ember. On resume,
+  Ember reconciles the ledger without rerunning the job and delivers
+  available results with a stable dedup id. Delivery is marked only after the send;
   a crash in between redelivers with the same dedup id and the runtime
   deduplicates against history.
 - **Tools are typed and gated.** Read-only tools run automatically.
@@ -286,10 +289,12 @@ scripted model, SIGKILLs it mid-job, restarts with `--resume`, and asserts
 on the SQLite ledger (one job row, `executions = 1`, `delivered_at` set,
 second `--resume` is a no-op).
 
-## Verified behaviour
+## Milestone evidence
 
-Recorded as implemented and exercised during the P0 build (re-run
-`cargo test` to reproduce):
+These are historical results, not a current model catalog or pricing guide.
+See [architecture](docs/ARCHITECTURE.md), [quality](docs/QUALITY.md) and
+the [threat model](SECURITY.md). P5–P7 security mode remains **frozen**
+behind the default-off `security` Cargo feature.
 
 - Unit tests: SQLite store/ledger round-trip incl. execution-count-once
   semantics; OpenRouter catalog filtering and request conversion (system,
@@ -395,7 +400,7 @@ Recorded as implemented and exercised during the P0 build (re-run
   and workflow manifests; `ingress` and `tools/local` line coverage above
   95%. Measurements in [docs/QUALITY.md](docs/QUALITY.md).
 
-## Known limitations (v1)
+## Known limitations
 
 - The TUI needs a TTY on stdin+stdout; piped/non-TTY runs use the
   legacy REPL and `--once` paths (byte-identical, T7 parity). The
@@ -404,15 +409,11 @@ Recorded as implemented and exercised during the P0 build (re-run
   placeholders.
 - One provider (OpenRouter) plus the offline scripted provider. The
   registry/`ModelProvider` seam is where additional providers slot in.
-- P2 staging is a local directory stand-in for the pilot gate (the
-  approved-revision-only + hash read-back contract is the deliverable);
-  real staging/VPS targets are P3. External send/publish/dns actions are
-  authorization records only — P2 performs no such effect.
-
-- Legacy workflow commands remain available for one release. The native
-  runner uses published definitions. Per-agent worktrees remain deferred.
-- No outbound channels: Telegram updates are recorded by `ember-ingress`
-  but never read by the agent, and nothing is sent back (T12–T13).
+- P2 staging promotes approved snapshots to a local directory with hash
+  verification. Send, publish and DNS approvals record authorization only.
+- The native workflow runner uses published definitions. Per-agent Git
+  worktrees remain deferred.
+- `ember-ingress` records Telegram updates; it does not send replies.
 
 ## Configuration
 
@@ -500,7 +501,7 @@ in `src/sys/env.rs`.
 
 <p align="center">
   <img src="docs/diagrams/architecture-target.svg" width="680"
-       alt="Target architecture: TUI, Telegram and WhatsApp channels feed an always-on daemon with an event queue; it drives a workflow runner (auto or step mode) that reads workflow graphs, roles and runs from database tables; workflow agents (architect, engineer, QA) use cheap in-thread subagents and native tools; P2 gates and evidence and the crash-safe agent loop plus SQLite are reused.">
+       alt="Target architecture: terminal and messaging channels feed the daemon event queue. The runner reads workflows, roles and runs from SQLite and applies approval gates.">
 </p>
 
 The goal is workflows that run until their target is met without anyone
@@ -546,21 +547,49 @@ Aggregates (per-thread / global / per-model / per-day) live in `src/store/usage.
 
 ## Development pipeline
 
-No GitHub Actions — the pipeline runs locally with Docker:
-DESIGN (bump the version in `Cargo.toml`, tag `vVERSION`, push) →
-LOCAL BUILD/TEST (`./scripts/ci.sh` runs `docker build --target test`
-on `rust:1-slim-bookworm`: fmt, clippy, and the full test suite including the P0
-restart test) → SHIP LOCALLY (`./scripts/release.sh vVERSION`: Docker
-cross-builds Linux x86_64, host cargo builds macOS arm64 — Docker cannot
-emit macOS binaries — tarballs + SHA-256 checksums land in `dist/`, and
-`gh release` publishes them from this machine). See
-[docs/PIPELINE.md](docs/PIPELINE.md) for prerequisites, `--dry-run`,
-failure semantics, installing from a tarball, and limitations.
+[Linux CI](.github/workflows/linux-ci.yml) runs formatting checks, locked
+tests and a Linux file-descriptor inheritance check on pushes and PRs to
+`development` and `main`. Run `./scripts/ci.sh` locally or
+`EMBER_CI_MODE=native ./scripts/ci.sh --full` for the full gate.
+
+On pushes to `main`, the [Release workflow](.github/workflows/release.yml)
+checks and builds both platforms without publishing. Publishing via Actions
+requires manual dispatch with `publish` enabled and `release` environment
+approval. See [docs/RELEASES.md](docs/RELEASES.md) for the separate VPS
+path and stable release approval for the exact SHA. Use one publisher per tag.
+
 P4 TUI screenshot evidence: `./scripts/p4-shots.sh` drives the real
 `--fake` binary under tmux and writes 24 PNGs (S1–S8 ×
 80×24/120×40/200×50) plus a manifest to `shots/p4/`; it exits
 non-zero on any missing/blank shot (T11), and `--verify` re-checks
 an existing capture set.
+
+### Contributor workflow with Pi (development only)
+
+These are Pi instructions for working on Ember, not Ember runtime skills or
+daemon workflows. Read [agent.md](agent.md) and the
+[orchestrator guide](agent/skills/ember-orchestrator/SKILL.md). From the
+checkout, run `pi --skill ./agent/skills` for one session. For persistent
+use, copy all six `agent/skills/ember-*` directories as siblings under
+`~/.agents/skills/` without overwriting existing directories, then run
+`/reload` in Pi.
+
+| Pi command | Role |
+|---|---|
+| `/skill:ember-orchestrator` | Coordinate the issue, approvals and integration |
+| `/skill:ember-planner` | Map requirements to acceptance checks |
+| `/skill:ember-designer` | Prototype visual or interaction changes |
+| `/skill:ember-builder` | Implement the approved scope and add tests |
+| `/skill:ember-reviewer` | Independently review the pinned diff |
+| `/skill:ember-tester` | Verify acceptance in a clean detached worktree |
+
+Example in Pi: `/skill:ember-orchestrator Plan Ember issue #123 and stop for approval`.
+Delegation tools are required for separate role sessions; loading skills
+alone does not create them. Get owner approval for the exact design before
+building UX changes. After implementation, independent review must pass
+before a different tester verifies the same pinned commit and tree. Repeat
+both checks if the candidate changes. Merge into `development` only with
+green CI on that head and explicit authorization.
 
 License: Apache-2.0 (matching upstream Infinity).
 
