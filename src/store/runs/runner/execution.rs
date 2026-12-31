@@ -184,6 +184,7 @@ impl Db {
             return Err(WorkflowRunError::EventNotInserted);
         }
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(WorkflowEventApplication::Applied)
     }
 }

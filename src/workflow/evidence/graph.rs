@@ -202,9 +202,21 @@ pub fn snapshot(
         },
         false,
     )?;
-    tx.commit()?;
+    commit_publication(db, tx)?;
     let _ = staged.keep();
     Ok(revision)
+}
+
+// install, record_review_on and record_test_on all end with wake_pending's
+// INSERT ... ON CONFLICT DO NOTHING. Capture its count before committing;
+// no gate or a duplicate reevaluation should not disturb an idle dispatcher.
+fn commit_publication(db: &Db, tx: rusqlite::Transaction<'_>) -> Result<(), GraphError> {
+    let queued = tx.changes() > 0;
+    tx.commit()?;
+    if queued {
+        db.event_ready.notify_one();
+    }
+    Ok(())
 }
 
 pub(crate) struct SnapshotMetadata {
@@ -342,7 +354,7 @@ pub fn record_review(
         return Err(GraphError::Invalid);
     }
     let id = record_review_on(&tx, key, revision, actor, passed, summary, false)?;
-    tx.commit()?;
+    commit_publication(db, tx)?;
     Ok(id)
 }
 
@@ -395,7 +407,7 @@ pub fn record_test(
     let mut conn = db.lock()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = record_test_on(&tx, key, revision, result)?;
-    tx.commit()?;
+    commit_publication(db, tx)?;
     Ok(id)
 }
 

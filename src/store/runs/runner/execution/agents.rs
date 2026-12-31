@@ -226,6 +226,7 @@ impl Db {
             now,
         )?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(())
     }
 
@@ -238,6 +239,7 @@ impl Db {
             .prepare("SELECT rowid FROM workflow_agent_jobs WHERE state='started'")?
             .query_map([], |r| r.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?;
+        let interrupted = !ids.is_empty();
         for id in ids {
             settle(
                 &tx,
@@ -248,6 +250,9 @@ impl Db {
             )?;
         }
         tx.commit()?;
+        if interrupted {
+            self.event_ready.notify_one();
+        }
         Ok(())
     }
 
@@ -327,8 +332,9 @@ impl Db {
                 serde_json::json!({"error":reason}),
                 now,
             )?;
+            tx.commit()?;
+            self.event_ready.notify_one();
         }
-        tx.commit()?;
         Ok(())
     }
 }

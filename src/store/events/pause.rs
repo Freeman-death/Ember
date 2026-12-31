@@ -64,6 +64,9 @@ impl Db {
             ),
         };
         tx.commit()?;
+        if !paused && workflow_pause != Some(true) {
+            self.event_ready.notify_one();
+        }
         Ok(workflow_pause)
     }
 }

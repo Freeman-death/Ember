@@ -43,11 +43,15 @@ impl Db {
         let mut result = Ok(());
         for id in ids {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Err(err) = refresh(&tx, &id, now) {
-                result = Err(err);
-                continue;
+            match refresh(&tx, &id, now) {
+                Err(err) => result = Err(err),
+                Ok(paused) => {
+                    tx.commit()?;
+                    if paused {
+                        self.event_ready.notify_one();
+                    }
+                }
             }
-            tx.commit()?;
         }
         result
     }
