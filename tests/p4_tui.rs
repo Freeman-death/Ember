@@ -1338,6 +1338,22 @@ fn overlay_paging_stops_at_last_page_and_reverses_immediately() {
 }
 
 #[test]
+fn tools_resize_without_input_does_not_restore_stale_scroll() {
+    let (mut app, _) = fixture_app(false);
+    app.set_tools_lines((0..19).map(|i| format!("item {i}")).collect());
+    app.set_viewport(36, 9);
+    submit(&mut app, "/tools");
+    for _ in 0..3 {
+        app.update_key(key(KeyCode::PageDown));
+    }
+    assert_eq!(rows(&render(&app, 36, 9))[2], "item 13");
+    app.set_viewport(80, 24);
+    assert_eq!(rows(&render(&app, 80, 24))[2], "item 0");
+    app.set_viewport(36, 9);
+    assert_eq!(rows(&render(&app, 36, 9))[2], "item 0");
+}
+
+#[test]
 fn tools_wraps_policy_without_losing_the_last_row() {
     let (mut app, _) = fixture_app(false);
     app.set_viewport(36, 9);

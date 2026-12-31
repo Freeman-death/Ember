@@ -196,6 +196,14 @@ impl App {
         self.approval_scroll = self
             .approval_scroll
             .min(crate::tui::render::approval_scroll_limit(self));
+        let (limit, _) = crate::tui::render::overlay_scroll_bounds(self);
+        match &mut self.overlay {
+            Some(Overlay::Help { scroll })
+            | Some(Overlay::Context { scroll })
+            | Some(Overlay::Usage { scroll })
+            | Some(Overlay::Lines { scroll, .. }) => *scroll = (*scroll).min(limit),
+            _ => {}
+        }
     }
 
     pub fn approval_active(&self) -> bool {
