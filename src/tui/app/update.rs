@@ -66,7 +66,7 @@ impl super::App {
                     self.cursor = self.input.len();
                 }
                 self.on_turn_finished();
-                self.push_notice(message);
+                self.transcript.push(TranscriptLine::Failure(message));
             }
             UiEvent::TurnCancelled => {
                 self.on_turn_finished();

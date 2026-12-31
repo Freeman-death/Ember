@@ -69,20 +69,13 @@ fn approval_diff_lines(view: &crate::tui::app::ApprovalView) -> Vec<String> {
     out
 }
 
-fn approval_rows(
-    unicode: bool,
-    view: &ApprovalView,
-    pal: Palette,
-    inner_w: usize,
-) -> Vec<Line<'static>> {
+fn approval_rows(view: &ApprovalView, pal: Palette, inner_w: usize) -> Vec<Line<'static>> {
     let target = approval_target(view);
     let mut rows: Vec<Line<'static>> = Vec::new();
-    let line1 = format!(
-        "{} approve {}?",
-        crate::ascii::Glyph::Approval.as_str(unicode),
-        view.tool
-    );
-    rows.push(Line::from(Span::styled(line1, pal.white())));
+    rows.push(Line::from(Span::styled(
+        format!("REQUEST: approve {}?", view.tool),
+        pal.request(),
+    )));
     let line2 = target.map_or_else(
         || format!("tool: {}", view.tool),
         |(label, value)| format!("tool: {}   {label}: {value}", view.tool),
@@ -100,18 +93,18 @@ fn approval_rows(
         rows.push(Line::from(Span::styled(text, pal.white())));
     }
     rows.push(Line::from(Span::styled(
-        "full args shown — nothing truncated".to_string(),
+        pal.chrome("full args shown — nothing truncated"),
         pal.muted(),
     )));
     rows.push(Line::from(Span::styled(
-        "esc deny — fail-closed".to_string(),
+        pal.chrome("esc deny — fail-closed"),
         pal.muted(),
     )));
     rows.push(Line::raw(""));
-    rows.push(Line::from(vec![
-        Span::styled("y".to_string(), pal.reversed()),
-        Span::styled(" approve      n deny   esc deny".to_string(), pal.muted()),
-    ]));
+    rows.push(Line::from(Span::styled(
+        pal.chrome("y approve · n/esc deny"),
+        pal.request(),
+    )));
     rows
 }
 
@@ -168,7 +161,13 @@ fn draw_approval_box(
         transcript_h,
     } = layout;
     let border = pal.dialog_border();
-    let top_line = format!("┌{}┐", "─".repeat(outer_w.saturating_sub(2)));
+    let (tl, tr, bl, br, side) = if pal.unicode {
+        ("┌", "┐", "└", "┘", "│")
+    } else {
+        ("+", "+", "+", "+", "|")
+    };
+    let rule = pal.rule().repeat(outer_w.saturating_sub(2));
+    let top_line = format!("{tl}{rule}{tr}");
     put_line(
         buf,
         x,
@@ -181,15 +180,15 @@ fn draw_approval_box(
         if y >= area.y + transcript_h {
             break;
         }
-        let mut spans = vec![Span::styled("│ ".to_string(), border)];
+        let mut spans = vec![Span::styled(format!("{side} "), border)];
         let content_w: usize = row.spans.iter().map(|s| width_of(&s.content)).sum();
         spans.extend(row.spans);
         let pad = inner_w.saturating_sub(content_w) + 1;
         spans.push(Span::styled(" ".repeat(pad), border));
-        spans.push(Span::styled("│".to_string(), border));
+        spans.push(Span::styled(side, border));
         put_line(buf, x, y, outer_w as u16, &Line::from(spans));
     }
-    let bottom_line = format!("└{}┘", "─".repeat(outer_w.saturating_sub(2)));
+    let bottom_line = format!("{bl}{rule}{br}");
     let by = top + dlg_h - 1;
     if by >= top && by < area.y + transcript_h {
         put_line(
@@ -230,13 +229,18 @@ fn render_compact(buf: &mut Buffer, area: Rect, pal: Palette, view: &ApprovalVie
     let count = usize::from(area.height - 3);
     let start = scroll.min(rows.len().saturating_sub(count));
     let end = (start + count).min(rows.len());
-    let header = format!("approve {}?", view.tool);
+    let header = format!("REQUEST: approve {}?", view.tool);
+    let header = if width_of(&header) > usize::from(area.width) {
+        format!("REQUEST: {}?", view.tool)
+    } else {
+        header
+    };
     put_line(
         buf,
         area.x,
         area.y,
         area.width,
-        &Line::from(Span::styled(header, pal.white_bold())),
+        &Line::from(Span::styled(header, pal.request())),
     );
     for (row, line) in rows[start..end].iter().enumerate() {
         put_line(
@@ -248,7 +252,7 @@ fn render_compact(buf: &mut Buffer, area: Rect, pal: Palette, view: &ApprovalVie
         );
     }
     let foot = if rows.len() > count {
-        format!("↑/↓ scroll {end}/{}", rows.len())
+        pal.chrome(&format!("↑/↓ scroll {end}/{}", rows.len()))
     } else {
         String::new()
     };
@@ -264,7 +268,10 @@ fn render_compact(buf: &mut Buffer, area: Rect, pal: Palette, view: &ApprovalVie
         area.x,
         area.bottom() - 1,
         area.width,
-        &Line::from(Span::styled("y approve · n/esc deny", pal.reversed())),
+        &Line::from(Span::styled(
+            pal.chrome("y approve · n/esc deny"),
+            pal.request(),
+        )),
     );
 }
 
@@ -280,7 +287,7 @@ pub(super) fn render_approval(buf: &mut Buffer, area: Rect, pal: Palette, app: &
             area.x,
             area.y,
             area.width,
-            &Line::from(Span::styled("Terminal too small", pal.white_bold())),
+            &Line::from(Span::styled("Terminal too small", pal.failure())),
         );
         if area.height > 1 {
             put_line(
@@ -288,14 +295,14 @@ pub(super) fn render_approval(buf: &mut Buffer, area: Rect, pal: Palette, app: &
                 area.x,
                 area.y + 1,
                 area.width,
-                &Line::from(Span::styled("Esc deny", pal.muted())),
+                &Line::from(Span::styled("Esc deny", pal.request())),
             );
         }
         return;
     }
     let outer_w = usize::from(area.width).saturating_sub(8);
     let inner_w = outer_w.saturating_sub(4);
-    let rows = approval_rows(app.unicode, view, pal, inner_w);
+    let rows = approval_rows(view, pal, inner_w);
     let dlg_h = rows.len() + 2;
     let diff_h: usize = approval_diff_lines(view)
         .iter()

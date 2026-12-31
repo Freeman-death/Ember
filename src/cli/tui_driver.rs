@@ -51,7 +51,13 @@ pub(crate) struct FrameApp {
 }
 
 impl FrameApp {
-    pub(crate) fn shared(app: App) -> SharedApp {
+    pub(crate) fn shared(mut app: App) -> SharedApp {
+        // Both TUI hosts pass here. COLORFGBG's last field is the background.
+        let background = std::env::var("COLORFGBG").ok().and_then(|s| {
+            let (_, bg) = s.rsplit_once(';')?;
+            bg.parse::<u8>().ok()
+        });
+        app.set_light_background(matches!(background, Some(7 | 15)));
         Arc::new(Mutex::new(Self {
             app,
             dirty: true,
