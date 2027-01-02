@@ -47,6 +47,7 @@ pub struct AppConfig {
 pub struct App {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) no_color: bool,
+    pub(crate) light_background: bool,
     /// Unicode-capable terminal (host-set from locale; glyphs in
     /// `crate::ascii` fall back to ASCII twins when false).
     pub(crate) unicode: bool,
@@ -106,6 +107,7 @@ impl App {
             clock,
             no_color,
             unicode: true,
+            light_background: false,
             done_at: None,
             error_at: None,
             model_label: config.model_label,
@@ -194,6 +196,14 @@ impl App {
         self.approval_scroll = self
             .approval_scroll
             .min(crate::tui::render::approval_scroll_limit(self));
+        let (limit, _) = crate::tui::render::overlay_scroll_bounds(self);
+        match &mut self.overlay {
+            Some(Overlay::Help { scroll })
+            | Some(Overlay::Context { scroll })
+            | Some(Overlay::Usage { scroll })
+            | Some(Overlay::Lines { scroll, .. }) => *scroll = (*scroll).min(limit),
+            _ => {}
+        }
     }
 
     pub fn approval_active(&self) -> bool {
@@ -206,6 +216,11 @@ impl App {
 
     pub fn rounds(&self) -> &[RoundRecord] {
         &self.rounds
+    }
+
+    /// Host preference only: never query the terminal from the state machine.
+    pub fn set_light_background(&mut self, light: bool) {
+        self.light_background = light;
     }
 
     /// Host-set unicode capability (locale detection lives host-side).

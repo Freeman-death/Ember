@@ -114,7 +114,14 @@ pub(super) fn bottom_line(
     width: u16,
 ) -> Line<'static> {
     if app.cancelling {
-        return Line::from(Span::styled("Cancelling…", pal.white_bold()));
+        return Line::from(Span::styled(
+            if pal.unicode {
+                "Cancelling…"
+            } else {
+                "Cancelling..."
+            },
+            pal.white_bold(),
+        ));
     }
     if width < 60 {
         return compact_bottom_line(app, pal, waiting, width);
@@ -127,7 +134,14 @@ pub(super) fn bottom_line(
         )]);
     }
     if let Some(state) = app.state_segment() {
-        segments.push(vec![Span::styled(state, pal.white())]);
+        segments.push(vec![Span::styled(
+            state,
+            if app.error_at.is_some() {
+                pal.failure()
+            } else {
+                pal.white()
+            },
+        )]);
     }
     // §4 waiting TTFT timer (absent once first content arrives).
     if let Some(wait) = waiting {
@@ -141,40 +155,49 @@ pub(super) fn bottom_line(
         )]);
     }
     if let Some(limit) = app.context_limit {
-        let used = app.ctx_used_tokens;
-        let pct = if limit > 0 {
-            used * 100 / limit as u64
-        } else {
-            0
-        };
-        let filled = if limit > 0 {
-            ((used * 4 + (limit as u64) / 2) / limit as u64).min(4) as usize
-        } else {
-            0
-        };
-        let bar: String = (0..4)
-            .map(|i| if i < filled { "▓" } else { "░" })
-            .collect::<Vec<_>>()
-            .join("");
-        let bar_style = if pct > 80 {
-            pal.inverted_bar()
-        } else {
-            pal.white()
-        };
-        segments.push(vec![
-            Span::styled("ctx ".to_string(), pal.muted()),
-            Span::styled(bar, bar_style),
-            Span::styled(format!(" {pct}%"), pal.muted()),
-        ]);
+        segments.push(context_meter(app, pal, limit));
     }
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (i, seg) in segments.into_iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled(" · ".to_string(), pal.muted()));
+            spans.push(Span::styled(pal.chrome(" · "), pal.muted()));
         }
         spans.extend(seg);
     }
     Line::from(spans)
+}
+
+fn context_meter(app: &App, pal: Palette, limit: usize) -> Vec<Span<'static>> {
+    let used = app.ctx_used_tokens;
+    let pct = if limit > 0 {
+        used * 100 / limit as u64
+    } else {
+        0
+    };
+    let filled = if limit > 0 {
+        ((used * 4 + (limit as u64) / 2) / limit as u64).min(4) as usize
+    } else {
+        0
+    };
+    let bar: String = (0..4)
+        .map(|i| match (pal.unicode, i < filled) {
+            (true, true) => "▓",
+            (true, false) => "░",
+            (false, true) => "#",
+            (false, false) => "-",
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let bar_style = if pct > 80 {
+        pal.inverted_bar()
+    } else {
+        pal.white()
+    };
+    vec![
+        Span::styled("ctx ".to_string(), pal.muted()),
+        Span::styled(bar, bar_style),
+        Span::styled(format!(" {pct}%"), pal.muted()),
+    ]
 }
 
 fn compact_bottom_line(
@@ -206,7 +229,10 @@ fn compact_bottom_line(
     let label = model.first().cloned().unwrap_or_default();
     let mut spans = vec![Span::styled(label, pal.white_bold())];
     if !status.is_empty() {
-        spans.push(Span::styled(format!(" · {status}"), pal.muted()));
+        spans.push(Span::styled(
+            format!("{}{status}", pal.chrome(" · ")),
+            pal.muted(),
+        ));
     }
     Line::from(spans)
 }

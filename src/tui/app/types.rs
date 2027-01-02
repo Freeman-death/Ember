@@ -118,6 +118,7 @@ pub enum TranscriptLine {
         ok: Option<bool>,
     },
     Notice(String),
+    Failure(String),
 }
 
 impl TranscriptLine {

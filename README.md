@@ -375,6 +375,18 @@ behind the default-off `security` Cargo feature.
   models. The transitional `--classic` flag was removed in P4 M4 —
   there is no flag-selected REPL; non-TTY stdin/stdout still uses the
   legacy REPL/`PlainSink` paths byte-for-byte (T7 parity).
+- On small terminals the TUI uses a one-line `EMBER` wordmark when the
+  full logo does not fit. Press `?` at an empty prompt for help. In help,
+  context, usage, tools and skills, arrows and PgUp/PgDn scroll up to
+  the last page. Tool and skill descriptions wrap to fit the terminal.
+  At 80×24, help pairs command descriptions with a shortcut guide.
+  The slash menu marks selection with a foreground pointer (`›`, or `>`
+  in a C locale), without a highlighted strip. Esc dismisses the menu.
+- Approval requests and decision keys use mint; errors use red. Input and
+  progress stay neutral. `NO_COLOR` removes styling; `REQUEST:` and `ERROR:`
+  remain readable. The TUI uses darker accents when `COLORFGBG` indicates
+  a white background (7 or 15), without querying the terminal. Approval
+  still requires an explicit `y` for the specific call; `n` or Esc denies.
 - `/model` overlay inside the TUI is the interactive picker; the
   numbered-list fallback remains only for non-TTY/pipe use.
 

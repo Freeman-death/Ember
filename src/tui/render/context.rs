@@ -13,7 +13,11 @@ use super::wrap::wrap_plain;
 fn context_bar_line(snapshot: &ContextSnapshot, area_width: u16, pal: Palette) -> Line<'static> {
     let total = snapshot.total_bytes();
     let bar_w = (area_width as usize).saturating_sub(4);
-    let glyphs = ['█', '▓', '▒', '░', '█', '▓'];
+    let glyphs = if pal.unicode {
+        ['█', '▓', '▒', '░', '█', '▓']
+    } else {
+        ['#', '=', '+', '.', '#', '=']
+    };
     let mut spans = vec![Span::styled("  ".to_string(), pal.white())];
     if total > 0 && bar_w > 0 {
         let mut used = 0usize;
@@ -57,7 +61,7 @@ fn context_segment_lines(
             fmt_num(ContextSnapshot::approx_tokens(seg.bytes)),
             format!("{pct:.1}%"),
         );
-        content.push(Line::from(Span::styled(row, pal.muted())));
+        content.push(Line::from(Span::styled(pal.chrome(&row), pal.muted())));
     }
     if snapshot.compacted_away_bytes > 0 {
         let row = format!(
@@ -68,7 +72,7 @@ fn context_segment_lines(
                 snapshot.compacted_away_bytes
             )),
         );
-        content.push(Line::from(Span::styled(row, pal.muted())));
+        content.push(Line::from(Span::styled(pal.chrome(&row), pal.muted())));
     }
     content
 }
@@ -99,12 +103,35 @@ fn context_headroom_lines(
     let mut content: Vec<Line<'static>> = Vec::new();
     let headroom_line = format!("{:<35}{}", "Headroom", headroom);
     for l in wrap_plain(&headroom_line, width) {
-        content.push(Line::from(Span::styled(l, pal.muted())));
+        content.push(Line::from(Span::styled(pal.chrome(&l), pal.muted())));
     }
     let foot_note = " bytes exact · ≈tokens estimated at 4 chars/token; provider-reported usage is exact in /usage";
     for l in wrap_plain(foot_note, width) {
-        content.push(Line::from(Span::styled(l, pal.muted())));
+        content.push(Line::from(Span::styled(pal.chrome(&l), pal.muted())));
     }
+    content
+}
+
+pub(super) fn context_rows(
+    app: &App,
+    snapshot: &ContextSnapshot,
+    width: u16,
+    pal: Palette,
+) -> Vec<Line<'static>> {
+    let total = snapshot.total_bytes();
+    let mut content: Vec<Line<'static>> = vec![
+        Line::from(Span::styled("/context".to_string(), pal.white_bold())),
+        Line::from(Span::styled(
+            pal.chrome("esc to return — transcript and scroll preserved"),
+            pal.muted(),
+        )),
+        Line::raw(""),
+        context_bar_line(snapshot, width, pal),
+        Line::raw(""),
+    ];
+    content.extend(context_segment_lines(snapshot, total, pal));
+    content.push(Line::raw(""));
+    content.extend(context_headroom_lines(app, total, width as usize, pal));
     content
 }
 
@@ -120,27 +147,14 @@ pub(super) fn render_context(
         return;
     }
     let wide = area.width >= 100;
-    let total = snapshot.total_bytes();
-    let mut content: Vec<Line<'static>> = vec![
-        Line::from(Span::styled("/context".to_string(), pal.white_bold())),
-        Line::from(Span::styled(
-            "esc to return — transcript and scroll preserved".to_string(),
-            pal.muted(),
-        )),
-        Line::raw(""),
-        context_bar_line(snapshot, area.width, pal),
-        Line::raw(""),
-    ];
-    content.extend(context_segment_lines(snapshot, total, pal));
-    content.push(Line::raw(""));
-    content.extend(context_headroom_lines(app, total, area.width as usize, pal));
+    let content = context_rows(app, snapshot, area.width, pal);
     let foot = if wide {
         "esc close · alt+c · /usage for exact provider numbers"
     } else {
         "esc close · alt+c"
     };
     let body_h = (area.height.saturating_sub(1)) as usize;
-    let start = (scroll as usize).min(content.len());
+    let start = (scroll as usize).min(content.len().saturating_sub(body_h));
     for (i, line) in content.into_iter().skip(start).take(body_h).enumerate() {
         put_line(buf, area.x, area.y + i as u16, area.width, &line);
     }
@@ -149,6 +163,6 @@ pub(super) fn render_context(
         area.x,
         area.y + area.height - 1,
         area.width,
-        &Line::from(Span::styled(foot.to_string(), pal.muted())),
+        &Line::from(Span::styled(pal.chrome(foot), pal.muted())),
     );
 }
