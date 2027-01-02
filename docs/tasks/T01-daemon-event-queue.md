@@ -38,12 +38,18 @@
 > **Slice 3 (dispatcher) DONE.** `src/dispatcher.rs`: a
 > `kind`-keyed `HandlerRegistry` of `EventHandler`s and a
 > `Dispatcher` whose `tick(now)` reclaims expired leases, claims a
-> batch, releases run-paused events straight back to `pending`,
+> batch after filtering paused runs,
 > and runs the rest with bounded concurrency
 > (`EMBER_DISPATCH_CONCURRENCY`, default 4), applying
 > `Done`/`Retry`/`Fail` outcomes (plus handler errors and
-> unregistered kinds) to the store; `run(shutdown)` polls ticks
-> until signalled. Global pause is the `global_paused`
+> unregistered kinds) to the store. Both loops use coalescing hints shared
+> by `Db` clones after local commits and resumes. Full batches and completed
+> handlers yield and recheck. The fallback poll (250 ms by default) still
+> discovers independent writers, future rows and expired leases. Fatal tick
+> errors stop dispatch; transition or retry-inspection errors are reported
+> and delay the next tick by at least one second or the configured interval,
+> whichever is longer. Only shutdown interrupts this backoff; outstanding
+> leases remain recoverable. Global pause is the `global_paused`
 > daemon_state key; run pause is recorded as `run_paused:<run_id>`
 > keys until T03's `runs.status` lands behind the same store
 > helpers. Covered by the `dispatcher` unit tests.

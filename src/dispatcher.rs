@@ -131,7 +131,7 @@ pub struct DispatcherConfig {
     pub lease_secs: i64,
     /// Max events claimed per tick.
     pub claim_limit: usize,
-    /// Sleep between ticks in [`Dispatcher::run`].
+    /// Fallback interval for external writes, future rows and lease expiry.
     pub poll_interval: Duration,
 }
 
@@ -196,8 +196,12 @@ enum Applied {
 pub struct TickError;
 
 impl DispatchReport {
+    fn transition_failed(&self) -> bool {
+        self.transition_errors > 0 || self.retry_inspection_errors > 0
+    }
+
     pub(crate) fn poll_delay(&self, configured: Duration) -> Duration {
-        if self.transition_errors + self.retry_inspection_errors > 0 {
+        if self.transition_failed() {
             configured.max(Duration::from_secs(1))
         } else {
             configured
@@ -301,6 +305,28 @@ impl Dispatcher {
         Ok(report)
     }
 
+    /// Successful ticks can drain a burst immediately. Paused candidates
+    /// are not work, and a notification is only a hint to query SQLite.
+    pub(crate) async fn wait_for_work(&self, report: &DispatchReport) {
+        let delay = report.poll_delay(self.config.poll_interval);
+        // Only the supervisor's shutdown branch can interrupt recovery.
+        if report.transition_failed() {
+            tokio::time::sleep(delay).await;
+            return;
+        }
+        if report.completed > 0
+            || report.claimed.saturating_sub(report.skipped_paused) >= self.config.claim_limit
+            || delay.is_zero()
+        {
+            tokio::task::yield_now().await;
+            return;
+        }
+        tokio::select! {
+            _ = self.db.event_ready.notified() => {}
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+
     /// Poll ticks until `shutdown` flips true (or its sender drops).
     pub async fn run(&self, shutdown: watch::Receiver<bool>) {
         if self.run_checked(shutdown).await.is_err() {
@@ -314,14 +340,14 @@ impl Dispatcher {
     pub async fn run_checked(&self, mut shutdown: watch::Receiver<bool>) -> Result<(), TickError> {
         let mut incident = false;
         loop {
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || shutdown.has_changed().is_err() {
                 break;
             }
             let report = self
                 .tick(crate::store::now_unix())
                 .await
                 .map_err(|_| TickError)?;
-            let failed = report.transition_errors + report.retry_inspection_errors > 0;
+            let failed = report.transition_failed();
             if failed && !incident {
                 use std::io::Write;
                 let _ = writeln!(
@@ -332,14 +358,10 @@ impl Dispatcher {
                 );
             }
             incident = failed;
-            let delay = report.poll_delay(self.config.poll_interval);
             tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => break,
+                _ = self.wait_for_work(&report) => {}
             }
         }
         Ok(())

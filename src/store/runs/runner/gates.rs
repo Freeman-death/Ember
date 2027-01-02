@@ -112,6 +112,7 @@ pub(super) fn run(
         let Some((copy, generation)) = staged.as_ref().filter(|(_, g)| *g == current) else {
             let result = complete(&tx, id, a, false, None, now)?;
             tx.commit()?;
+            db.event_ready.notify_one();
             return Ok(result);
         };
         copy.publish(&tx, key(id, a), *generation).map_err(error)?;
@@ -121,6 +122,9 @@ pub(super) fn run(
     drop(conn);
     if let (true, Some((copy, _))) = (publish, staged) {
         copy.keep();
+    }
+    if result == WorkflowEventApplication::Applied {
+        db.event_ready.notify_one();
     }
     Ok(result)
 }
@@ -207,6 +211,7 @@ impl Db {
         }
         let result = complete(&tx, id, &a, approved, Some(approver), now)?;
         tx.commit()?;
+        self.event_ready.notify_one();
         Ok(result)
     }
 }
